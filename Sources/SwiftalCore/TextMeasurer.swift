@@ -67,7 +67,7 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
     }
 
     public static func makeCTFont(_ spec: FontSpec) -> CTFont {
-        let size = CGFloat(max(6, spec.size))
+        let size = CGFloat(spec.size.isFinite && spec.size > 0 ? spec.size : 6)
         let base: CTFont
         var descAttrs: [CFString: Any] = [:]
         if let family = spec.family, !family.isEmpty {

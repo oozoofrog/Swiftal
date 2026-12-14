@@ -187,15 +187,33 @@ public struct CRTEnvelope: Hashable, Sendable {
     public var brightness: Float
     public var alpha: Float
     public var flash: Float
+    /// Optional screen-space emission, independent of the collapsing content's opacity.
+    public var phosphor: CRTPhosphor?
 
     public init(scaleX: Float = 1, scaleY: Float = 1, brightness: Float = 1,
-                alpha: Float = 1, flash: Float = 0) {
+                alpha: Float = 1, flash: Float = 0, phosphor: CRTPhosphor? = nil) {
         self.scaleX = scaleX
         self.scaleY = scaleY
         self.brightness = brightness
         self.alpha = alpha
         self.flash = flash
+        self.phosphor = phosphor
     }
 
     public static let identity = CRTEnvelope()
+}
+
+/// Beam height in points. Width is a fraction of the unscaled viewport.
+public struct CRTPhosphor: Hashable, Sendable {
+    public var beamWidthFraction, beamHeight, beamOpacity, dotOpacity, scanlineOpacity, bloomOpacity: Float
+
+    public init(beamWidthFraction: Float = 1, beamHeight: Float = 4, beamOpacity: Float = 0,
+                dotOpacity: Float = 0, scanlineOpacity: Float = 0, bloomOpacity: Float = 0) {
+        self.beamWidthFraction = beamWidthFraction
+        self.beamHeight = beamHeight
+        self.beamOpacity = beamOpacity
+        self.dotOpacity = dotOpacity
+        self.scanlineOpacity = scanlineOpacity
+        self.bloomOpacity = bloomOpacity
+    }
 }

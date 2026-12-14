@@ -21,20 +21,52 @@ Swiftal moves view evaluation, layout math, diffing, hit-region indexing, and Me
 
 ## Verified Benchmarks (Apple M4 Pro, Release `-c release`)
 
-Measured with `SwiftalBench` (`swift run -c release SwiftalBench`) on macOS (Apple M4 Pro):
+### 1. Three-Way Comparison: Swiftal vs SwiftUI vs AppKit/CALayer (UIKit equivalent)
 
-| Benchmark | Measured Result |
-|---|---|
-| **10,000 Declarative UI Nodes** (`100×100 ForEach` Grid) | **10,000** primitives emitted |
-| DSL + Background Layout (cold / warm avg over 10 passes) | **5.157 ms** / **3.947 ms** (off-main-thread) |
-| Metal Draw Calls (10,000 SDF primitives) | **1 draw call** |
-| Metal CPU Encode (avg / p95) | **0.047 ms** / **0.058 ms** |
-| Metal GPU Render (avg / p95) | **0.835 ms** / **1.069 ms** |
-| Triple-Buffered GPU Wall Frame Time | **0.340 ms** (~**2,944 FPS** equivalent) |
-| **8 Live `GPURingStream`s × 120 Retina Frames** (1600×960) | **0** DSL layout passes · **1.729 ms/frame** (incl. offscreen readback) |
-| **HUD Preview** (`SwiftalDemo`, 1640×1080 Retina) | 151 primitives, 371 glyphs, **3 draw calls**, **0.977 ms GPU** |
+Measured with `SwiftalBench` (`swift run -c release SwiftalBench`, 5 rotating trials, median wall trial) on Apple M4 Pro (macOS 27.2.1). On native macOS, `NSView`/`CALayer` shares CoreAnimation's main-thread layout and layer-tree architecture with UIKit's `UIView`/`CALayer`.
 
-*Unmeasured:* live 120Hz ProMotion window presentation latency and steady-state window-occlusion idle CPU on a physical display.
+**Eager Grid Scaling (100 columns, 1000×1000 @1x):**
+
+| Cells | Backend | Main-Thread ms | Build/Layout ms | Total ms | Draw Calls / Notes |
+|---:|---|---:|---:|---:|---|
+| 1,000 | **Swiftal** | **0.015** | 0.444 cold / 0.416 warm (BG) | **2.39** | 1 draw/frame · 12,447 FPS pipelined |
+| 1,000 | AppKit/CALayer (UIKit equiv.) | 3.853 | 1.363 | 3.85 | Explicit placement |
+| 1,000 | SwiftUI | 33.736 | 19.973 | 33.74 | Main-thread `NSHostingView` + `ImageRenderer` |
+| 5,000 | **Swiftal** | **0.007** | 2.210 cold / 2.073 warm (BG) | **4.62** | 1 draw/frame · 6,547 FPS pipelined |
+| 5,000 | AppKit/CALayer (UIKit equiv.) | 16.364 | 6.795 | 16.36 | Explicit placement |
+| 5,000 | SwiftUI | 190.189 | 107.437 | 190.19 | Main-thread `NSHostingView` + `ImageRenderer` |
+| 10,000 | **Swiftal** | **0.022** | 4.518 cold / 4.296 warm (BG) | **8.04** | 1 draw/frame · **0.602 ms GPU** · **3,819 FPS** pipelined |
+| 10,000 | AppKit/CALayer (UIKit equiv.) | 35.069 | 15.904 | 35.07 | 4.4× slower total · 1,600× more main-thread time |
+| 10,000 | SwiftUI | 440.685 | 257.502 | 440.69 | 54.8× slower total · 20,100× more main-thread time |
+
+**50-Mutation State Burst (1,000 cells, no rasterization):**
+
+| Backend | Main-Thread ms | Total ms | Layout Passes |
+|---|---:|---:|---:|
+| **Swiftal** | **0.029** | **0.872** | **2** (coalesced on BG queue) |
+| AppKit/CALayer (UIKit equiv.) | 29.667 | 29.667 | 50 |
+| SwiftUI | 217.376 | 217.376 | 50 |
+
+**8 Live Telemetry Waveforms × 120 Retina Frames (800×480 @2x):**
+
+| Backend | Main-Thread ms | Total ms | ms/frame | Layout Passes |
+|---|---:|---:|---:|---:|
+| **Swiftal** | **0.000** | 166.197 | 1.385 (incl. sync readback) | **0** |
+| SwiftUI | 135.006 | 135.006 | 1.125 | 120 |
+| AppKit/CALayer (UIKit equiv.) | 174.324 | 174.324 | 1.453 | 120 |
+
+### 2. Real Production Port: AIStats Floating X-Ray Overlay HUD (`--bench-overlay`, Release, @2x)
+
+![AIStats Overlay HUD ported to Swiftal Metal](docs/aistats-swiftal-overlay.png)
+
+| Workload | Renderer | Frames | Main ms/frame | BG Layout ms/frame | Encode ms/frame | GPU ms/frame | Layout Passes |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Live HUD Updates | **Swiftal** | 60 | **0.0054** | 0.0259 | 0.1328 | **0.1081** | 60 (BG) |
+| Live HUD Updates | SwiftUI | 60 | 2.2589 | — | — | — | 60 (Main) |
+| CRT Turn-On/Off | **Swiftal** | 30 | **0.0024** | **0.0000** | 0.0097 | **0.1157** | **0** |
+| CRT Turn-On/Off | SwiftUI | 30 | 1.5845 | — | — | — | 30 (Main) |
+
+*Unmeasured:* live 120Hz ProMotion WindowServer presentation latency, steady-state window-occlusion energy consumption, and physical pointer dragging across desktop wallpapers.
 
 ---
 

@@ -6,7 +6,7 @@ import SwiftalCore
 import os
 
 public enum MetalRenderError: Error {
-    case noDevice, allocation, invalidDimensions, invalidIterations, commandFailed
+    case noScene, noDevice, allocation, invalidDimensions, invalidIterations, commandFailed
 }
 
 public struct RenderMetrics: Sendable {
@@ -154,6 +154,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var pixel, flash: Float
         var scale: SIMD2<Float>
         var brightness, alpha: Float
+        var beam = SIMD4<Float>.zero
+        var raster = SIMD2<Float>.zero
     }
 
     private func encode(_ scene: RenderScene, streams: [UInt32: GPURingStream],
@@ -186,6 +188,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 scale: SIMD2(crtEnvelope.scaleX, crtEnvelope.scaleY),
                 brightness: crtEnvelope.brightness, alpha: crtEnvelope.alpha
             )
+            if let fx = crtEnvelope.phosphor {
+                uniforms.beam = SIMD4(fx.beamWidthFraction, fx.beamHeight, fx.beamOpacity, fx.dotOpacity)
+                uniforms.raster = SIMD2(fx.scanlineOpacity, fx.bloomOpacity)
+            }
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
             if frame.shapeCount > 0, let shapes = frame.shapes.storage {
@@ -200,6 +206,11 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             if frame.glyphCount > 0, let glyphs = frame.glyphs.storage {
                 encoder.setFragmentTexture(frame.atlas.texture, index: 0)
                 encoder.drawBatch(shaders.text, glyphs, count: frame.glyphCount)
+                stats.drawCallCount += 1
+            }
+            if crtEnvelope.phosphor != nil {
+                encoder.setRenderPipelineState(shaders.emission)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 stats.drawCallCount += 1
             }
         }
@@ -277,6 +288,17 @@ extension MetalBackgroundRenderer {
                     provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
             else { throw MetalRenderError.allocation }
             return image
+        }
+    }
+
+    /// Measure one submitted frame, including live scene-serial reuse on envelope-only updates.
+    /// Blocks until completion. Target allocation and synchronization are outside the encode interval.
+    public func measureSubmittedFrame() throws -> RenderMetrics {
+        try offscreen { [self] in
+            let snapshot = input.withLock { $0 }
+            guard let scene = snapshot.scene else { throw MetalRenderError.noScene }
+            return try encode(scene, streams: snapshot.streams, target: target(scene),
+                              serial: snapshot.serial, crtEnvelope: snapshot.envelope).finish()
         }
     }
 

@@ -24,6 +24,8 @@ public final class SwiftalEngine: @unchecked Sendable {
 
     private struct Shared: Sendable {
         var phase: Phase = .idle
+        var batchDepth = 0
+        var deferredInvalidation = false
         var viewport: Size2D
         var scale: Float
         var clearColor: ColorRGBA
@@ -142,9 +144,29 @@ public final class SwiftalEngine: @unchecked Sendable {
 
     // MARK: - Scheduling
 
+    /// Coalesce related invalidations (e.g. viewport + signal changes). A pass already
+    /// in flight may still publish. The last concurrent or nested batch schedules the refresh.
+    public func withBatchedUpdates<Result>(_ updates: () throws -> Result) rethrows -> Result {
+        shared.withLock { $0.batchDepth += 1 }
+        defer {
+            let refresh = shared.withLock { state in
+                state.batchDepth -= 1
+                guard state.batchDepth == 0, state.deferredInvalidation else { return false }
+                state.deferredInvalidation = false
+                return true
+            }
+            if refresh { invalidate() }
+        }
+        return try updates()
+    }
+
     /// Schedules a background pass. Thread-safe; never blocks; coalesces with any pending / running pass.
     public func invalidate() {
         let shouldDispatch = shared.withLock { state -> Bool in
+            if state.batchDepth > 0 {
+                state.deferredInvalidation = true
+                return false
+            }
             switch state.phase {
             case .idle:
                 state.phase = .scheduled

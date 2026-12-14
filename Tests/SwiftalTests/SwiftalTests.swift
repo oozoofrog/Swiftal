@@ -123,3 +123,44 @@ func snapshotEnvelopeHidesAllPipelines() throws {
     let bytes = try #require(snapshot.image.dataProvider?.data)
     #expect((bytes as Data).allSatisfy { $0 == 0 })
 }
+
+@Test func collapsedCRTEmitsLightWithoutContentOrLayout() throws {
+    guard MTLCreateSystemDefaultDevice() != nil else { return }
+    let renderer = try MetalBackgroundRenderer()
+    let engine = SwiftalEngine(root: Canvas { _, _ in }, consumer: renderer,
+                               viewport: Size2D(width: 64, height: 32), scale: 1, clearColor: .clear)
+    let scene = engine.buildSceneSync()
+    let envelope = CRTEnvelope(scaleY: 0.01, alpha: 0,
+                               phosphor: CRTPhosphor(beamWidthFraction: 0.5, beamOpacity: 0.5, dotOpacity: 1))
+    let image = try renderer.renderOffscreen(scene: scene, crtEnvelope: envelope)
+    let pixels = try #require(image.dataProvider?.data)
+    let bytes = try #require(CFDataGetBytePtr(pixels))
+    func alpha(_ x: Int, _ y: Int) -> UInt8 { bytes[y * image.bytesPerRow + x * 4 + 3] }
+    #expect(alpha(32, 16) == 255)
+    #expect(alpha(18, 16) > 0 && alpha(18, 16) < 255)
+    #expect(alpha(8, 16) == 0)
+    #expect(alpha(32, 0) == 0)
+    let passes = engine.layoutPassCount
+    renderer.setCRTEnvelope(envelope)
+    #expect(try renderer.measureSubmittedFrame().drawCallCount == 1)
+    renderer.setCRTEnvelope(.identity)
+    #expect(try renderer.measureSubmittedFrame().drawCallCount == 0)
+    #expect(engine.layoutPassCount == passes)
+}
+
+@Test func resizeAndSignalBatchPublishesOneLayout() async throws {
+    let title = Signal("before")
+    let engine = SwiftalEngine { Text(title.value) }
+    _ = engine.buildSceneSync()
+    let before = engine.layoutPassCount
+    let viewport = Size2D(width: 300, height: 48)
+    engine.withBatchedUpdates {
+        engine.setViewport(viewport)
+        engine.withBatchedUpdates { title.value = "after" }
+        #expect(engine.layoutPassCount == before)
+    }
+    await engine.waitUntilIdle()
+    #expect(engine.layoutPassCount == before + 1)
+    #expect(engine.latestScene?.viewport == viewport)
+    #expect(engine.latestScene?.textRuns.first?.text == "after")
+}

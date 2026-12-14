@@ -5,6 +5,13 @@ import Testing
 
 @Suite("GPU-native primitives & modifiers")
 struct PrimitiveTests {
+    @Test func miniatureLabelsRespectPointSize() {
+        let font = FontSpec(family: "Menlo-Bold", size: 3)
+        #expect(CTFontGetSize(CoreTextMeasurer.makeCTFont(font)) == 3)
+        let width = CoreTextMeasurer.shared.measure("MEM", font: font).width
+        #expect(width > 0 && width <= 6)
+    }
+
     @Test func namedFaceAndTracking() throws {
         let text = "CPU 0123"
         let font = FontSpec(family: "Menlo-Bold", size: 16, monospacedDigits: true)

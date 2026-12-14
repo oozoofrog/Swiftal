@@ -27,7 +27,7 @@ extension Rect2D {
 }
 
 struct SwiftalShaders {
-    let shapes, text, spark: MTLRenderPipelineState
+    let shapes, text, spark, emission: MTLRenderPipelineState
 
     init(device: MTLDevice) throws {
         let library = try device.makeLibrary(source: Self.source, options: nil)
@@ -46,6 +46,7 @@ struct SwiftalShaders {
         }
         shapes = try pipeline("shapeVertex", "shape")
         text = try pipeline("glyphVertex", "ink")
+        emission = try pipeline("screenVertex", "emission")
         spark = try pipeline("shapeVertex", "wave")
     }
 
@@ -61,6 +62,8 @@ struct SwiftalShaders {
         float pixel, flash;
         float2 scale;
         float brightness, alpha;
+        float4 beam;
+        float2 raster;
     };
     struct Vertex {
         float4 position [[position]];
@@ -112,6 +115,28 @@ struct SwiftalShaders {
     float coverage(float d, float px) { return saturate(.5f-d/px); }
     float halo(float d, float radius) {
         return radius > 0 ? .55f*exp(-2*max(d,0.f)/radius) : 0;
+    }
+    vertex float4 screenVertex(uint v [[vertex_id]]) {
+        return float4(corner(v)*2-1,0,1);
+    }
+    // Compose in viewport points so a collapsed or invisible scene still emits light.
+    fragment float4 emission(float4 position [[position]], constant Uniforms &u [[buffer(2)]]) {
+        float2 p = position.xy*u.pixel-u.viewport*.5f;
+        float2 extent = u.viewport*abs(u.scale)*.5f;
+        float4 cyan = float4(.208f,.965f,1,1), result = 0;
+        if (all(abs(p)<extent)) {
+            if (fmod(p.y+extent.y,4.f)<1.f)
+                result = float4(.035f,.039f,.082f,1)*saturate(u.raster.x);
+            float t = saturate(length(p)/(1.2f*max(extent.x,extent.y)));
+            result = mix(result,mix(float4(1),cyan,saturate(2*t)),saturate(u.raster.y)*(1-t));
+        }
+        float h = max(u.pixel,u.beam.y);
+        if (abs(p.x)<u.viewport.x*.5f*u.beam.x) {
+            result = mix(result,cyan,saturate(u.beam.z)*saturate(1-abs(p.y)/(3*h)));
+            if (abs(p.y)<h*.5f) result = mix(result,float4(1),saturate(u.beam.z));
+        }
+        float t = saturate((length(p)-h*.5f)/(2.5f*h));
+        return mix(result,mix(float4(1),cyan,saturate(2*t)),saturate(u.beam.w)*saturate(2-2*t));
     }
     fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
                           constant Uniforms &u [[buffer(2)]]) {

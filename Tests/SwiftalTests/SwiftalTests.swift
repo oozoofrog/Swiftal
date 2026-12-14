@@ -102,6 +102,7 @@ func overlayHostUpdates() async throws {
 
     let passes = host.engine.layoutPassCount
     for i in 1...120 {
+        host.setScreenEffect(.cyberpunkCRT(glitch: 0.8, time: Float(i) / 60))
         host.setCRTEnvelope(.init(scaleY: Float(i) / 120))
     }
     await host.engine.waitUntilIdle()

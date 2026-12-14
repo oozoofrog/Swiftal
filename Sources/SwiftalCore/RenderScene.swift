@@ -217,3 +217,41 @@ public struct CRTPhosphor: Hashable, Sendable {
         self.bloomOpacity = bloomOpacity
     }
 }
+
+/// Full-screen glass and phosphor controls. Time is a caller-driven phase in seconds.
+public struct CRTScreenEffect: Hashable, Sendable {
+    public var enabled: Bool
+    public var curvature, scanlineIntensity, grilleIntensity, chromaticAberration: Float
+    public var vignette, bloom, glitchIntensity, time: Float
+
+    public init(enabled: Bool = true, curvature: Float = 0.035, scanlineIntensity: Float = 0.20,
+                grilleIntensity: Float = 0.08, chromaticAberration: Float = 0.0022,
+                vignette: Float = 0.18, bloom: Float = 0.14, glitchIntensity: Float = 0, time: Float = 0) {
+        self.enabled = enabled
+        self.curvature = curvature
+        self.scanlineIntensity = scanlineIntensity
+        self.grilleIntensity = grilleIntensity
+        self.chromaticAberration = chromaticAberration
+        self.vignette = vignette
+        self.bloom = bloom
+        self.glitchIntensity = min(1, max(0, glitchIntensity))
+        self.time = time
+    }
+
+    public static let off = CRTScreenEffect(enabled: false)
+
+    public static func cyberpunkCRT(glitch: Float = 0, time: Float = 0, reduceMotion: Bool = false,
+                                    highContrast: Bool = false) -> Self {
+        let intensity = reduceMotion ? 0 : min(1, max(0, glitch))
+        var effect = Self(chromaticAberration: 0.0022 + 0.012 * intensity,
+                          glitchIntensity: intensity, time: reduceMotion ? 0 : time)
+        if highContrast {
+            effect.scanlineIntensity *= 0.5
+            effect.grilleIntensity = 0
+            effect.vignette = 0
+            effect.bloom = 0
+            effect.chromaticAberration *= 0.5
+        }
+        return effect
+    }
+}

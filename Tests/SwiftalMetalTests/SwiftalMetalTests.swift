@@ -104,6 +104,48 @@ struct SwiftalMetalTests {
         #expect(receiver.clicks == 2)
     }
 
+    @Test func crtPostProcessCoverageAndBypass() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let scene = RenderScene(viewport: .init(width: 120, height: 80), scale: 2,
+                                clearColor: ColorRGBA(hex: 0x808080).opacity(0.5))
+        renderer.submit(scene: scene)
+        let baseline = try renderer.measureSubmittedFrame()
+        renderer.setScreenEffect(.cyberpunkCRT())
+        let crt = try renderer.measureSubmittedFrame()
+        #expect(crt.drawCallCount == baseline.drawCallCount + 1)
+        #expect(try renderer.measureSubmittedFrame(screenEffect: .off).drawCallCount == baseline.drawCallCount)
+        let plain = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: .off))
+        let glass = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT()))
+        #expect(plain.rgba(0, 0) == plain.rgba(120, 80))
+        #expect(glass.rgba(120, 80) != glass.rgba(120, 81))
+        #expect(glass.rgba(120, 80) & 255 == plain.rgba(120, 80) & 255)
+        let burst = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT(glitch: 1)))
+        for x in [0, 239] {
+            for y in [0, 159] {
+                #expect(glass.rgba(x, y) == 0)
+                #expect(burst.rgba(x, y) == 0)
+            }
+        }
+    }
+
+    @Test func launchTearsMoveCoverageBetweenSlices() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let scene = RenderScene(viewport: .init(width: 512, height: 180), scale: 1, clearColor: .clear,
+                                primitives: [.init(frame: .init(x: 250, y: 0, width: 12, height: 180),
+                                                   kind: .roundedRect, fill: ColorRGBA(hex: 0xffffff))])
+        func edges(_ effect: CRTScreenEffect) throws -> [Int] {
+            let pixels = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: effect))
+            return (10..<170).map { y in (220..<290).first { pixels.rgba($0, y) & 255 > 127 } ?? -1 }
+        }
+        let effect = CRTScreenEffect.cyberpunkCRT(glitch: 1, time: 0.23)
+        let torn = try edges(effect)
+        #expect(torn.min()! > 220)
+        #expect(torn.max()! - torn.min()! > 8)
+        #expect(try edges(effect) == torn)
+        #expect(try edges(.cyberpunkCRT(glitch: 1, time: 0.34)) != torn)
+        #expect(try edges(.cyberpunkCRT(glitch: 1, reduceMotion: true)) == edges(.cyberpunkCRT()))
+    }
+
     @Test func crtEnvelopePixels() throws {
         let renderer = try MetalBackgroundRenderer()
         let box = Rect2D(width: 120, height: 100)

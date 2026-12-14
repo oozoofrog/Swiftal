@@ -30,6 +30,10 @@ public final class SwiftalHostView: NSView {
         engine.updateClearColor(color)
     }
 
+    public func setScreenEffect(_ effect: CRTScreenEffect) {
+        metalView.renderer.setScreenEffect(effect)
+    }
+
     public func setCRTEnvelope(_ envelope: CRTEnvelope) {
         metalView.renderer.setCRTEnvelope(envelope)
     }
@@ -87,6 +91,7 @@ public enum SwiftalSnapshot {
         clearColor: ColorRGBA = .ground,
         streams: [GPURingStream] = [],
         crtEnvelope: CRTEnvelope = .identity,
+        screenEffect: CRTScreenEffect = .off,
         device: MTLDevice? = MTLCreateSystemDefaultDevice()
     ) throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
         let renderer = try MetalBackgroundRenderer(device: device)
@@ -99,7 +104,8 @@ public enum SwiftalSnapshot {
             clearColor: clearColor
         )
         let scene = engine.buildSceneSync(viewport: viewport, scale: scale, clearColor: clearColor)
-        let image = try renderer.renderOffscreen(scene: scene, streams: streams, crtEnvelope: crtEnvelope)
+        let image = try renderer.renderOffscreen(scene: scene, streams: streams, crtEnvelope: crtEnvelope,
+                                                 screenEffect: screenEffect)
         return (image, scene, renderer.metrics)
     }
 }

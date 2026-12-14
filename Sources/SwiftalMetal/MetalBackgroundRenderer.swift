@@ -45,6 +45,7 @@ public struct OffscreenBenchmark: Sendable {
 public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sendable {
     public let device: MTLDevice
     private let commands: MTLCommandQueue
+    private var crtPipeline: MTLRenderPipelineState?
     private let shaders: SwiftalShaders
     private let renderQueue = DispatchQueue(label: "swiftal.metal.render", qos: .userInteractive,
                                              autoreleaseFrequency: .workItem)
@@ -54,6 +55,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     private let telemetry = OSAllocatedUnfairLock(initialState: RenderMetrics())
     private struct Input {
         var scene: RenderScene?
+        var screenEffect = CRTScreenEffect.off
         var envelope = CRTEnvelope.identity
         var serial: UInt64 = 0
         var streams = [UInt32: GPURingStream]()
@@ -92,6 +94,15 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         }?()
     }
 
+    public func setScreenEffect(_ effect: CRTScreenEffect) {
+        let wake: (@Sendable () -> Void)? = input.withLock { state in
+            guard state.screenEffect != effect else { return nil }
+            state.screenEffect = effect
+            return state.wake
+        }
+        wake?()
+    }
+
     public func registerStream(_ stream: GPURingStream) {
         input.withLock { $0.streams[stream.id] = stream }
         stream.setObserver { [weak self] _, _ in
@@ -127,7 +138,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             }
             do {
                 _ = try encode(scene, streams: snapshot.streams, target: drawable.texture,
-                               drawable: drawable, serial: snapshot.serial, crtEnvelope: snapshot.envelope)
+                               drawable: drawable, serial: snapshot.serial, crtEnvelope: snapshot.envelope,
+                               screenEffect: snapshot.screenEffect)
             } catch {
                 Logger(subsystem: "Swiftal", category: "Metal").error("Encoding failed: \(String(describing: error))")
             }
@@ -160,7 +172,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
 
     private func encode(_ scene: RenderScene, streams: [UInt32: GPURingStream],
                         target: MTLTexture, drawable: CAMetalDrawable? = nil,
-                        serial: UInt64? = nil, crtEnvelope: CRTEnvelope = .identity) throws -> Pending {
+                        serial: UInt64? = nil, crtEnvelope: CRTEnvelope = .identity,
+                        screenEffect: CRTScreenEffect = .off) throws -> Pending {
         flights.wait()
         let index = free.withLock { $0.removeLast() }
         let frame = frames[index]
@@ -170,7 +183,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         try frame.prepare(scene, serial: serial, device: device)
         let pass = MTLRenderPassDescriptor()
         let attachment = pass.colorAttachments[0]!
-        attachment.texture = target
+        let intermediate = screenEffect.enabled ? try frame.sceneTexture(for: target) : nil
+        attachment.texture = intermediate ?? target
         attachment.loadAction = .clear
         attachment.storeAction = .store
         let c = scene.clearColor
@@ -213,6 +227,22 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 stats.drawCallCount += 1
             }
+        }
+        if let intermediate {
+            if crtPipeline == nil { crtPipeline = try shaders.makeCRTPostProcess() }
+            attachment.texture = target
+            attachment.loadAction = .dontCare
+            guard let crtPipeline, let post = command.makeRenderCommandEncoder(descriptor: pass)
+            else { throw MetalRenderError.allocation }
+            post.setRenderPipelineState(crtPipeline)
+            post.setFragmentTexture(intermediate, index: 0)
+            let fx = screenEffect
+            var controls = SIMD8(fx.curvature, fx.scanlineIntensity, fx.grilleIntensity, fx.chromaticAberration,
+                                 fx.vignette, fx.bloom, fx.glitchIntensity, fx.time)
+            post.setFragmentBytes(&controls, length: MemoryLayout.size(ofValue: controls), index: 0)
+            post.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            post.endEncoding()
+            stats.drawCallCount += 1
         }
         if let drawable { command.present(drawable) }
         stats.cpuEncodeMS = (CACurrentMediaTime() - start) * 1000
@@ -270,12 +300,14 @@ extension MetalBackgroundRenderer {
     }
 
     public func renderOffscreen(scene: RenderScene, streams: [GPURingStream] = [],
-                                crtEnvelope: CRTEnvelope = .identity) throws -> CGImage {
+                                crtEnvelope: CRTEnvelope = .identity,
+                                screenEffect: CRTScreenEffect = .off) throws -> CGImage {
         try offscreen { [self] in
             var sources = input.withLock { $0.streams }
             for stream in streams { sources[stream.id] = stream }
             let texture = try target(scene)
-            _ = try encode(scene, streams: sources, target: texture, crtEnvelope: crtEnvelope).finish()
+            _ = try encode(scene, streams: sources, target: texture, crtEnvelope: crtEnvelope,
+                           screenEffect: screenEffect).finish()
             let w = texture.width, h = texture.height
             var data = Data(count: w * h * 4)
             data.withUnsafeMutableBytes {
@@ -293,12 +325,13 @@ extension MetalBackgroundRenderer {
 
     /// Measure one submitted frame, including live scene-serial reuse on envelope-only updates.
     /// Blocks until completion. Target allocation and synchronization are outside the encode interval.
-    public func measureSubmittedFrame() throws -> RenderMetrics {
+    public func measureSubmittedFrame(screenEffect: CRTScreenEffect? = nil) throws -> RenderMetrics {
         try offscreen { [self] in
             let snapshot = input.withLock { $0 }
             guard let scene = snapshot.scene else { throw MetalRenderError.noScene }
             return try encode(scene, streams: snapshot.streams, target: target(scene),
-                              serial: snapshot.serial, crtEnvelope: snapshot.envelope).finish()
+                              serial: snapshot.serial, crtEnvelope: snapshot.envelope,
+                              screenEffect: screenEffect ?? snapshot.screenEffect).finish()
         }
     }
 

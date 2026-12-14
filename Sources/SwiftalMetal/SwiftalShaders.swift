@@ -29,8 +29,20 @@ extension Rect2D {
 struct SwiftalShaders {
     let shapes, text, spark, emission: MTLRenderPipelineState
 
+    private let library: MTLLibrary
+
+    // Created only on first use, on the renderer's serial queue.
+    func makeCRTPostProcess() throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "screenVertex")
+        descriptor.fragmentFunction = library.makeFunction(name: "crtPostProcess")
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        return try library.device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     init(device: MTLDevice) throws {
         let library = try device.makeLibrary(source: Self.source, options: nil)
+        self.library = library
         func pipeline(_ vertex: String, _ fragment: String) throws -> MTLRenderPipelineState {
             let descriptor = MTLRenderPipelineDescriptor()
             descriptor.vertexFunction = library.makeFunction(name: vertex)
@@ -119,6 +131,59 @@ struct SwiftalShaders {
     vertex float4 screenVertex(uint v [[vertex_id]]) {
         return float4(corner(v)*2-1,0,1);
     }
+    struct CRTControls {
+        float curvature, scanlines, grille, aberration;
+        float vignette, bloom, glitch, time;
+    };
+    float crtHash(float2 p) {
+        float3 q = fract(p.xyx * float3(.1031f, .1030f, .0973f));
+        q += dot(q, q.yzx + 33.33f);
+        return fract((q.x + q.y) * q.z);
+    }
+    fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene [[texture(0)]],
+                                   constant CRTControls &fx [[buffer(0)]]) {
+        constexpr sampler linearClamp(filter::linear, address::clamp_to_edge);
+        float2 texel = 1.f / float2(scene.get_width(), scene.get_height());
+        float2 c = pixel.xy * texel * 2 - 1;
+        c *= 1 + fx.curvature * dot(c, c);
+        if (any(abs(c) > 1.f)) return 0;
+        float2 uv = c * .5f + .5f;
+        float g = saturate(fx.glitch);
+        float3 noise = 0;
+        if (g > .001f) {
+            float t = floor(fx.time * 24);
+            float2 coarse = float2(floor(uv.y * 18), t);
+            float2 fine = float2(floor(uv.y * 72), t + 17);
+            float tear = step(.62f, crtHash(coarse)) * (crtHash(coarse + 3) - .5f) * .065f
+                       + step(.78f, crtHash(fine)) * (crtHash(fine + 5) - .5f) * .022f;
+            uv += g * float2(tear + sin(fx.time * 89) * .003f, cos(fx.time * 67) * .002f);
+            float line = crtHash(float2(floor(pixel.y), t));
+            float snow = crtHash(floor(pixel.xy) + t);
+            float3 tint = line > .99f ? float3(1) : (line > .98f ? float3(1,1,0) : float3(0,1,1));
+            noise = g * snow * (.055f + step(.965f, line) * tint * .7f);
+        }
+        float4 center = scene.sample(linearClamp, uv);
+        if (center.a == 0) return 0;
+        float2 ab = float2(fx.aberration * (.35f + length(c)) + .011f * g, 0);
+        float4 red = scene.sample(linearClamp, uv + ab);
+        float4 blue = scene.sample(linearClamp, uv - ab);
+        // Keep coverage from the displaced center. Fade missing channels back to
+        // the center color at transparent edges instead of mixing in black.
+        float3 rgb = center.rgb / center.a;
+        rgb.rb = float2(red.r, blue.b) + rgb.rb * (1 - float2(red.a, blue.a));
+        float2 d = texel * 1.5f;
+        float3 glow = (scene.sample(linearClamp, uv + float2(d.x,0)).rgb
+                     + scene.sample(linearClamp, uv - float2(d.x,0)).rgb
+                     + scene.sample(linearClamp, uv + float2(0,d.y)).rgb
+                     + scene.sample(linearClamp, uv - float2(0,d.y)).rgb) * .25f;
+        rgb += fx.bloom * glow * smoothstep(.3f, .8f, max3(glow.r, glow.g, glow.b)) + noise;
+        rgb *= 1 - fx.scanlines * (.5f + .5f * sin(pixel.y * M_PI_F));
+        float3 mask = 1 - fx.grille;
+        mask[uint(pixel.x) % 3] = 1;
+        rgb *= mask * (1 - fx.vignette * dot(c,c) * .5f);
+        return float4(saturate(rgb) * center.a, center.a);
+    }
+
     // Compose in viewport points so a collapsed or invisible scene still emits light.
     fragment float4 emission(float4 position [[position]], constant Uniforms &u [[buffer(2)]]) {
         float2 p = position.xy*u.pixel-u.viewport*.5f;

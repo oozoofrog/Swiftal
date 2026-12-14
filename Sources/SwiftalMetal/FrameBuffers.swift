@@ -22,6 +22,21 @@ final class DynamicBuffer {
 }
 
 final class FrameBuffers {
+    private var intermediate: MTLTexture?
+
+    func sceneTexture(for target: MTLTexture) throws -> MTLTexture {
+        if let intermediate, intermediate.width == target.width, intermediate.height == target.height {
+            return intermediate
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: target.width,
+                                                            height: target.height, mipmapped: false)
+        desc.storageMode = .private
+        desc.usage = [.renderTarget, .shaderRead]
+        guard let texture = target.device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
+        intermediate = texture
+        return texture
+    }
+
     let shapes = DynamicBuffer()
     let glyphs = DynamicBuffer()
     let atlas = GlyphAtlas()

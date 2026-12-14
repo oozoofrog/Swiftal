@@ -14,7 +14,7 @@ public enum PrimitiveKind: UInt32, Equatable, Hashable, Sendable {
     case lineSegment = 4
     /// Liquid-glass translucent card (`param0`: specular strength 0...1, `param1`: tint opacity 0...1, `cornerRadius`: radius).
     case glassPanel = 5
-    /// Zero-copy GPU ring-buffer sparkline slot (`streamID` selects a registered `GPURingStream`, `param0`: stroke width, `param1`: fill alpha).
+    /// Zero-copy GPU ring-buffer sparkline slot (`streamID` selects a registered `GPURingStream`, `param0`: stroke width, `param1`: fill alpha, `param2`: reserved slots or zero to stretch).
     case sparklineSlot = 6
 }
 

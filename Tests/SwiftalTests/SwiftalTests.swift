@@ -164,3 +164,27 @@ func snapshotEnvelopeHidesAllPipelines() throws {
     #expect(engine.latestScene?.viewport == viewport)
     #expect(engine.latestScene?.textRuns.first?.text == "after")
 }
+
+@Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+func reservedSparklineSlotsTrackReplacedHistoryWithoutLayout() throws {
+    let stream = GPURingStream(capacity: 5)
+    let renderer = try MetalBackgroundRenderer()
+    let size = Size2D(width: 100, height: 30)
+    let engine = SwiftalEngine(root: Sparkline(stream: stream, reservesCapacity: true), consumer: renderer)
+    let scene = engine.buildSceneSync(viewport: size, scale: 1, clearColor: .clear)
+    let passes = engine.layoutPassCount
+    func lit(_ x: Int) throws -> Bool {
+        let image = try renderer.renderOffscreen(scene: scene, streams: [stream])
+        let data = try #require(image.dataProvider?.data)
+        return CFDataGetBytePtr(data)[15 * image.bytesPerRow + x * 4 + 3] > 0
+    }
+    stream.replace(with: [0, 0.5, 0.5, 0.5, 0.5, 0.5])
+    #expect(try lit(5))
+    stream.replace(with: [0.5, 0.5])
+    #expect(try !lit(70))
+    #expect(try lit(80))
+    stream.replace(with: [])
+    #expect(try !lit(80))
+    #expect(stream.generation == 3)
+    #expect(engine.layoutPassCount == passes)
+}

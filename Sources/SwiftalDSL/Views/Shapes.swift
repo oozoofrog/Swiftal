@@ -72,12 +72,16 @@ public struct Sparkline: SwiftalView {
     public let color: ColorRGBA
     public let strokeWidth: Float
     public let fillAlpha: Float
+    /// Leave empty slots on the left while the stream fills, keeping sample spacing constant.
+    public let reservesCapacity: Bool
 
-    public init(stream: GPURingStream, color: ColorRGBA = .cyan, strokeWidth: Float = 2, fillAlpha: Float = 0.22) {
+    public init(stream: GPURingStream, color: ColorRGBA = .cyan, strokeWidth: Float = 2, fillAlpha: Float = 0.22,
+                reservesCapacity: Bool = false) {
         self.stream = stream
         self.color = color
         self.strokeWidth = strokeWidth
         self.fillAlpha = fillAlpha
+        self.reservesCapacity = reservesCapacity
     }
 }
 
@@ -137,6 +141,7 @@ extension Sparkline: ResolvableView {
                 borderWidth: strokeWidth,
                 param0: strokeWidth,
                 param1: fillAlpha,
+                param2: reservesCapacity ? Float(stream.capacity) : 0,
                 streamID: stream.id
             ),
             sizing: .fill(ideal: Size2D(width: 120, height: 32)),

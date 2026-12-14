@@ -101,6 +101,12 @@ final class SparklinePipeline {
         for p in primitives where p.frame.width > 0 && p.frame.height > 0 {
             guard let range = ranges[p.streamID] else { continue }
             var slot = Instance(p)
+            // Resolve the occupied width at upload time so stream changes never require layout.
+            if p.param2 > Float(range.1) {
+                let width = p.frame.width * Float(range.1 - 1) / (p.param2 - 1)
+                slot.frame.x += p.frame.width - width
+                slot.frame.z = width
+            }
             slot.info.y = range.0
             slot.info.z = range.1
             slots.append(slot)

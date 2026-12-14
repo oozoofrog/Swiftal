@@ -56,7 +56,20 @@ public final class GPURingStream: @unchecked Sendable {
     }
 
     public func push<S: Sequence>(contentsOf samples: S) where S.Element == Float {
+        write(samples, replacing: false)
+    }
+
+    /// Atomically replace a history (including with an empty series), notifying the renderer once.
+    public func replace<S: Sequence>(with samples: S) where S.Element == Float {
+        write(samples, replacing: true)
+    }
+
+    private func write<S: Sequence>(_ samples: S, replacing: Bool) where S.Element == Float {
         lock.lock()
+        if replacing {
+            head = 0
+            count = 0
+        }
         for sample in samples {
             values[head] = sample
             head = (head + 1) % capacity

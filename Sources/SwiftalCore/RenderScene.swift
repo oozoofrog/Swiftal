@@ -37,6 +37,8 @@ public struct RenderPrimitive: Equatable, Sendable {
     public var zIndex: Int32
     public var streamID: UInt32
     public var nodeID: UInt64
+    public var scrollGroup: UInt32
+    public var effect: GPUEffectDescriptor?
     public var motion: PrimitiveMotion
 
     public init(
@@ -56,8 +58,12 @@ public struct RenderPrimitive: Equatable, Sendable {
         zIndex: Int32 = 0,
         streamID: UInt32 = 0,
         nodeID: UInt64 = 0,
-        motion: PrimitiveMotion = .none
+        motion: PrimitiveMotion = .none,
+        scrollGroup: UInt32 = 0,
+        effect: GPUEffectDescriptor? = nil
     ) {
+        self.scrollGroup = scrollGroup
+        self.effect = effect
         self.frame = frame
         self.kind = kind
         self.fill = fill
@@ -79,6 +85,9 @@ public struct RenderPrimitive: Equatable, Sendable {
 }
 
 public struct TextRun: Equatable, Sendable {
+    public var scrollGroup: UInt32
+    public var lineLimit: Int?
+    public var truncationMode: TextTruncationMode
     public var text: String
     public var frame: Rect2D
     public var font: FontSpec
@@ -98,8 +107,14 @@ public struct TextRun: Equatable, Sendable {
         opacity: Float = 1,
         clipRect: Rect2D = .infinite,
         zIndex: Int32 = 0,
-        nodeID: UInt64 = 0
+        nodeID: UInt64 = 0,
+        scrollGroup: UInt32 = 0,
+        lineLimit: Int? = nil,
+        truncationMode: TextTruncationMode = .tail
     ) {
+        self.scrollGroup = scrollGroup
+        self.lineLimit = lineLimit
+        self.truncationMode = truncationMode
         self.text = text
         self.frame = frame
         self.font = font
@@ -117,9 +132,14 @@ public struct HitRegion: Equatable, Sendable {
     public var frame: Rect2D
     public var clipRect: Rect2D
     public var zIndex: Int32
+    public var scrollGroup: UInt32
+    public var cursor: PointerCursor
     public var order: Int
 
-    public init(nodeID: UInt64, frame: Rect2D, clipRect: Rect2D = .infinite, zIndex: Int32 = 0, order: Int = 0) {
+    public init(nodeID: UInt64, frame: Rect2D, clipRect: Rect2D = .infinite, zIndex: Int32 = 0, order: Int = 0,
+                scrollGroup: UInt32 = 0, cursor: PointerCursor = .arrow) {
+        self.scrollGroup = scrollGroup
+        self.cursor = cursor
         self.nodeID = nodeID
         self.frame = frame
         self.clipRect = clipRect
@@ -130,6 +150,9 @@ public struct HitRegion: Equatable, Sendable {
 
 /// Complete immutable snapshot produced off the main thread by SwiftalDSL and consumed by SwiftalMetal.
 public struct RenderScene: Equatable, Sendable {
+    public var accessibilityNodes: [AccessibilityNode]
+    public var scrollViewport: Rect2D
+    public var scrollContentHeight: Float
     public var viewport: Size2D
     public var scale: Float
     public var clearColor: ColorRGBA
@@ -147,8 +170,14 @@ public struct RenderScene: Equatable, Sendable {
         textRuns: [TextRun] = [],
         hitRegions: [HitRegion] = [],
         revision: UInt64 = 0,
-        layoutDurationUs: Double = 0
+        layoutDurationUs: Double = 0,
+        accessibilityNodes: [AccessibilityNode] = [],
+        scrollViewport: Rect2D = .zero,
+        scrollContentHeight: Float = 0
     ) {
+        self.accessibilityNodes = accessibilityNodes
+        self.scrollViewport = scrollViewport
+        self.scrollContentHeight = scrollContentHeight
         self.viewport = viewport
         self.scale = scale
         self.clearColor = clearColor
@@ -159,11 +188,19 @@ public struct RenderScene: Equatable, Sendable {
         self.layoutDurationUs = layoutDurationUs
     }
 
+    public var scrollOverflow: Float { max(0, scrollContentHeight - scrollViewport.height) }
+
     /// Topmost hit region containing `point` (respecting clipRect, zIndex, and paint order).
-    public func hitTest(_ point: Point2D) -> UInt64? {
+    public func hitTest(_ point: Point2D, scrollOffsetY: Float = 0) -> UInt64? {
+        hitRegion(at: point, scrollOffsetY: scrollOffsetY)?.nodeID
+    }
+
+    public func hitRegion(at point: Point2D, scrollOffsetY: Float = 0) -> HitRegion? {
         var best: HitRegion?
         for region in hitRegions {
-            guard region.frame.contains(point), region.clipRect.contains(point) else { continue }
+            var local = point
+            if region.scrollGroup > 0 { local.y += scrollOffsetY }
+            guard region.frame.contains(local), region.clipRect.contains(point) else { continue }
             if let current = best {
                 if region.zIndex > current.zIndex || (region.zIndex == current.zIndex && region.order >= current.order) {
                     best = region
@@ -172,12 +209,15 @@ public struct RenderScene: Equatable, Sendable {
                 best = region
             }
         }
-        return best?.nodeID
+        return best
     }
 }
 
 /// Seam implemented by SwiftalMetal (and mock backends in tests) to receive background-built scenes & streams.
 public protocol SwiftalSceneConsumer: AnyObject, Sendable {
+    func playScrollTransition(_ transition: ScrollTransition)
+    func setScrollOffsetY(_ offset: Float)
+    func setFocus(id: String?)
     func submit(scene: RenderScene)
     func registerStream(_ stream: GPURingStream)
 }
@@ -223,13 +263,16 @@ public struct CRTPhosphor: Hashable, Sendable {
 
 /// Full-screen glass and phosphor controls. Time is a caller-driven phase in seconds.
 public struct CRTScreenEffect: Hashable, Sendable {
+    public var clockDriven: Bool
     public var enabled: Bool
     public var curvature, scanlineIntensity, grilleIntensity, chromaticAberration: Float
     public var vignette, bloom, glitchIntensity, time: Float
 
     public init(enabled: Bool = true, curvature: Float = 0.035, scanlineIntensity: Float = 0.34,
                 grilleIntensity: Float = 0.36, chromaticAberration: Float = 0.0022,
-                vignette: Float = 0.18, bloom: Float = 0.22, glitchIntensity: Float = 0, time: Float = 0) {
+                vignette: Float = 0.18, bloom: Float = 0.22, glitchIntensity: Float = 0, time: Float = 0,
+                clockDriven: Bool = false) {
+        self.clockDriven = clockDriven
         self.enabled = enabled
         self.curvature = curvature
         self.scanlineIntensity = scanlineIntensity
@@ -257,4 +300,10 @@ public struct CRTScreenEffect: Hashable, Sendable {
         }
         return effect
     }
+}
+
+extension SwiftalSceneConsumer {
+    public func playScrollTransition(_ transition: ScrollTransition) { setScrollOffsetY(transition.to) }
+    public func setScrollOffsetY(_ offset: Float) {}
+    public func setFocus(id: String?) {}
 }

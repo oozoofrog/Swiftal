@@ -8,7 +8,12 @@ public struct Text: SwiftalView {
     public typealias Body = Never
     public let content: String
 
-    public init(_ content: String) {
+    public let lineLimit: Int?
+    public let truncationMode: TextTruncationMode
+
+    public init(_ content: String, lineLimit: Int? = nil, truncationMode: TextTruncationMode = .tail) {
+        self.lineLimit = lineLimit
+        self.truncationMode = truncationMode
         self.content = content
     }
 }
@@ -23,6 +28,8 @@ extension Text: ResolvableView {
             font: font,
             color: context.foreground,
             alignment: context.textAlignment,
+            lineLimit: context.lineLimit ?? lineLimit,
+            truncationMode: context.truncationMode ?? truncationMode,
             measurer: context.measurer
         ))
     }

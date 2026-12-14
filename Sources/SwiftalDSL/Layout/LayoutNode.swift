@@ -225,22 +225,26 @@ final class TextNode: LayoutNode {
     let font: FontSpec
     let color: ColorRGBA
     let alignment: TextAlignment
+    let lineLimit: Int?
+    let truncationMode: TextTruncationMode
     let measurer: any TextMeasurer
 
-    init(id: UInt64, text: String, font: FontSpec, color: ColorRGBA, alignment: TextAlignment, measurer: any TextMeasurer) {
+    init(id: UInt64, text: String, font: FontSpec, color: ColorRGBA, alignment: TextAlignment,
+         lineLimit: Int?, truncationMode: TextTruncationMode, measurer: any TextMeasurer) {
         self.text = text
         self.font = font
         self.color = color
         self.alignment = alignment
+        self.lineLimit = lineLimit
+        self.truncationMode = truncationMode
         self.measurer = measurer
         super.init(id: id)
     }
 
     /// Single-line ideal size, wrapping only when a finite width smaller than the ideal is proposed.
     override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
-        let ideal = measurer.measure(text, font: font, maxWidth: nil)
-        guard let width = proposal.width, width.isFinite, width > 0, ideal.width > width else { return ideal }
-        return measurer.measure(text, font: font, maxWidth: width)
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        return measurer.measure(text, font: font, maxWidth: width, lineLimit: lineLimit, truncationMode: truncationMode)
     }
 
     override func emit(_ emitter: Emitter) {
@@ -253,7 +257,7 @@ final class TextNode: LayoutNode {
             opacity: emitter.opacity,
             clipRect: emitter.clip,
             zIndex: emitter.zIndex,
-            nodeID: id
+            nodeID: id, lineLimit: lineLimit, truncationMode: truncationMode
         ))
     }
 }

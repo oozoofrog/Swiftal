@@ -5,6 +5,7 @@ import SwiftalCore
 
 struct GlyphQuad {
     var frame, clip, color, uv: SIMD4<Float>
+    var scrollGroup: UInt32
 }
 
 /// Never mutated after publication. Flight slots keep only weak references.
@@ -31,6 +32,9 @@ final class GlyphAtlas {
     fileprivate struct ShapedKey: Hashable {
         let text: String
         let font: FontSpec
+        let width: Float
+        let limit: Int?
+        let mode: TextTruncationMode
     }
     fileprivate struct ShapedGlyph {
         let font: CTFont
@@ -40,8 +44,7 @@ final class GlyphAtlas {
     }
     fileprivate struct ShapedLine {
         let width: CGFloat
-        let ascent: CGFloat
-        let descent: CGFloat
+        let baseline: CGFloat
         let glyphs: [ShapedGlyph]
     }
     private enum Packing: Error { case full }
@@ -51,7 +54,7 @@ final class GlyphAtlas {
     private(set) var texture: MTLTexture?
     private var entries = [Key: Entry]()
     final class Lines {
-        fileprivate var cache = [ShapedKey: ShapedLine]()
+        fileprivate var cache = [ShapedKey: [ShapedLine]]()
     }
     private let lines: Lines
     private(set) var page: GlyphPage?
@@ -132,34 +135,37 @@ final class GlyphAtlas {
         }
     }
 
-    private func shapedLine(for text: String, font: FontSpec) -> ShapedLine {
-        let key = ShapedKey(text: text, font: font)
+    private func shapedLines(for run: TextRun) -> [ShapedLine] {
+        let key = ShapedKey(text: run.text, font: run.font, width: run.frame.width,
+                            limit: run.lineLimit, mode: run.truncationMode)
         if let hit = lines.cache[key] {
             shapedHitCount &+= 1
             return hit
         }
         shapeMissCount &+= 1
-        let (string, cacheable) = CoreTextMeasurer.attributedStringWithCacheability(text, font: font)
-        let line = CTLineCreateWithAttributedString(string)
-        var ascent: CGFloat = 0, descent: CGFloat = 0
-        let width = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
-        var shapedGlyphs = [ShapedGlyph]()
-        for shaped in CTLineGetGlyphRuns(line) as! [CTRun] {
-            let attributes = CTRunGetAttributes(shaped) as NSDictionary
-            let actual = attributes[kCTFontAttributeName] as! CTFont
-            let count = CTRunGetGlyphCount(shaped)
-            guard count > 0 else { continue }
-            var glyphs = [CGGlyph](repeating: 0, count: count)
-            var positions = [CGPoint](repeating: .zero, count: count)
-            CTRunGetGlyphs(shaped, CFRange(), &glyphs)
-            CTRunGetPositions(shaped, CFRange(), &positions)
-            shapedGlyphs.reserveCapacity(shapedGlyphs.count + count)
-            for i in glyphs.indices {
-                shapedGlyphs.append(ShapedGlyph(font: actual, glyph: glyphs[i], x: positions[i].x, y: positions[i].y))
+        let layout = CoreTextMeasurer.layout(run.text, font: run.font, width: run.frame.width,
+                                             limit: run.lineLimit, mode: run.truncationMode)
+        let result = layout.rows.map { row in
+            let line = row.line
+            var shapedGlyphs = [ShapedGlyph]()
+            for shaped in CTLineGetGlyphRuns(line) as! [CTRun] {
+                let attributes = CTRunGetAttributes(shaped) as NSDictionary
+                let actual = attributes[kCTFontAttributeName] as! CTFont
+                let count = CTRunGetGlyphCount(shaped)
+                guard count > 0 else { continue }
+                var glyphs = [CGGlyph](repeating: 0, count: count)
+                var positions = [CGPoint](repeating: .zero, count: count)
+                CTRunGetGlyphs(shaped, CFRange(), &glyphs)
+                CTRunGetPositions(shaped, CFRange(), &positions)
+                shapedGlyphs.reserveCapacity(shapedGlyphs.count + count)
+                for i in glyphs.indices {
+                    shapedGlyphs.append(ShapedGlyph(font: actual, glyph: glyphs[i], x: positions[i].x, y: positions[i].y))
+                }
             }
+            return ShapedLine(width: row.width, baseline: row.baseline - CGFloat(layout.size.height) / 2,
+                              glyphs: shapedGlyphs)
         }
-        let result = ShapedLine(width: width, ascent: ascent, descent: descent, glyphs: shapedGlyphs)
-        if cacheable {
+        if layout.cacheable {
             if lines.cache.count >= Self.maxShapedEntries { lines.cache.removeAll(keepingCapacity: true) }
             lines.cache[key] = result
         }
@@ -167,7 +173,12 @@ final class GlyphAtlas {
     }
 
     private func append(_ run: TextRun, device: MTLDevice) throws {
-        let shaped = shapedLine(for: run.text, font: run.font)
+        for shaped in shapedLines(for: run) {
+            try append(shaped, in: run, device: device)
+        }
+    }
+
+    private func append(_ shaped: ShapedLine, in run: TextRun, device: MTLDevice) throws {
         let slack = CGFloat(run.frame.width) - shaped.width
         let alignment: CGFloat = switch run.alignment {
         case .leading: 0
@@ -175,7 +186,7 @@ final class GlyphAtlas {
         case .trailing: slack
         }
         let left = CGFloat(run.frame.x) + alignment
-        let baseline = CGFloat(run.frame.midY) + (shaped.ascent - shaped.descent) / 2
+        let baseline = CGFloat(run.frame.midY) + shaped.baseline
         let color = run.color.opacity(run.opacity).simd
         let clip = run.clipRect.vector
         let scaleFloat = Float(scale)
@@ -185,7 +196,12 @@ final class GlyphAtlas {
             let px = ((left + item.x) * scale).rounded()
             let py = ((baseline - item.y) * scale).rounded()
             let frame = (entry.offset + SIMD4(Float(px), Float(py), 0, 0)) / scaleFloat
-            quads.append(GlyphQuad(frame: frame, clip: clip, color: color, uv: entry.uv))
+            // Crop in content coordinates before applying the stationary viewport clip.
+            let crop = Rect2D(x: frame.x, y: frame.y, width: frame.z, height: frame.w).intersected(with: run.frame).vector
+            guard crop.z > 0, crop.w > 0 else { continue }
+            let ratio = SIMD4(entry.uv.z, entry.uv.w, entry.uv.z, entry.uv.w) / SIMD4(frame.z, frame.w, frame.z, frame.w)
+            let uv = entry.uv + (crop - frame) * ratio
+            quads.append(GlyphQuad(frame: crop, clip: clip, color: color, uv: uv, scrollGroup: run.scrollGroup))
         }
     }
 

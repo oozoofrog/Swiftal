@@ -261,6 +261,36 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--render-previ
     exit(0)
 }
 
+/// Launch with --panel to exercise a fixed header and a scrollable keyboard/AX list.
+private struct PanelDemo: SwiftalView {
+    let selection = Signal(0)
+
+    var body: some SwiftalView {
+        let selected = selection.value
+        VStack(spacing: 0) {
+            Text("Swiftal   /   Selected row \(selected + 1)")
+                .font(.headline).frame(height: 56, maxWidth: .infinity)
+                .background {
+                    Canvas { frame, draw in
+                        draw.effect(.init(kind: .grid, speed: 0.3), in: frame, color: .cyan.opacity(0.25))
+                        draw.effect(.init(kind: .shimmer, speed: 0.4), in: frame, color: .cyan.opacity(0.4))
+                    }
+                }
+                .accessibility(label: "Selected row \(selected + 1)", role: .header)
+            ScrollView {
+                ForEach(0..<50) { index in
+                    Text("Row \(index + 1)     •     스크롤 및 키보드 탐색")
+                        .frame(height: 40, maxWidth: .infinity)
+                        .background(selected == index ? .cyan.opacity(0.35) : .surface)
+                        .focusable(id: "row-\(index)", action: { selection.value = index })
+                        .accessibility(identifier: "row-\(index)", label: "Row \(index + 1)",
+                                       role: .radioButton, isSelected: selected == index)
+                }
+            }
+        }
+    }
+}
+
 @MainActor
 final class DemoAppDelegate: NSObject, NSApplicationDelegate {
     let model = DemoModel()
@@ -270,7 +300,9 @@ final class DemoAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            let host = try SwiftalHostView(root: SwiftalHUDView(model: model), clearColor: .ground)
+            let panel = CommandLine.arguments.contains("--panel")
+            let host = panel ? try SwiftalHostView(root: PanelDemo()) : try SwiftalHostView(root: SwiftalHUDView(model: model))
+            host.allowsKeyboardFocus = panel
             let w = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 820, height: 540),
                 styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -284,6 +316,13 @@ final class DemoAppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
             self.window = w
 
+            if panel {
+                w.makeFirstResponder(host.metalView)
+                host.frameRatePolicy = .capped(120)
+                host.setScreenEffect(.cyberpunkCRT())
+                host.playCRTTransition(.init(kind: .powerOn, timeline: .init(duration: 0.7)))
+                return
+            }
             timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }

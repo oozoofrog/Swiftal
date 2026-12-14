@@ -12,6 +12,11 @@ enum ViewModifierKind: Sendable {
     // Environment / identity (no layout node of their own).
     case foreground(ColorRGBA)
     case font(FontSpec)
+    case lineLimit(Int?)
+    case truncation(TextTruncationMode)
+    case accessibility(AccessibilityNode)
+    case focus(String, (@Sendable () -> Void)?, (@Sendable (Int) -> Void)?)
+    case cursor(PointerCursor)
     case tracking(Float)
     case textAlignment(TextAlignment)
     case identity(UInt64)
@@ -138,7 +143,29 @@ extension SwiftalView {
         modifier(.zIndex(value))
     }
 
+    public func lineLimit(_ count: Int?) -> ModifiedContent<Self> { modifier(.lineLimit(count)) }
+
+    public func truncationMode(_ mode: TextTruncationMode) -> ModifiedContent<Self> { modifier(.truncation(mode)) }
+
     // MARK: Interaction
+
+    public func focusable(id: String, action: (@Sendable () -> Void)? = nil,
+                          onAdjust: (@Sendable (Int) -> Void)? = nil) -> ModifiedContent<Self> {
+        modifier(.focus(id, action, onAdjust))
+    }
+
+    public func accessibility(identifier: String? = nil, label: String, value: String? = nil,
+                              help: String? = nil, role: AccessibilityRole = .button,
+                              isSelected: Bool = false, isEnabled: Bool = true,
+                              pressAction: (@Sendable () -> Void)? = nil,
+                              adjustAction: (@Sendable (Int) -> Void)? = nil) -> ModifiedContent<Self> {
+        modifier(.accessibility(AccessibilityNode(id: 0, frame: .zero, identifier: identifier,
+            label: label, value: value, help: help, role: role, isSelected: isSelected,
+            isEnabled: isEnabled, pressAction: pressAction, adjustAction: adjustAction)))
+    }
+
+    public func cursor(_ cursor: PointerCursor) -> ModifiedContent<Self> { modifier(.cursor(cursor)) }
+
 
     /// Registers a `HitRegion` over this view; `SwiftalEngine.handleTap(at:)` invokes `action`.
     public func onTap(_ action: @escaping @Sendable () -> Void) -> ModifiedContent<Self> {
@@ -162,6 +189,14 @@ extension ModifiedContent: ResolvableView {
     func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
         var inner = context
         switch modifier {
+        case .lineLimit(let limit):
+            inner.lineLimit = .some(limit)
+            resolveView(content, inner, into: &nodes)
+            return
+        case .truncation(let mode):
+            inner.truncationMode = mode
+            resolveView(content, inner, into: &nodes)
+            return
         case .foreground(let color):
             inner.foreground = color
             resolveView(content, inner, into: &nodes)
@@ -196,7 +231,7 @@ extension ModifiedContent: ResolvableView {
         func id(_ tag: NodeTag) -> UInt64 { Identity.mix(child.id, tag.rawValue) }
 
         switch modifier {
-        case .foreground, .font, .tracking, .textAlignment, .identity:
+        case .lineLimit, .truncation, .foreground, .font, .tracking, .textAlignment, .identity:
             return child
         case .padding(let insets):
             return PaddingNode(id: id(.padding), insets: insets, child: child)
@@ -222,6 +257,18 @@ extension ModifiedContent: ResolvableView {
             return EffectNode(id: id(.clip), effect: .clip, child: child)
         case .zIndex(let value):
             return EffectNode(id: id(.zIndex), effect: .zIndex(value), child: child)
+        case .focus, .cursor, .accessibility:
+            let node = child as? InteractionNode ?? InteractionNode(id: id(.interaction), handlers: .init(), child: child)
+            switch modifier {
+            case .focus(let focus, let action, let adjust):
+                node.handlers.focusID = focus
+                node.handlers.activate = action
+                node.handlers.adjust = adjust
+            case .cursor(let cursor): node.handlers.cursor = cursor
+            case .accessibility(let metadata): node.handlers.accessibility = metadata
+            default: break
+            }
+            return node
         case .onTap(let action):
             if let interaction = child as? InteractionNode, interaction.handlers.tap == nil {
                 interaction.handlers.tap = action

@@ -37,8 +37,8 @@ final class FrameBuffers {
         return texture
     }
 
-    let shapes = DynamicBuffer()
-    let glyphs = DynamicBuffer()
+    private(set) var shapes = DynamicBuffer()
+    private(set) var glyphs = DynamicBuffer()
     weak var page: GlyphPage?
     private var lastRuns = [TextRun]()
     var batchReuseCount: UInt64 = 0
@@ -48,9 +48,13 @@ final class FrameBuffers {
 
     func dropIntermediate() { intermediate = nil }
 
-    func addResources(to total: inout MetalResourceSnapshot) {
-        total.geometryBufferBytes += shapes.storage?.length ?? 0
-        total.glyphBufferBytes += glyphs.storage?.length ?? 0
+    func addResources(to total: inout MetalResourceSnapshot, counted: inout Set<ObjectIdentifier>) {
+        if counted.insert(ObjectIdentifier(shapes)).inserted {
+            total.geometryBufferBytes += shapes.storage?.length ?? 0
+        }
+        if counted.insert(ObjectIdentifier(glyphs)).inserted {
+            total.glyphBufferBytes += glyphs.storage?.length ?? 0
+        }
         total.streamBufferBytes += spark.bufferBytes
         total.intermediateTextureBytes += intermediate?.allocatedSize ?? 0
     }
@@ -66,11 +70,30 @@ final class FrameBuffers {
 
     @discardableResult
     func prepare(_ scene: RenderScene, serial: UInt64?, context: SwiftalMetalContext,
-                 owner: ObjectIdentifier) throws -> (rebuilt: Bool, page: GlyphPage?) {
+                 owner: ObjectIdentifier, sharing peer: FrameBuffers? = nil) throws -> (rebuilt: Bool, page: GlyphPage?) {
         let device = context.device
         var current = page
         if let serial, serial == self.serial, glyphCount == 0 || current != nil {
             return (false, current)
+        }
+        // Flight slots can read the same scroll geometry concurrently. Each
+        // slot keeps its references through completion and detaches on write.
+        if let serial, let peer, peer !== self, peer.serial == serial {
+            let sharedPage = peer.page
+            if peer.glyphCount == 0 || sharedPage != nil {
+                shapes = peer.shapes
+                glyphs = peer.glyphs
+                shapeCount = peer.shapeCount
+                glyphCount = peer.glyphCount
+                lastRuns = peer.lastRuns
+                page = sharedPage
+                if sparkSlots != peer.sparkSlots {
+                    sparkSlots = peer.sparkSlots
+                    spark.invalidate()
+                }
+                self.serial = serial
+                return (false, sharedPage)
+            }
         }
         let signpost = SwiftalSignpost.begin("Prepare")
         defer { SwiftalSignpost.end("Prepare", signpost) }
@@ -79,6 +102,7 @@ final class FrameBuffers {
         var nextSlots = [RenderPrimitive]()
         if !scene.primitives.isEmpty {
             let items = ordered(scene.primitives, by: \.zIndex)
+            if !isKnownUniquelyReferenced(&shapes) { shapes = DynamicBuffer() }
             let buffer = try shapes.reserve(items.count * MemoryLayout<Instance>.stride, device: device)
             let destination = buffer.contents().bindMemory(to: Instance.self, capacity: items.count)
             for item in items {
@@ -104,7 +128,10 @@ final class FrameBuffers {
         } else {
             let runs = ordered(scene.textRuns, by: \.zIndex)
             let batch = try context.prepare(runs, scale: scene.scale, owner: owner)
-            if !batch.quads.isEmpty { _ = try glyphs.upload(batch.quads, device: device) }
+            if !batch.quads.isEmpty {
+                if !isKnownUniquelyReferenced(&glyphs) { glyphs = DynamicBuffer() }
+                _ = try glyphs.upload(batch.quads, device: device)
+            }
             glyphCount = batch.quads.count
             lastRuns = scene.textRuns
             current = batch.page

@@ -33,6 +33,11 @@ public final class SwiftalEngine: @unchecked Sendable {
         var scene: RenderScene?
         var handlers: [UInt64: InteractionHandlers] = [:]
         var hovered: Hovered?
+        var offset: Float = 0
+        var scroll: ScrollTransition?
+        var currentOffset: Float { scroll?.offset(at: GPUMotionClock.now()) ?? offset }
+        var focusedID: String?
+        var onScrollChange: (@Sendable (Float) -> Void)?
         var passCount = 0
     }
 
@@ -244,18 +249,31 @@ public final class SwiftalEngine: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(queue))
         let (viewport, scale, clearColor) = shared.withLock { ($0.viewport, $0.scale, $0.clearColor) }
         let output = runPass(viewport: viewport, scale: scale, clearColor: clearColor)
-        let consumer = shared.withLock { state -> (any SwiftalSceneConsumer)? in
+        let (consumer, callback, offset) = shared.withLock { state in
+            let oldOffset = state.offset
             state.scene = output.scene
+            state.offset = min(state.offset, output.scene.scrollOverflow)
+            state.scroll = state.scroll?.clamped(to: output.scene.scrollOverflow)
+            if let id = state.focusedID, !output.scene.accessibilityNodes.contains(where: { $0.focusID == id && $0.isEnabled }) {
+                state.focusedID = nil
+            }
             state.handlers = output.handlers
             state.passCount += 1
-            return state.consumer
+            return (state.consumer, oldOffset == state.offset ? nil : state.onScrollChange, state.offset)
         }
         if let consumer {
             for stream in output.streams where registeredStreamIDs.insert(stream.id).inserted {
                 consumer.registerStream(stream)
             }
             consumer.submit(scene: output.scene)
+            if let focusedID { consumer.setFocus(id: focusedID) }
+            if let transition = shared.withLock({ $0.scroll }) {
+                consumer.playScrollTransition(transition)
+            } else if scrollOffsetY > 0 {
+                consumer.setScrollOffsetY(scrollOffsetY)
+            }
         }
+        callback?(offset)
         return output.scene
     }
 
@@ -294,7 +312,10 @@ public final class SwiftalEngine: @unchecked Sendable {
             textRuns: emitter.textRuns,
             hitRegions: emitter.hitRegions,
             revision: revision,
-            layoutDurationUs: elapsedUs
+            layoutDurationUs: elapsedUs,
+            accessibilityNodes: emitter.accessibilityNodes,
+            scrollViewport: emitter.scrollViewport,
+            scrollContentHeight: emitter.scrollContentHeight
         )
         return PassOutput(scene: scene, handlers: emitter.handlers, streams: emitter.streams)
     }
@@ -316,13 +337,93 @@ public final class SwiftalEngine: @unchecked Sendable {
 
     // MARK: - Interaction
 
+    public var scrollOffsetY: Float { shared.withLock { $0.currentOffset } }
+    public var scrollContentHeight: Float { latestScene?.scrollContentHeight ?? 0 }
+    public var scrollViewportHeight: Float { latestScene?.scrollViewport.height ?? 0 }
+    public var scrollOverflow: Float { latestScene?.scrollOverflow ?? 0 }
+    public var onScrollChange: (@Sendable (Float) -> Void)? {
+        get { shared.withLock { $0.onScrollChange } }
+        set { shared.withLock { $0.onScrollChange = newValue } }
+    }
+
+    public func playScrollTransition(_ transition: ScrollTransition) {
+        let (consumer, bounded) = shared.withLock { state in
+            let bounded = transition.clamped(to: state.scene?.scrollOverflow ?? 0)
+            state.scroll = bounded
+            return (state.consumer, bounded)
+        }
+        consumer?.playScrollTransition(bounded)
+    }
+
+    public func scrollBy(deltaY: Float) { updateScroll { $0 + deltaY } }
+
+    public func setScrollOffsetY(_ offset: Float) { updateScroll { _ in offset } }
+
+    private func updateScroll(_ update: @Sendable (Float) -> Float) {
+        let (consumer, callback, value) = shared.withLock { state in
+            let current = state.currentOffset
+            let value = min(state.scene?.scrollOverflow ?? 0, max(0, update(current)))
+            let changed = value != current
+            state.scroll = nil
+            state.offset = value
+            return (state.consumer, changed ? state.onScrollChange : nil, value)
+        }
+        consumer?.setScrollOffsetY(value)
+        callback?(value)
+    }
+
+    public var focusedID: String? { shared.withLock { $0.focusedID } }
+
+    private var focusedNode: AccessibilityNode? {
+        shared.withLock { state in
+            guard let id = state.focusedID else { return nil }
+            return state.scene?.accessibilityNodes.first { $0.focusID == id && $0.isEnabled }
+        }
+    }
+
+    public func setFocus(id: String?) {
+        let consumer = shared.withLock { state in
+            state.focusedID = id.flatMap { key in
+                state.scene?.accessibilityNodes.contains { $0.focusID == key && $0.isEnabled } == true ? key : nil
+            }
+            return state.consumer
+        }
+        if let node = focusedNode, node.scrollGroup > 0 {
+            let minOffset = node.frame.maxY - node.clipRect.maxY
+            let maxOffset = node.frame.minY - node.clipRect.minY
+            setScrollOffsetY(min(maxOffset, max(minOffset, scrollOffsetY)))
+        }
+        consumer?.setFocus(id: focusedID)
+    }
+
+    @discardableResult
+    public func moveFocus(backwards: Bool = false) -> Bool {
+        guard let ids = latestScene?.accessibilityNodes.compactMap({ $0.isEnabled ? $0.focusID : nil }),
+              !ids.isEmpty else { return false }
+        let current = focusedID.flatMap { ids.firstIndex(of: $0) } ?? (backwards ? 0 : -1)
+        setFocus(id: ids[(current + (backwards ? -1 : 1) + ids.count) % ids.count])
+        return true
+    }
+
+    public func activateFocus() -> Bool {
+        guard let press = focusedNode?.pressAction else { return false }
+        press()
+        return true
+    }
+
+    public func adjustFocus(_ delta: Int) -> Bool {
+        guard let adjust = focusedNode?.adjustAction else { return false }
+        adjust(delta)
+        return true
+    }
+
     /// Routes a tap through `RenderScene.hitTest(_:)` (zIndex, paint order, clip) to the topmost
     /// region's tap handler. Returns `false` when nothing tappable is hit. Thread-safe; the handler
     /// runs synchronously on the calling thread.
     @discardableResult
     public func handleTap(at point: Point2D) -> Bool {
-        let (scene, handlers) = shared.withLock { ($0.scene, $0.handlers) }
-        guard let scene, let nodeID = scene.hitTest(point), let action = handlers[nodeID]?.tap else {
+        let (scene, handlers, offset) = shared.withLock { ($0.scene, $0.handlers, $0.currentOffset) }
+        guard let scene, let nodeID = scene.hitTest(point, scrollOffsetY: offset), let action = handlers[nodeID]?.tap else {
             return false
         }
         action()
@@ -333,8 +434,8 @@ public final class SwiftalEngine: @unchecked Sendable {
     /// is considered; enter / exit callbacks fire on the calling thread. Returns whether a hover target is active.
     @discardableResult
     public func handleHover(at point: Point2D?) -> Bool {
-        let (scene, handlers) = shared.withLock { ($0.scene, $0.handlers) }
-        let target: Hovered? = if let point, let scene, let nodeID = scene.hitTest(point),
+        let (scene, handlers, offset) = shared.withLock { ($0.scene, $0.handlers, $0.currentOffset) }
+        let target: Hovered? = if let point, let scene, let nodeID = scene.hitTest(point, scrollOffsetY: offset),
                                   let handler = handlers[nodeID]?.hover {
             Hovered(nodeID: nodeID, handler: handler)
         } else {

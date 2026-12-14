@@ -16,12 +16,47 @@ struct Uniforms {
     float clock;
 };
 static_assert(sizeof(Uniforms) == 64, "Uniforms stride must stay 64 bytes");
+struct Presentation {
+    float4 state; // epoch, scroll from, scroll to, clock-driven glitch
+    float4 scrollTime, crtTime; // start relative to epoch, duration, curve, repeats
+    float4 crt; // kind + 1, intensity, seed
+};
+float progress(float clock, float4 timeline) {
+    if (clock < timeline.x) return 0;
+    if (timeline.y <= 0) return 1;
+    float t = (clock - timeline.x) / timeline.y;
+    t = timeline.w > 0 ? fract(t) : saturate(t);
+    if (timeline.z == 1) return t*t*(3-2*t);
+    if (timeline.z == 2) return 1-(1-t)*(1-t)*(1-t);
+    return t;
+}
+float scroll(float clock, constant Presentation &a) {
+    return mix(a.state.y, a.state.z, progress(clock, a.scrollTime));
+}
+Uniforms envelope(Uniforms u, constant Presentation &a) {
+    if (a.crt.x == 1 || a.crt.x == 2) {
+        float t = progress(u.clock, a.crtTime);
+        if (a.crt.x == 2) t = 1-t;
+        float beam = smoothstep(.04f,.34f,t);
+        float expand = smoothstep(.3f,.8f,t);
+        float glow = saturate(a.crt.y) * smoothstep(0.f,.04f,t);
+        float flash = glow * smoothstep(.48f,.76f,t) * (1-smoothstep(.76f,1.f,t));
+        u.scale *= float2(beam, expand);
+        u.alpha *= smoothstep(.28f,.5f,t);
+        u.flash += .65f*flash;
+        u.brightness += .4f*flash;
+        u.beam = float4(beam, 4, glow*(1-expand), glow*(1-beam));
+        u.raster = float2(.4f,.28f)*flash;
+    }
+    return u;
+}
 struct Vertex {
     float4 position [[position]];
     float2 point;
     float4 line [[flat]];
     uint index [[flat]];
     float pixel [[flat]];
+    float offset [[flat]];
 };
 float2 corner(uint v) { return float2(v & 1, v >> 1); }
 float2 spin(float2 p, float4 m, float t) {
@@ -31,12 +66,12 @@ float2 spin(float2 p, float4 m, float t) {
     float2 d = p - m.xy;
     return m.xy + float2(d.x * c - d.y * s, d.x * s + d.y * c);
 }
-float4 project(float2 p, constant Uniforms &u) {
+float4 project(float2 p, Uniforms u) {
     // Scale in clip space, where the viewport center is the origin.
     float2 ndc = p / u.viewport * float2(2,-2) + float2(-1,1);
     return float4(ndc * u.scale, 0, 1);
 }
-float4 phosphor(float4 color, constant Uniforms &u) {
+float4 phosphor(float4 color, Uniforms u) {
     color.rgb = min(color.rgb * u.brightness + u.flash * color.a, float3(color.a));
     return color * u.alpha;
 }
@@ -44,7 +79,9 @@ bool outside(float2 p, float4 rect) {
     return any(p < rect.xy) || any(p >= rect.xy + rect.zw);
 }
 vertex Vertex shapeVertex(uint v [[vertex_id]], uint i [[instance_id]],
-                   device const Instance *items [[buffer(0)]], constant Uniforms &u [[buffer(1)]]) {
+                   device const Instance *items [[buffer(0)]], constant Uniforms &base [[buffer(1)]],
+                   constant Presentation &a [[buffer(3)]]) {
+    Uniforms u = envelope(base,a);
     Instance s = items[i];
     float2 lo = s.frame.xy, hi = lo + s.frame.zw;
     float4 seg = s.params;
@@ -60,7 +97,8 @@ vertex Vertex shapeVertex(uint v [[vertex_id]], uint i [[instance_id]],
     }
     if (s.info.x == 6) pad = 0;
     float2 p = mix(lo-pad,hi+pad,corner(v));
-    return {project(p,u),p,seg,i,u.pixel};
+    float offset = (s.info.w & 1) ? scroll(u.clock,a) : 0;
+    return {project(p-float2(0,offset),u),p,seg,i,u.pixel,offset};
 }
 float segment(float2 p, float2 a, float2 b) {
     float2 ab = b-a;
@@ -93,7 +131,16 @@ float crtHash(float2 p) {
     return fract((q.x + q.y) * q.z);
 }
 fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene [[texture(0)]],
-                               constant CRTControls &fx [[buffer(0)]]) {
+                               constant CRTControls &controls [[buffer(0)]],
+                               constant Uniforms &u [[buffer(2)]],
+                               constant Presentation &a [[buffer(3)]]) {
+    CRTControls fx = controls;
+    if (a.state.w > 0) fx.time += u.clock;
+    if (a.crt.x == 3) {
+        float t = progress(u.clock,a.crtTime);
+        fx.glitch += a.crt.y * (1-smoothstep(.15f,1.f,t));
+        fx.time += u.clock + a.crt.z;
+    }
     constexpr sampler linearClamp(filter::linear, address::clamp_to_edge);
     float2 texel = 1.f / float2(scene.get_width(), scene.get_height());
     float2 c = pixel.xy * texel * 2 - 1;
@@ -154,7 +201,9 @@ fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene
 }
 
 // Compose in viewport points so a collapsed or invisible scene still emits light.
-fragment float4 emission(float4 position [[position]], constant Uniforms &u [[buffer(2)]]) {
+fragment float4 emission(float4 position [[position]], constant Uniforms &base [[buffer(2)]],
+                      constant Presentation &anim [[buffer(3)]]) {
+    Uniforms u = envelope(base,anim);
     float2 p = position.xy*u.pixel-u.viewport*.5f;
     float2 extent = u.viewport*abs(u.scale)*.5f;
     float4 cyan = float4(.208f,.965f,1,1), result = 0;
@@ -172,10 +221,59 @@ fragment float4 emission(float4 position [[position]], constant Uniforms &u [[bu
     float t = saturate((length(p)-h*.5f)/(2.5f*h));
     return mix(result,mix(float4(1),cyan,saturate(2*t)),saturate(u.beam.w)*saturate(2-2*t));
 }
+float pattern(Instance s, float2 p, float2 size, float clock, float epoch, float px) {
+    // Keep the subsecond term out of the large uptime product. Otherwise
+    // a continuously running effect loses frame precision after long uptimes.
+    float epochs = epoch - float(int(s.info.w) >> 1);
+    float local = clock - s.motion.z;
+    float cycles = 0;
+    if (epochs > 0 || (epochs == 0 && local >= 0)) {
+        if (s.motion.w > 0 && epochs*256.f + local >= s.motion.w) {
+            cycles = s.motion.w*s.motion.x;
+        } else {
+            cycles = fract(epochs*fract(256.f*s.motion.x)) + local*s.motion.x;
+        }
+    }
+    float t = fract(cycles+s.motion.y);
+    float pitch = s.params.x > 0 ? s.params.x : 14.f;
+    float stroke = s.params.y > 0 ? s.params.y : 1.f;
+    p -= s.params.zw;
+    float2 uv = (p+size)/max(2*size,px);
+    switch (s.info.y) {
+    case 1: {
+        float2 d = abs(fract(p/pitch-t+.5f)-.5f)*pitch;
+        return coverage(min(d.x,d.y)-stroke*.5f,px);
+    }
+    case 2: return exp(-abs(fract(uv.x*.72f+uv.y*.28f-t+.5f)-.5f)*16);
+    case 3: return exp(-abs(fract(uv.x-t+.5f)-.5f)*size.x/stroke);
+    case 4: return coverage((abs(fract((p.x+p.y)/pitch-t)-.5f)-.25f)*pitch,px);
+    case 5: {
+        float light = 0;
+        for (int i=0;i<10;i++) {
+            float h = crtHash(float2(i+1, s.info.z%65521u));
+            float life = fract(t+h);
+            float angle = 2*M_PI_F*(h+i*.382f);
+            float2 velocity = float2(cos(angle),sin(angle)) * size * .95f;
+            float2 gravity = float2(0,size.y*.65f);
+            float prev = max(0.f,life-.14f);
+            float d = segment(p,prev*(velocity+gravity*prev),life*(velocity+gravity*life));
+            light = max(light,coverage(d-stroke,px)*(1-life));
+        }
+        return light;
+    }
+    default: {
+        float angle = fract(atan2(p.y,p.x)/(2*M_PI_F)-t);
+        float ring = abs(length(p)-min(size.x,size.y)*.72f);
+        return coverage(ring-2*stroke,px)*angle*(.75f+.25f*cos(t*2*M_PI_F));
+    }
+    }
+}
 fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
-                      constant Uniforms &u [[buffer(2)]]) {
+                      constant Uniforms &base [[buffer(2)]],
+                      constant Presentation &anim [[buffer(3)]]) {
+    Uniforms u = envelope(base,anim);
     Instance s = items[in.index];
-    if (outside(in.point,s.clip)) discard_fragment();
+    if (outside(in.point-float2(0,in.offset),s.clip)) discard_fragment();
     float2 size = s.frame.zw*.5f, p = in.point-s.frame.xy-size;
     float2 q = abs(p)-size;
     float radius = min(size.x,size.y);
@@ -220,6 +318,7 @@ fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buf
         color.a *= saturate(a.y);
         break;
     }
+    if (s.info.y > 0) color.a *= pattern(s,p,size,u.clock,anim.state.x,px);
     float outer = coverage(d,px);
     float inner = coverage(d+stroke,px);
     float4 body = premul(color)*inner + premul(b)*(outer-inner);
@@ -232,20 +331,26 @@ fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buf
     return phosphor((body + premul(light)*halo(d,s.style.z)*(1-outer))*saturate(s.style.w), u);
 }
 
-struct Glyph { float4 frame, clip, color, uv; };
+struct Glyph { float4 frame, clip, color, uv; uint scrollGroup; };
+static_assert(sizeof(Glyph) == 80, "Glyph stride must match GlyphQuad");
 struct GlyphVertex {
     float4 position [[position]];
     float2 point, uv;
     float4 clip [[flat]], color [[flat]];
 };
 vertex GlyphVertex glyphVertex(uint v [[vertex_id]], uint i [[instance_id]],
-                               device const Glyph *items [[buffer(0)]], constant Uniforms &u [[buffer(1)]]) {
+                               device const Glyph *items [[buffer(0)]], constant Uniforms &base [[buffer(1)]],
+                   constant Presentation &a [[buffer(3)]]) {
+    Uniforms u = envelope(base,a);
     Glyph g = items[i];
     float2 point = g.frame.xy+corner(v)*g.frame.zw;
+    if (g.scrollGroup) point.y -= scroll(u.clock,a);
     return {project(point,u),point,g.uv.xy+corner(v)*g.uv.zw,g.clip,g.color};
 }
 fragment float4 ink(GlyphVertex in [[stage_in]], texture2d<float> atlas [[texture(0)]],
-                    constant Uniforms &u [[buffer(2)]]) {
+                    constant Uniforms &base [[buffer(2)]],
+                      constant Presentation &anim [[buffer(3)]]) {
+    Uniforms u = envelope(base,anim);
     if (outside(in.point,in.clip)) discard_fragment();
     constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
     return phosphor(premul(in.color)*atlas.sample(linearSampler,in.uv).r, u);
@@ -253,9 +358,11 @@ fragment float4 ink(GlyphVertex in [[stage_in]], texture2d<float> atlas [[textur
 
 fragment float4 wave(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
                      device const float *values [[buffer(1)]],
-                     constant Uniforms &u [[buffer(2)]]) {
+                     constant Uniforms &base [[buffer(2)]],
+                      constant Presentation &anim [[buffer(3)]]) {
+    Uniforms u = envelope(base,anim);
     Instance s = items[in.index];
-    if (outside(in.point,s.clip)) discard_fragment();
+    if (outside(in.point-float2(0,in.offset),s.clip)) discard_fragment();
     float2 p = in.point-s.frame.xy;
     int last = int(s.info.z)-1;
     float dx = s.frame.z/last, height = s.frame.w;

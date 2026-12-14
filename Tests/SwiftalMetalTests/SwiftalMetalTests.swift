@@ -416,6 +416,7 @@ struct SwiftalMetalTests {
 
     @Test func gpuMotionLayoutAlignmentParityAndContinuity() throws {
         #expect(MemoryLayout<Instance>.stride == 128)
+        #expect(MemoryLayout<GlyphQuad>.stride == 80)
         #expect(MemoryLayout<MetalBackgroundRenderer.Uniforms>.stride == 64)
 
         // Seamless wrap across 256s boundary and phase continuity across rebase/freeze.
@@ -692,5 +693,25 @@ extension SwiftalMetalTests {
             usleep(5_000)
         }
         #expect(renderer.metrics.frameCounter == paused + 1)
+    }
+}
+
+extension SwiftalMetalTests {
+    @Test func scrollingSlotsShareImmutableGeometryUntilWrite() throws {
+        let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
+        let renderer = try MetalBackgroundRenderer(context: context)
+        let owner = ObjectIdentifier(renderer)
+        let first = FrameBuffers(), next = FrameBuffers()
+        var scene = motionScene
+        scene.scrollViewport = Rect2D(origin: .zero, size: scene.viewport)
+        scene.scrollContentHeight = scene.viewport.height * 3
+        _ = try first.prepare(scene, serial: 1, context: context, owner: owner)
+        let shared = try next.prepare(scene, serial: 1, context: context, owner: owner, sharing: first)
+        #expect(!shared.rebuilt)
+        #expect(first.glyphs === next.glyphs && first.shapes === next.shapes)
+        scene.textRuns[0].text = "Replaced"
+        _ = try first.prepare(scene, serial: 2, context: context, owner: owner)
+        #expect(first.glyphs !== next.glyphs && first.shapes !== next.shapes)
+        #expect(next.serial == 1)
     }
 }

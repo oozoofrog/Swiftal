@@ -2,12 +2,20 @@ import SwiftalCore
 
 /// Tap / hover closures registered for one hit-region `nodeID`.
 struct InteractionHandlers: Sendable {
+    var focusID: String?
+    var activate: (@Sendable () -> Void)?
+    var adjust: (@Sendable (Int) -> Void)?
+    var cursor: PointerCursor?
+    var accessibility: AccessibilityNode?
     var tap: (@Sendable () -> Void)?
     var hover: (@Sendable (Bool) -> Void)?
 }
 
 /// Mutable sink for the emit pass; carries the inherited clip / opacity / zIndex state.
 final class Emitter {
+    var scrollViewport = Rect2D.zero
+    var scrollContentHeight: Float = 0
+    var accessibilityNodes = [AccessibilityNode]()
     var primitives: [RenderPrimitive] = []
     var textRuns: [TextRun] = []
     var hitRegions: [HitRegion] = []
@@ -27,14 +35,26 @@ final class Emitter {
     }
 
     func addHitRegion(nodeID: UInt64, frame: Rect2D, handlers newHandlers: InteractionHandlers) {
-        hitRegions.append(HitRegion(nodeID: nodeID, frame: frame, clipRect: clip, zIndex: zIndex, order: hitRegions.count))
-        var merged = handlers[nodeID] ?? InteractionHandlers()
-        if let tap = newHandlers.tap { merged.tap = tap }
-        if let hover = newHandlers.hover { merged.hover = hover }
-        handlers[nodeID] = merged
+        var actions = newHandlers
+        if actions.accessibility != nil || actions.focusID != nil {
+            var node = actions.accessibility ?? AccessibilityNode(id: nodeID, frame: frame, label: actions.focusID)
+            node.id = nodeID
+            node.frame = frame
+            node.clipRect = clip
+            node.focusID = actions.focusID
+            node.pressAction = node.pressAction ?? actions.activate ?? actions.tap
+            node.adjustAction = node.adjustAction ?? actions.adjust
+            accessibilityNodes.append(node)
+            if !node.isEnabled { return }
+            actions.tap = actions.tap ?? node.pressAction
+        }
+        guard actions.tap != nil || actions.hover != nil || actions.cursor != nil else { return }
+        var region = HitRegion(nodeID: nodeID, frame: frame, clipRect: clip, zIndex: zIndex, order: hitRegions.count)
+        region.cursor = actions.cursor ?? (actions.tap == nil ? .arrow : .pointingHand)
+        hitRegions.append(region)
+        handlers[nodeID] = actions
     }
 
-    /// Stable sort by `zIndex`, preserving paint order among equal z (no-op when nothing used `zIndex`).
     func finalizeZOrder() {
         guard needsZSort else { return }
         primitives = primitives.enumerated()

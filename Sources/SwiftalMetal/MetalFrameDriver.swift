@@ -23,6 +23,8 @@ final class MetalFrameDriver: NSObject, @unchecked Sendable {
     private let renderer: MetalBackgroundRenderer
     private let layer: CAMetalLayer
     private var link: CADisplayLink?
+    // Display-link thread only. Submit the settled endpoint once before pausing.
+    private var wasAnimating = false
     private var currentFPS = 0
 
     @MainActor
@@ -84,7 +86,7 @@ final class MetalFrameDriver: NSObject, @unchecked Sendable {
     private func reconcile() {
         guard let link else { return }
         let (policy, dirty) = state.withLockUnchecked { ($0.policy, $0.dirty) }
-        let fps = dirty ? 120 : (renderer.isAnimating ? policy.fps : 0)
+        let fps = dirty ? 120 : (wasAnimating || renderer.isAnimating ? policy.fps : 0)
         let active = policy.visible && fps > 0
         if active && currentFPS != fps {
             currentFPS = fps
@@ -99,7 +101,9 @@ final class MetalFrameDriver: NSObject, @unchecked Sendable {
         // Serialize enqueue with visibility publication so a final tick cannot
         // race past a hide followed by releaseResources.
         state.withLockUnchecked { state in
-            guard !state.stopped, state.policy.visible,
+            let finalFrame = wasAnimating && !continuous
+            wasAnimating = continuous
+            guard !state.stopped, state.policy.visible, finalFrame ||
                   state.dirty || (continuous && state.policy.fps > 0) else { return }
             SwiftalSignpost.event("VsyncTick")
             if Thread.isMainThread { renderer.recordMainThreadTick() }

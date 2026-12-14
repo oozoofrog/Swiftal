@@ -13,6 +13,46 @@ public final class SwiftalHostView: NSView {
     public let metalView: SwiftalMetalView
     public let engine: SwiftalEngine
 
+    public var allowsKeyboardFocus: Bool {
+        get { metalView.allowsKeyboardFocus }
+        set { metalView.allowsKeyboardFocus = newValue }
+    }
+
+    public var onKeyDown: ((NSEvent) -> Bool)? {
+        get { metalView.onKeyDown }
+        set { metalView.onKeyDown = newValue }
+    }
+
+    public var onEscape: (() -> Void)? {
+        get { metalView.onEscape }
+        set { metalView.onEscape = newValue }
+    }
+
+    public var focusedID: String? { engine.focusedID }
+    public func setFocus(id: String?) {
+        if id != nil && allowsKeyboardFocus { window?.makeFirstResponder(metalView) }
+        engine.setFocus(id: id)
+    }
+
+    public var scrollOffsetY: Float { engine.scrollOffsetY }
+    public var scrollContentHeight: Float { engine.scrollContentHeight }
+    public var scrollViewportHeight: Float { engine.scrollViewportHeight }
+    public var scrollOverflow: Float { engine.scrollOverflow }
+    public var onScrollChange: (@Sendable (Float) -> Void)? {
+        get { engine.onScrollChange }
+        set { engine.onScrollChange = newValue }
+    }
+    public func setScrollOffsetY(_ offset: Float) { engine.setScrollOffsetY(offset) }
+    public func playScrollTransition(_ transition: ScrollTransition) { engine.playScrollTransition(transition) }
+    public func scrollBy(deltaY: Float) { engine.scrollBy(deltaY: deltaY) }
+
+    public func playCRTTransition(_ transition: CRTTransition,
+                                  completion: (@MainActor @Sendable () -> Void)? = nil) {
+        metalView.renderer.playCRTTransition(transition, completion: completion)
+    }
+
+    public func stopCRTTransition() { metalView.renderer.stopCRTTransition() }
+
     public var allowsWindowDrag: Bool {
         get { metalView.allowsWindowDrag }
         set { metalView.allowsWindowDrag = newValue }
@@ -120,6 +160,10 @@ public final class SwiftalHostView: NSView {
             guard size.width > 0, size.height > 0 else { return }
             engine?.setViewport(size, scale: scale)
         }
+        metalView.onScroll = { [weak engine] delta in engine?.scrollBy(deltaY: delta) }
+        metalView.onFocusMove = { [weak engine] backwards in engine?.moveFocus(backwards: backwards) ?? false }
+        metalView.onActivate = { [weak engine] in engine?.activateFocus() ?? false }
+        metalView.onAdjust = { [weak engine] delta in engine?.adjustFocus(delta) ?? false }
         metalView.onPointerTap = { [weak engine] point in
             engine?.handleTap(at: point) ?? false
         }
@@ -254,6 +298,11 @@ public enum SwiftalSnapshot {
         streams: [GPURingStream] = [],
         crtEnvelope: CRTEnvelope = .identity,
         screenEffect: CRTScreenEffect = .off,
+        envelope: CRTEnvelope? = nil,
+        transition: CRTTransition? = nil,
+        scrollTransition: ScrollTransition? = nil,
+        scrollOffsetY: Float = 0,
+        focusedID: String? = nil,
         animationClock: Double = 0,
         device: MTLDevice? = MTLCreateSystemDefaultDevice()
     ) throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
@@ -268,7 +317,9 @@ public enum SwiftalSnapshot {
         )
         let scene = engine.buildSceneSync(viewport: viewport, scale: scale, clearColor: clearColor)
         let image = try renderer.renderOffscreen(scene: scene, streams: streams, crtEnvelope: crtEnvelope,
-                                                 screenEffect: screenEffect, animationClock: animationClock)
+                                                 screenEffect: screenEffect, envelope: envelope, transition: transition,
+                                                 scrollTransition: scrollTransition, scrollOffsetY: scrollOffsetY,
+                                                 focusedID: focusedID, animationClock: animationClock)
         return (image, scene, renderer.metrics)
     }
 }

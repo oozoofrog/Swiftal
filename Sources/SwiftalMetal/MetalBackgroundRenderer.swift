@@ -83,7 +83,42 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var lastPresentation = 0.0
     }
     private let timing = OSAllocatedUnfairLock(initialState: Timing())
+    private struct Presentation: Sendable {
+        var offset: Float = 0
+        var scroll: ScrollTransition?
+        var transition: CRTTransition?
+        var focus: AccessibilityNode?
+
+        func uniforms(at time: Double, clockDriven: Bool) -> PresentationUniforms {
+            let epoch = floor(time / GPUMotionClock.wrapPeriod)
+            func timing(_ timeline: GPUTimeline?) -> SIMD4<Float> {
+                guard let timeline else { return .zero }
+                var start = timeline.startTime - epoch * GPUMotionClock.wrapPeriod
+                if timeline.repeats && timeline.duration > 0 && start < 0 {
+                    start.formTruncatingRemainder(dividingBy: Double(timeline.duration))
+                }
+                return SIMD4(Float(start), timeline.duration, Float(timeline.curve.rawValue), timeline.repeats ? 1 : 0)
+            }
+            var crt = SIMD4<Float>.zero
+            if let transition {
+                crt = SIMD4(Float(transition.kind.rawValue + 1), transition.intensity,
+                            Float(transition.seed % 65521) / 256, 0)
+            }
+            return PresentationUniforms(state: SIMD4(Float(epoch), scroll?.from ?? offset,
+                                                     scroll?.to ?? offset, clockDriven ? 1 : 0),
+                                        scrollTime: timing(scroll?.timeline),
+                                        crtTime: timing(transition?.timeline), crt: crt)
+        }
+    }
+
+    private struct PresentationUniforms {
+        var state, scrollTime, crtTime, crt: SIMD4<Float>
+    }
+
     private struct Input {
+        var presentation = Presentation()
+        var animationEnd: Double = 0
+        var generation: UInt64 = 0
         var subscriptions = [UInt32: UUID]()
         var scene: RenderScene?
         var screenEffect = CRTScreenEffect.off
@@ -99,7 +134,73 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     private var lastEncodedSerial: UInt64?
 
     public var metrics: RenderMetrics { telemetry.withLock { $0 } }
-    public var isAnimating: Bool { input.withLock { $0.animatedPrimitiveCount > 0 } }
+    public var isAnimating: Bool {
+        let time = GPUMotionClock.now()
+        return input.withLock { state in
+            state.animationEnd > time || (state.presentation.transition?.timeline.end ?? 0) > time
+                || (state.presentation.scroll?.timeline.end ?? 0) > time
+                || (state.screenEffect.enabled && state.screenEffect.clockDriven && state.screenEffect.glitchIntensity > 0)
+        }
+    }
+
+    package var submittedScene: RenderScene? { input.withLock { $0.scene } }
+
+    public var scrollOffsetY: Float {
+        input.withLock { $0.presentation.scroll?.offset(at: GPUMotionClock.now()) ?? $0.presentation.offset }
+    }
+
+    public func setScrollOffsetY(_ offset: Float) {
+        input.withLock { state in
+            state.presentation.scroll = nil
+            state.presentation.offset = min(state.scene?.scrollOverflow ?? 0, max(0, offset))
+            return state.wake
+        }?()
+    }
+
+    public func scrollBy(deltaY: Float) { setScrollOffsetY(scrollOffsetY + deltaY) }
+
+    public func playScrollTransition(_ transition: ScrollTransition) {
+        input.withLock { state in
+            let limit = state.scene?.scrollOverflow ?? 0
+            state.presentation.scroll = transition.clamped(to: limit)
+            return state.wake
+        }?()
+    }
+
+    public func setFocus(id: String?) {
+        input.withLock { state in
+            state.presentation.focus = id.flatMap { key in
+                state.scene?.accessibilityNodes.first { $0.focusID == key && $0.isEnabled }
+            }
+            return state.wake
+        }?()
+    }
+
+    public func playCRTTransition(_ transition: CRTTransition,
+                                  completion: (@MainActor @Sendable () -> Void)? = nil) {
+        let (generation, wake) = input.withLock { state in
+            state.generation &+= 1
+            state.presentation.transition = transition
+            return (state.generation, state.wake)
+        }
+        wake?()
+        guard let completion, transition.timeline.end.isFinite else { return }
+        // Works even when the window is occluded. Validate on the delivery queue,
+        // so a reopen cancels an already queued close.
+        let delay = max(0, transition.timeline.end - GPUMotionClock.now())
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard self?.input.withLock({ $0.generation == generation }) == true else { return }
+            completion()
+        }
+    }
+
+    public func stopCRTTransition() {
+        input.withLock { state in
+            state.generation &+= 1
+            state.presentation.transition = nil
+            return state.wake
+        }?()
+    }
 
     public convenience init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) throws {
         if let device, device.registryID != MTLCreateSystemDefaultDevice()?.registryID {
@@ -133,7 +234,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
 
     private func publishResources() {
         var resources = MetalResourceSnapshot()
-        for frame in frames { frame.addResources(to: &resources) }
+        var counted = Set<ObjectIdentifier>()
+        for frame in frames { frame.addResources(to: &resources, counted: &counted) }
         context.update(ObjectIdentifier(self), resources: resources)
     }
 
@@ -158,8 +260,19 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
 
     public func submit(scene: RenderScene) {
         let animated = scene.animatedPrimitiveCount
+        let end = scene.primitives.reduce(0.0) { end, item -> Double in
+            if item.motion.isAnimated { return .infinity }
+            guard let fx = item.effect, fx.speed != 0 else { return end }
+            return fx.duration > 0 ? max(end, fx.startTime + Double(fx.duration)) : .infinity
+        }
         SwiftalSignpost.event("SceneSubmit")
         input.withLock { state in
+            state.animationEnd = end
+            state.presentation.offset = min(state.presentation.offset, scene.scrollOverflow)
+            state.presentation.scroll = state.presentation.scroll?.clamped(to: scene.scrollOverflow)
+            if let id = state.presentation.focus?.focusID {
+                state.presentation.focus = scene.accessibilityNodes.first { $0.focusID == id && $0.isEnabled }
+            }
             state.scene = scene
             state.serial &+= 1
             state.animatedPrimitiveCount = animated
@@ -170,6 +283,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     /// Wake the display link without changing the scene serial or invalidating layout.
     public func setCRTEnvelope(_ envelope: CRTEnvelope) {
         input.withLock { state in
+            state.generation &+= 1
+            state.presentation.transition = nil
             state.envelope = envelope
             return state.wake
         }?()
@@ -260,6 +375,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             do {
                 _ = try encode(scene, streams: snapshot.streams, target: drawable.texture,
                                drawable: drawable, serial: snapshot.serial, crtEnvelope: snapshot.envelope,
+                               presentation: snapshot.presentation,
                                screenEffect: snapshot.screenEffect, animationClock: timestamp,
                                drawableWaitMS: drawableWaitMS, slotPreacquired: true,
                                animatedCount: snapshot.animatedPrimitiveCount, schedulingDelay: delay)
@@ -297,6 +413,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     private func encode(_ scene: RenderScene, streams: [UInt32: GPURingStream],
                         target: MTLTexture, drawable: CAMetalDrawable? = nil,
                         serial: UInt64? = nil, crtEnvelope: CRTEnvelope = .identity,
+                        presentation: Presentation = Presentation(),
                         screenEffect: CRTScreenEffect = .off, animationClock: Double = 0,
                         drawableWaitMS: Double = 0, slotPreacquired: Bool = false,
                         animatedCount: Int, schedulingDelay: Double = 0) throws -> Pending {
@@ -308,18 +425,29 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let encodeSignpost = SwiftalSignpost.begin("Encode")
         let start = CACurrentMediaTime()
         let isGPUOnly = serial != nil && serial == lastEncodedSerial
+        let needsSlot = serial != nil && serial != frame.serial
+        let peer = needsSlot && scene.scrollOverflow > 0 ? frames.first { $0.serial == serial } : nil
         let (rebuilt, page) = try frame.prepare(scene, serial: serial, context: context,
-                                                owner: ObjectIdentifier(self))
-        if !screenEffect.enabled { dropIntermediates() }
+                                                owner: ObjectIdentifier(self), sharing: peer)
+        var presentation = presentation
+        if let transition = presentation.transition, transition.kind != .powerOff,
+           animationClock >= transition.timeline.end {
+            presentation.transition = nil
+        }
+        let glitch = presentation.transition?.kind == .glitch
+        let power = presentation.transition != nil && !glitch
+        let postProcess = screenEffect.enabled || glitch
+        if !postProcess { dropIntermediates() }
         let hadIntermediate = frame.intermediate
         let pass = MTLRenderPassDescriptor()
         let attachment = pass.colorAttachments[0]!
-        let intermediate = screenEffect.enabled ? try frame.sceneTexture(for: target) : nil
+        let intermediate = postProcess ? try frame.sceneTexture(for: target) : nil
         attachment.texture = intermediate ?? target
         attachment.loadAction = .clear
         attachment.storeAction = .store
         let c = scene.clearColor
-        attachment.clearColor = MTLClearColorMake(Double(c.r*c.a), Double(c.g*c.a), Double(c.b*c.a), Double(c.a))
+        attachment.clearColor = power ? MTLClearColorMake(0, 0, 0, 0)
+            : MTLClearColorMake(Double(c.r*c.a), Double(c.g*c.a), Double(c.b*c.a), Double(c.a))
         guard let command = context.commands.makeCommandBuffer(),
               let encoder = command.makeRenderCommandEncoder(descriptor: pass)
         else {
@@ -330,21 +458,35 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         stats.primitiveCount = scene.primitives.count
         stats.animatedPrimitiveCount = animatedCount
         stats.drawableWaitMS = drawableWaitMS
+        var uniforms = Uniforms(
+            viewport: SIMD2(scene.viewport.width, scene.viewport.height),
+            pixel: 1 / scene.scale, flash: crtEnvelope.flash,
+            scale: SIMD2(crtEnvelope.scaleX, crtEnvelope.scaleY),
+            brightness: crtEnvelope.brightness, alpha: crtEnvelope.alpha,
+            clock: GPUMotionClock.wrapped(animationClock)
+        )
+        if let fx = crtEnvelope.phosphor {
+            uniforms.beam = SIMD4(fx.beamWidthFraction, fx.beamHeight, fx.beamOpacity, fx.dotOpacity)
+            uniforms.raster = SIMD2(fx.scanlineOpacity, fx.bloomOpacity)
+        }
+        var animation = presentation.uniforms(at: animationClock, clockDriven: screenEffect.clockDriven)
         do {
             defer { encoder.endEncoding() }
-            var uniforms = Uniforms(
-                viewport: SIMD2(scene.viewport.width, scene.viewport.height),
-                pixel: 1 / scene.scale, flash: crtEnvelope.flash,
-                scale: SIMD2(crtEnvelope.scaleX, crtEnvelope.scaleY),
-                brightness: crtEnvelope.brightness, alpha: crtEnvelope.alpha,
-                clock: GPUMotionClock.wrapped(animationClock)
-            )
-            if let fx = crtEnvelope.phosphor {
-                uniforms.beam = SIMD4(fx.beamWidthFraction, fx.beamHeight, fx.beamOpacity, fx.dotOpacity)
-                uniforms.raster = SIMD2(fx.scanlineOpacity, fx.bloomOpacity)
-            }
+            encoder.setVertexBytes(&animation, length: MemoryLayout<PresentationUniforms>.stride, index: 3)
+            encoder.setFragmentBytes(&animation, length: MemoryLayout<PresentationUniforms>.stride, index: 3)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+            func drawOverlay(_ primitive: RenderPrimitive) {
+                var instance = Instance(primitive)
+                encoder.setRenderPipelineState(shaders.shapes)
+                encoder.setVertexBytes(&instance, length: MemoryLayout<Instance>.stride, index: 0)
+                encoder.setFragmentBytes(&instance, length: MemoryLayout<Instance>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                stats.drawCallCount += 1
+            }
+            if power && c.a > 0 {
+                drawOverlay(RenderPrimitive(frame: Rect2D(origin: .zero, size: scene.viewport), kind: .roundedRect, fill: c))
+            }
             if frame.shapeCount > 0, let shapes = frame.shapes.storage {
                 encoder.drawBatch(shaders.shapes, shapes, count: frame.shapeCount)
                 stats.drawCallCount += 1
@@ -359,7 +501,11 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 encoder.drawBatch(shaders.text, glyphs, count: frame.glyphCount)
                 stats.drawCallCount += 1
             }
-            if crtEnvelope.phosphor != nil {
+            if let focus = presentation.focus {
+                drawOverlay(RenderPrimitive(frame: focus.frame, kind: .roundedRect, borderColor: .cyan,
+                    borderWidth: 2, cornerRadius: 4, clipRect: focus.clipRect, scrollGroup: focus.scrollGroup))
+            }
+            if power || crtEnvelope.phosphor != nil {
                 encoder.setRenderPipelineState(shaders.emission)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 stats.drawCallCount += 1
@@ -375,9 +521,12 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             }
             post.setRenderPipelineState(shaders.crt)
             post.setFragmentTexture(intermediate, index: 0)
+            post.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+            post.setFragmentBytes(&animation, length: MemoryLayout<PresentationUniforms>.stride, index: 3)
             let fx = screenEffect
             var controls = SIMD8(fx.curvature, fx.scanlineIntensity, fx.grilleIntensity, fx.chromaticAberration,
                                  fx.vignette, fx.bloom, fx.glitchIntensity, fx.time)
+            if !screenEffect.enabled { controls = .zero }
             post.setFragmentBytes(&controls, length: MemoryLayout.size(ofValue: controls), index: 0)
             post.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             post.endEncoding()
@@ -390,7 +539,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             command.present(drawable)
         }
         let uploaded = frame.sparkSlots.isEmpty ? 0 : frame.spark.uploadBytes
-        if rebuilt || intermediate !== hadIntermediate || uploaded > 0 { publishResources() }
+        if rebuilt || needsSlot || intermediate !== hadIntermediate || uploaded > 0 { publishResources() }
         stats.textBatchReuses = frames.reduce(0) { $0 &+ $1.batchReuseCount }
         stats.shapedLineHits = frames.reduce(0) { $0 &+ $1.shapedHitCount }
         stats.shapedLineMisses = frames.reduce(0) { $0 &+ $1.shapeMissCount }
@@ -495,12 +644,23 @@ extension MetalBackgroundRenderer {
     public func renderOffscreen(scene: RenderScene, streams: [GPURingStream] = [],
                                 crtEnvelope: CRTEnvelope = .identity,
                                 screenEffect: CRTScreenEffect = .off,
+                                envelope: CRTEnvelope? = nil,
+                                transition: CRTTransition? = nil,
+                                scrollTransition: ScrollTransition? = nil,
+                                scrollOffsetY: Float = 0,
+                                focusedID: String? = nil,
                                 animationClock: Double = 0) throws -> CGImage {
         try offscreen { [self] in
             var sources = input.withLock { $0.streams }
             for stream in streams { sources[stream.id] = stream }
             let texture = try target(scene)
-            _ = try encode(scene, streams: sources, target: texture, crtEnvelope: crtEnvelope,
+            let limit = scene.scrollOverflow
+            let scroll = scrollTransition?.clamped(to: limit)
+            let focus = focusedID.flatMap { id in scene.accessibilityNodes.first { $0.focusID == id && $0.isEnabled } }
+            let presentation = Presentation(offset: min(limit, max(0, scrollOffsetY)), scroll: scroll,
+                                            transition: transition, focus: focus)
+            _ = try encode(scene, streams: sources, target: texture, crtEnvelope: envelope ?? crtEnvelope,
+                           presentation: presentation,
                            screenEffect: screenEffect, animationClock: animationClock,
                            animatedCount: scene.animatedPrimitiveCount).finish()
             let w = texture.width, h = texture.height
@@ -527,6 +687,7 @@ extension MetalBackgroundRenderer {
             guard let scene = snapshot.scene else { throw MetalRenderError.noScene }
             return try encode(scene, streams: snapshot.streams, target: target(scene),
                               serial: snapshot.serial, crtEnvelope: snapshot.envelope,
+                               presentation: snapshot.presentation,
                               screenEffect: screenEffect ?? snapshot.screenEffect,
                               animationClock: animationClock, animatedCount: snapshot.animatedPrimitiveCount).finish()
         }
@@ -571,6 +732,6 @@ extension MetalBackgroundRenderer {
 
 private extension RenderScene {
     var animatedPrimitiveCount: Int {
-        primitives.reduce(0) { $0 + ($1.motion.isAnimated ? 1 : 0) }
+        primitives.reduce(0) { $0 + ($1.motion.isAnimated || ($1.effect?.speed ?? 0) != 0 ? 1 : 0) }
     }
 }

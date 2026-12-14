@@ -11,6 +11,8 @@ struct ResolveContext {
     var foreground: ColorRGBA = .text
     var font: FontSpec = .body
     var tracking: Float?
+    var lineLimit: Int??
+    var truncationMode: TextTruncationMode?
     var textAlignment: TextAlignment = .leading
     let measurer: any TextMeasurer
 
@@ -80,6 +82,7 @@ enum Identity {
 }
 
 enum NodeTag: UInt64 {
+    case scroll = 0x5343
     case vstack = 0x5653, hstack = 0x4853, zstack = 0x5A53, spacer = 0x5350
     case text = 0x5458, shape = 0x5348, line = 0x4C4E, canvas = 0x4356
     case padding = 0x5044, frame = 0x4652, decoration = 0x4443, decorationContent = 0x4443_0001

@@ -120,3 +120,103 @@ public enum FrameRatePolicy: Equatable, Hashable, Sendable {
         }
     }
 }
+
+public enum GPUProceduralEffect: UInt32, Sendable, Hashable, Codable {
+    case grid, shimmer, scanline, stripes, sparks, pulse
+}
+
+/// Speed is in cycles per second. A nonpositive duration loops indefinitely.
+/// Parameters x/y override pitch and stroke in points. z/w offset the local origin.
+public struct GPUEffectDescriptor: Sendable, Hashable, Codable {
+    public var kind: GPUProceduralEffect
+    public var parameters: SIMD4<Float>
+    public var speed, phase: Float
+    public var seed: UInt32
+    public var startTime: Double
+    public var duration: Float
+
+    public init(kind: GPUProceduralEffect, parameters: SIMD4<Float> = .zero,
+                speed: Float = 1, phase: Float = 0, seed: UInt32 = 0,
+                startTime: Double = 0, duration: Float = 0) {
+        self.kind = kind
+        self.parameters = parameters
+        self.speed = speed
+        self.phase = phase
+        self.seed = seed
+        self.startTime = startTime
+        self.duration = duration
+    }
+}
+
+public enum GPUTimingCurve: UInt32, Sendable, Hashable, Codable {
+    case linear, easeInOut, easeOut
+}
+
+public struct GPUTimeline: Sendable, Hashable, Codable {
+    public var startTime: Double
+    public var duration: Float
+    public var curve: GPUTimingCurve
+    public var repeats: Bool
+
+    public init(startTime: Double = GPUMotionClock.now(), duration: Float,
+                curve: GPUTimingCurve = .linear, repeats: Bool = false) {
+        self.startTime = startTime
+        self.duration = duration
+        self.curve = curve
+        self.repeats = repeats
+    }
+
+    package var end: Double {
+        repeats && duration > 0 ? .infinity : startTime + Double(max(0, duration))
+    }
+
+    // CPU mirror for input and accessibility queries during GPU interpolation.
+    package func progress(at time: Double) -> Float {
+        guard time >= startTime else { return 0 }
+        guard duration > 0 else { return 1 }
+        let elapsed = (time - startTime) / Double(duration)
+        let t = Float(repeats ? elapsed - floor(elapsed) : min(1, elapsed))
+        switch curve {
+        case .linear: return t
+        case .easeInOut: return t * t * (3 - 2 * t)
+        case .easeOut: return 1 - (1 - t) * (1 - t) * (1 - t)
+        }
+    }
+}
+
+public enum CRTTransitionKind: UInt32, Sendable, Hashable, Codable {
+    case powerOn, powerOff, glitch
+}
+
+public struct CRTTransition: Sendable, Hashable, Codable {
+    public var kind: CRTTransitionKind
+    public var timeline: GPUTimeline
+    public var intensity: Float
+    public var seed: UInt32
+
+    public init(kind: CRTTransitionKind, timeline: GPUTimeline, intensity: Float = 1, seed: UInt32 = 0) {
+        self.kind = kind
+        self.timeline = timeline
+        self.intensity = intensity
+        self.seed = seed
+    }
+}
+
+public struct ScrollTransition: Sendable, Hashable {
+    public var from, to: Float
+    public var timeline: GPUTimeline
+
+    public init(from: Float, to: Float, timeline: GPUTimeline) {
+        self.from = from
+        self.to = to
+        self.timeline = timeline
+    }
+
+    package func clamped(to overflow: Float) -> Self {
+        Self(from: min(overflow, max(0, from)), to: min(overflow, max(0, to)), timeline: timeline)
+    }
+
+    package func offset(at time: Double) -> Float {
+        from + (to - from) * timeline.progress(at: time)
+    }
+}

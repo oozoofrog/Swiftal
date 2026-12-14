@@ -20,8 +20,18 @@ struct Instance {
         border = p.borderColor.simd
         style = .init(p.cornerRadius, p.borderWidth, p.glowRadius, p.opacity)
         params = .init(p.param0, p.param1, p.param2, p.param3)
-        info = .init(p.kind.rawValue, 0, 0, 0)
+        info = .init(p.kind.rawValue, 0, 0, p.scrollGroup == 0 ? 0 : 1)
         motion = .init(p.motion.pivot.x, p.motion.pivot.y, p.motion.rate, p.motion.phase)
+        // Effects reuse the rectangle's unused params and rotation fields. Split
+        // start time into 256s epochs and a remainder to preserve subframe precision.
+        if let fx = p.effect, p.kind == .roundedRect || p.kind == .chamferRect {
+            params = fx.parameters
+            info.y = fx.kind.rawValue + 1
+            info.z = fx.seed
+            let epoch = floor(fx.startTime / GPUMotionClock.wrapPeriod)
+            info.w |= UInt32(bitPattern: Int32(exactly: epoch) ?? 0) << 1
+            motion = SIMD4(fx.speed, fx.phase, GPUMotionClock.wrapped(fx.startTime), fx.duration)
+        }
     }
 }
 

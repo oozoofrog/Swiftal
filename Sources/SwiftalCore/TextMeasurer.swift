@@ -3,8 +3,23 @@ import CoreText
 import Foundation
 import os
 
+public enum TextTruncationMode: Sendable, Hashable { case none, tail, middle }
+
 public protocol TextMeasurer: Sendable {
     func measure(_ text: String, font: FontSpec, maxWidth: Float?) -> Size2D
+    func measure(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
+                 truncationMode: TextTruncationMode) -> Size2D
+}
+
+extension TextMeasurer {
+    public func measure(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
+                        truncationMode: TextTruncationMode) -> Size2D {
+        var size = measure(text, font: font, maxWidth: maxWidth)
+        if let lineLimit {
+            size.height = min(size.height, Float(max(1, lineLimit)) * measure("M", font: font, maxWidth: nil).height)
+        }
+        return size
+    }
 }
 
 /// Thread-safe CoreText measurer usable off the main thread during background layout.
@@ -14,7 +29,9 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
     private struct CacheKey: Hashable {
         let text: String
         let font: FontSpec
-        let maxWidthBucket: Int
+        let width: Float?
+        let limit: Int?
+        let mode: TextTruncationMode
     }
 
     private let cache = OSAllocatedUnfairLock(initialState: [CacheKey: Size2D]())
@@ -23,39 +40,68 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
     public init() {}
 
     public func measure(_ text: String, font: FontSpec, maxWidth: Float? = nil) -> Size2D {
-        if text.isEmpty {
-            return Size2D(width: 0, height: ceil(font.size * 1.25))
-        }
-        let bucket = maxWidth.map { Int(($0 * 2).rounded()) } ?? -1
-        let key = CacheKey(text: text, font: font, maxWidthBucket: bucket)
-        if let hit = cache.withLock({ $0[key] }) {
-            return hit
-        }
-        let attrStr = Self.attributedString(text, font: font)
-        let measured: Size2D
-        if let maxWidth, maxWidth > 0 {
-            let framesetter = CTFramesetterCreateWithAttributedString(attrStr)
-            let fit = CTFramesetterSuggestFrameSizeWithConstraints(
-                framesetter,
-                CFRange(location: 0, length: 0),
-                nil,
-                CGSize(width: CGFloat(maxWidth), height: .greatestFiniteMagnitude),
-                nil
-            )
-            measured = Size2D(width: Float(ceil(fit.width)), height: Float(ceil(max(fit.height, CGFloat(font.size * 1.2)))))
-        } else {
-            let line = CTLineCreateWithAttributedString(attrStr)
-            var ascent: CGFloat = 0
-            var descent: CGFloat = 0
-            var leading: CGFloat = 0
-            let width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
-            measured = Size2D(width: Float(ceil(max(0, width))), height: Float(ceil(max(ascent + descent + leading, CGFloat(font.size * 1.2)))))
-        }
+        measure(text, font: font, maxWidth: maxWidth, lineLimit: nil)
+    }
+
+    public func measure(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
+                        truncationMode: TextTruncationMode = .tail) -> Size2D {
+        let key = CacheKey(text: text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
+        if let hit = cache.withLock({ $0[key] }) { return hit }
+        let layout = Self.layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
+        let measured = layout.size
+        guard layout.cacheable else { return measured }
         cache.withLock { store in
             if store.count >= maxEntries { store.removeAll(keepingCapacity: true) }
             store[key] = measured
         }
         return measured
+    }
+
+    package struct Row {
+        package let line: CTLine
+        package let width, baseline: CGFloat
+    }
+
+    package static func layout(_ text: String, font: FontSpec, width: Float?, limit: Int?,
+                               mode: TextTruncationMode) -> (rows: [Row], size: Size2D, cacheable: Bool) {
+        let maxWidth = width.flatMap { $0.isFinite ? Double(max(0, $0)) : nil } ?? 1e9
+        let (string, cacheable) = attributedStringWithCacheability(text, font: font)
+        let typesetter = CTTypesetterCreateWithAttributedString(string)
+        let source = text as NSString
+        var rows = [Row]()
+        var offset = 0
+        var height: CGFloat = 0, widest: CGFloat = 0
+        var constrained = false
+        repeat {
+            let remaining = source.length - offset
+            var count = CTTypesetterSuggestLineBreak(typesetter, offset, maxWidth)
+            if count == 0 && remaining > 0 { count = source.rangeOfComposedCharacterSequence(at: offset).length }
+            var line = CTTypesetterCreateLine(typesetter, CFRange(location: offset, length: count))
+            let last = rows.count + 1 >= max(1, limit ?? Int.max)
+            let newline = count > 0 && CharacterSet.newlines.contains(UnicodeScalar(source.character(at: offset + count - 1)) ?? " ")
+            if count < remaining && !newline { constrained = true }
+            if last && mode != .none && (count < remaining || newline || CTLineGetTypographicBounds(line, nil, nil, nil) > maxWidth) {
+                let token = CTLineCreateWithAttributedString(attributedString("…", font: font))
+                let tail = source.substring(from: offset).components(separatedBy: .newlines)
+                let full = CTLineCreateWithAttributedString(attributedString(tail.joined(separator: " "), font: font))
+                if tail.count > 1 && CTLineGetTypographicBounds(full, nil, nil, nil) <= maxWidth {
+                    line = CTLineCreateWithAttributedString(attributedString(tail[0] + "…", font: font))
+                } else {
+                    line = CTLineCreateTruncatedLine(full, maxWidth, mode == .middle ? .middle : .end, token) ?? token
+                }
+            }
+            var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+            let advance = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+            let rowHeight = ceil(max(ascent + descent + leading, CGFloat(font.size * 1.2)))
+            rows.append(Row(line: line, width: advance, baseline: height + (rowHeight + ascent - descent) / 2))
+            height += rowHeight
+            widest = max(widest, advance)
+            offset += count
+            if last || remaining == 0 || (offset == source.length && !newline) { break }
+        } while true
+        // Preserve the break width when the layout is replayed by the atlas.
+        let measured = constrained && width?.isFinite == true ? maxWidth : min(maxWidth, ceil(widest))
+        return (rows, Size2D(width: Float(measured), height: Float(height)), cacheable)
     }
 
     package static func attributedString(_ text: String, font: FontSpec) -> CFAttributedString {

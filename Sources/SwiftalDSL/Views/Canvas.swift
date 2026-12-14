@@ -36,6 +36,12 @@ public struct PrimitiveEmitter: Sendable {
         textRuns.append(run)
     }
 
+    public mutating func effect(_ descriptor: GPUEffectDescriptor, in frame: Rect2D, color: ColorRGBA,
+                                border: ColorRGBA = .clear, cornerRadius: Float = 0) {
+        emit(RenderPrimitive(frame: frame, kind: .roundedRect, fill: color, borderColor: border,
+                             borderWidth: border.a > 0 ? 1 : 0, cornerRadius: cornerRadius, effect: descriptor))
+    }
+
     public mutating func roundedRect(
         _ frame: Rect2D,
         fill: ColorRGBA,

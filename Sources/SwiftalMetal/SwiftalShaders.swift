@@ -40,22 +40,42 @@ extension Rect2D {
 }
 
 struct SwiftalShaders {
+    private final class BundleLocator {}
+
     let shapes, text, spark, emission: MTLRenderPipelineState
 
     let library: MTLLibrary
     let crt: MTLRenderPipelineState
     let usedPrecompiledLibrary: Bool
 
+    private static func locateResourceBundle() -> Bundle? {
+        let name = "Swiftal_SwiftalMetal.bundle"
+        let classBundle = Bundle(for: BundleLocator.self)
+        let candidates: [URL?] = [
+            Bundle.main.resourceURL?.appendingPathComponent(name),
+            Bundle.main.bundleURL.appendingPathComponent(name),
+            Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent(name),
+            classBundle.resourceURL?.appendingPathComponent(name),
+            classBundle.bundleURL.appendingPathComponent(name),
+            classBundle.bundleURL.deletingLastPathComponent().appendingPathComponent(name),
+        ]
+        for url in candidates.compactMap({ $0 }) {
+            if let bundle = Bundle(url: url) { return bundle }
+        }
+        return nil
+    }
+
     init(device: MTLDevice) throws {
+        let bundle = Self.locateResourceBundle()
         let library: MTLLibrary
-        if let url = Bundle.module.url(forResource: "SwiftalShaders", withExtension: "metallib") {
+        if let url = bundle?.url(forResource: "SwiftalShaders", withExtension: "metallib") {
             library = try device.makeLibrary(URL: url)
             usedPrecompiledLibrary = true
-        } else {
-            guard let url = Bundle.module.url(forResource: "SwiftalShaders", withExtension: "metal")
-            else { throw CocoaError(.fileNoSuchFile) }
+        } else if let url = bundle?.url(forResource: "SwiftalShaders", withExtension: "metal") {
             library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
             usedPrecompiledLibrary = false
+        } else {
+            throw CocoaError(.fileNoSuchFile)
         }
         self.library = library
         func pipeline(_ vertex: String, _ fragment: String, blend: Bool = true) throws -> MTLRenderPipelineState {

@@ -1,0 +1,73 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Swiftal",
+    platforms: [
+        .macOS(.v14)
+    ],
+    products: [
+        .library(name: "Swiftal", targets: ["Swiftal"]),
+        .library(name: "SwiftalCore", targets: ["SwiftalCore"]),
+        .library(name: "SwiftalDSL", targets: ["SwiftalDSL"]),
+        .library(name: "SwiftalMetal", targets: ["SwiftalMetal"]),
+        .executable(name: "SwiftalDemo", targets: ["SwiftalDemo"]),
+        .executable(name: "SwiftalBench", targets: ["SwiftalBench"])
+    ],
+    targets: [
+        .target(
+            name: "SwiftalCore",
+            linkerSettings: [
+                .linkedFramework("CoreText"),
+                .linkedFramework("CoreGraphics")
+            ]
+        ),
+        .target(
+            name: "SwiftalDSL",
+            dependencies: ["SwiftalCore"]
+        ),
+        .target(
+            name: "SwiftalMetal",
+            dependencies: ["SwiftalCore"],
+            linkerSettings: [
+                .linkedFramework("Metal"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("AppKit"),
+                .linkedFramework("CoreText"),
+                .linkedFramework("CoreGraphics")
+            ]
+        ),
+        .target(
+            name: "Swiftal",
+            dependencies: ["SwiftalCore", "SwiftalDSL", "SwiftalMetal"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("Metal")
+            ]
+        ),
+        .executableTarget(
+            name: "SwiftalDemo",
+            dependencies: ["Swiftal"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("Metal")
+            ]
+        ),
+        .executableTarget(
+            name: "SwiftalBench",
+            dependencies: ["Swiftal"]
+        ),
+        .testTarget(
+            name: "SwiftalDSLTests",
+            dependencies: ["SwiftalCore", "SwiftalDSL"]
+        ),
+        .testTarget(
+            name: "SwiftalMetalTests",
+            dependencies: ["SwiftalCore", "SwiftalMetal"]
+        ),
+        .testTarget(
+            name: "SwiftalTests",
+            dependencies: ["Swiftal"]
+        )
+    ]
+)

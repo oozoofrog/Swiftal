@@ -1,0 +1,180 @@
+import Foundation
+
+/// GPU instanced SDF primitive kinds supported by SwiftalMetal's single-pass uber-shader.
+public enum PrimitiveKind: UInt32, Equatable, Hashable, Sendable {
+    /// Continuous rounded rectangle (fill + border + optional outer glow).
+    case roundedRect = 0
+    /// Octagonal chamfered card (cut corners of size `cornerRadius`).
+    case chamferRect = 1
+    /// Circle or ring (`param0`: ring thickness; 0 = filled disc, >0 = stroked ring; `param1`: sweep fraction 0...1).
+    case circle = 2
+    /// Segmented or continuous progress/heat bar (`param0`: fill fraction 0...1, `param1`: segment count, `param2`: gap px).
+    case heatBar = 3
+    /// Anti-aliased glowing line segment (`param0..3` = x1, y1, x2, y2 in viewport points; `borderWidth` = stroke thickness).
+    case lineSegment = 4
+    /// Liquid-glass translucent card (`param0`: specular strength 0...1, `param1`: tint opacity 0...1, `cornerRadius`: radius).
+    case glassPanel = 5
+    /// Zero-copy GPU ring-buffer sparkline slot (`streamID` selects a registered `GPURingStream`, `param0`: stroke width, `param1`: fill alpha).
+    case sparklineSlot = 6
+}
+
+/// Flat POD-friendly render primitive emitted by SwiftalDSL's background layout pass
+/// and uploaded directly to a triple-buffered Metal instance buffer.
+public struct RenderPrimitive: Equatable, Sendable {
+    public var frame: Rect2D
+    public var kind: PrimitiveKind
+    public var fill: ColorRGBA
+    public var borderColor: ColorRGBA
+    public var borderWidth: Float
+    public var cornerRadius: Float
+    public var glowRadius: Float
+    public var opacity: Float
+    public var param0: Float
+    public var param1: Float
+    public var param2: Float
+    public var param3: Float
+    public var clipRect: Rect2D
+    public var zIndex: Int32
+    public var streamID: UInt32
+    public var nodeID: UInt64
+
+    public init(
+        frame: Rect2D,
+        kind: PrimitiveKind,
+        fill: ColorRGBA = .clear,
+        borderColor: ColorRGBA = .clear,
+        borderWidth: Float = 0,
+        cornerRadius: Float = 0,
+        glowRadius: Float = 0,
+        opacity: Float = 1,
+        param0: Float = 0,
+        param1: Float = 0,
+        param2: Float = 0,
+        param3: Float = 0,
+        clipRect: Rect2D = .infinite,
+        zIndex: Int32 = 0,
+        streamID: UInt32 = 0,
+        nodeID: UInt64 = 0
+    ) {
+        self.frame = frame
+        self.kind = kind
+        self.fill = fill
+        self.borderColor = borderColor
+        self.borderWidth = borderWidth
+        self.cornerRadius = cornerRadius
+        self.glowRadius = glowRadius
+        self.opacity = opacity
+        self.param0 = param0
+        self.param1 = param1
+        self.param2 = param2
+        self.param3 = param3
+        self.clipRect = clipRect
+        self.zIndex = zIndex
+        self.streamID = streamID
+        self.nodeID = nodeID
+    }
+}
+
+public struct TextRun: Equatable, Sendable {
+    public var text: String
+    public var frame: Rect2D
+    public var font: FontSpec
+    public var color: ColorRGBA
+    public var alignment: TextAlignment
+    public var opacity: Float
+    public var clipRect: Rect2D
+    public var zIndex: Int32
+    public var nodeID: UInt64
+
+    public init(
+        text: String,
+        frame: Rect2D,
+        font: FontSpec = .body,
+        color: ColorRGBA = .text,
+        alignment: TextAlignment = .leading,
+        opacity: Float = 1,
+        clipRect: Rect2D = .infinite,
+        zIndex: Int32 = 0,
+        nodeID: UInt64 = 0
+    ) {
+        self.text = text
+        self.frame = frame
+        self.font = font
+        self.color = color
+        self.alignment = alignment
+        self.opacity = opacity
+        self.clipRect = clipRect
+        self.zIndex = zIndex
+        self.nodeID = nodeID
+    }
+}
+
+public struct HitRegion: Equatable, Sendable {
+    public var nodeID: UInt64
+    public var frame: Rect2D
+    public var clipRect: Rect2D
+    public var zIndex: Int32
+    public var order: Int
+
+    public init(nodeID: UInt64, frame: Rect2D, clipRect: Rect2D = .infinite, zIndex: Int32 = 0, order: Int = 0) {
+        self.nodeID = nodeID
+        self.frame = frame
+        self.clipRect = clipRect
+        self.zIndex = zIndex
+        self.order = order
+    }
+}
+
+/// Complete immutable snapshot produced off the main thread by SwiftalDSL and consumed by SwiftalMetal.
+public struct RenderScene: Equatable, Sendable {
+    public var viewport: Size2D
+    public var scale: Float
+    public var clearColor: ColorRGBA
+    public var primitives: [RenderPrimitive]
+    public var textRuns: [TextRun]
+    public var hitRegions: [HitRegion]
+    public var revision: UInt64
+    public var layoutDurationUs: Double
+
+    public init(
+        viewport: Size2D = .zero,
+        scale: Float = 2,
+        clearColor: ColorRGBA = .ground,
+        primitives: [RenderPrimitive] = [],
+        textRuns: [TextRun] = [],
+        hitRegions: [HitRegion] = [],
+        revision: UInt64 = 0,
+        layoutDurationUs: Double = 0
+    ) {
+        self.viewport = viewport
+        self.scale = scale
+        self.clearColor = clearColor
+        self.primitives = primitives
+        self.textRuns = textRuns
+        self.hitRegions = hitRegions
+        self.revision = revision
+        self.layoutDurationUs = layoutDurationUs
+    }
+
+    /// Topmost hit region containing `point` (respecting clipRect, zIndex, and paint order).
+    public func hitTest(_ point: Point2D) -> UInt64? {
+        var best: HitRegion?
+        for region in hitRegions {
+            guard region.frame.contains(point), region.clipRect.contains(point) else { continue }
+            if let current = best {
+                if region.zIndex > current.zIndex || (region.zIndex == current.zIndex && region.order >= current.order) {
+                    best = region
+                }
+            } else {
+                best = region
+            }
+        }
+        return best?.nodeID
+    }
+}
+
+/// Seam implemented by SwiftalMetal (and mock backends in tests) to receive background-built scenes & streams.
+public protocol SwiftalSceneConsumer: AnyObject, Sendable {
+    func submit(scene: RenderScene)
+    func registerStream(_ stream: GPURingStream)
+}

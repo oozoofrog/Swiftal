@@ -1,0 +1,97 @@
+import Foundation
+import os
+
+/// Thread-safe, zero-layout-invalidation ring buffer feeding live scalar series directly
+/// into SwiftalMetal's GPU storage buffers (sparklines, waveforms, real-time telemetry).
+public final class GPURingStream: @unchecked Sendable {
+    private static let nextID = OSAllocatedUnfairLock(initialState: UInt32(1))
+
+    public let id: UInt32
+    public let capacity: Int
+    private let lock = NSLock()
+    private var values: ContiguousArray<Float>
+    private var head: Int = 0
+    private var count: Int = 0
+    private var _generation: UInt64 = 0
+    private var minValue: Float
+    private var maxValue: Float
+    private var onUpdate: (@Sendable (UInt32, UInt64) -> Void)?
+
+    public init(capacity: Int = 120, minValue: Float = 0, maxValue: Float = 1) {
+        let cap = max(2, capacity)
+        self.capacity = cap
+        self.id = Self.nextID.withLock { value in
+            let assigned = value
+            value &+= 1
+            if value == 0 { value = 1 }
+            return assigned
+        }
+        self.values = ContiguousArray<Float>(repeating: 0, count: cap)
+        self.minValue = minValue
+        self.maxValue = maxValue
+    }
+
+    public var generation: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _generation
+    }
+
+    public func setObserver(_ observer: (@Sendable (UInt32, UInt64) -> Void)?) {
+        lock.lock()
+        onUpdate = observer
+        lock.unlock()
+    }
+
+    public func push(_ sample: Float) {
+        lock.lock()
+        values[head] = sample
+        head = (head + 1) % capacity
+        if count < capacity { count += 1 }
+        _generation &+= 1
+        let gen = _generation
+        let observer = onUpdate
+        lock.unlock()
+        observer?(id, gen)
+    }
+
+    public func push<S: Sequence>(contentsOf samples: S) where S.Element == Float {
+        lock.lock()
+        for sample in samples {
+            values[head] = sample
+            head = (head + 1) % capacity
+            if count < capacity { count += 1 }
+        }
+        _generation &+= 1
+        let gen = _generation
+        let observer = onUpdate
+        lock.unlock()
+        observer?(id, gen)
+    }
+
+    /// Copies normalized [0, 1] chronological samples into `destination` without extra allocation.
+    @discardableResult
+    public func copyNormalized(into destination: inout [Float]) -> (count: Int, generation: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        let n = count
+        if destination.count < n {
+            destination = Array(repeating: 0, count: n)
+        }
+        let span = max(1e-6, maxValue - minValue)
+        let start = (head - n + capacity) % capacity
+        for i in 0..<n {
+            let raw = values[(start + i) % capacity]
+            let norm = (raw - minValue) / span
+            destination[i] = min(1, max(0, norm))
+        }
+        return (n, _generation)
+    }
+
+    public func snapshotNormalized() -> (values: [Float], generation: UInt64) {
+        var out: [Float] = []
+        let (n, gen) = copyNormalized(into: &out)
+        if out.count > n { out.removeLast(out.count - n) }
+        return (out, gen)
+    }
+}

@@ -29,6 +29,11 @@ let package = Package(
         .target(
             name: "SwiftalMetal",
             dependencies: ["SwiftalCore"],
+            exclude: ["compile-shaders.sh"],
+            resources: [
+                .copy("Resources/SwiftalShaders.metal"),
+                .copy("Resources/SwiftalShaders.metallib")
+            ],
             linkerSettings: [
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),

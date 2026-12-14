@@ -22,7 +22,7 @@ final class DynamicBuffer {
 }
 
 final class FrameBuffers {
-    private var intermediate: MTLTexture?
+    private(set) var intermediate: MTLTexture?
 
     func sceneTexture(for target: MTLTexture) throws -> MTLTexture {
         if let intermediate, intermediate.width == target.width, intermediate.height == target.height {
@@ -39,7 +39,22 @@ final class FrameBuffers {
 
     let shapes = DynamicBuffer()
     let glyphs = DynamicBuffer()
-    let atlas = GlyphAtlas()
+    weak var page: GlyphPage?
+    private var lastRuns = [TextRun]()
+    var batchReuseCount: UInt64 = 0
+    var shapedHitCount: UInt64 = 0
+    var shapeMissCount: UInt64 = 0
+    var glyphRasterMissCount: UInt64 = 0
+
+    func dropIntermediate() { intermediate = nil }
+
+    func addResources(to total: inout MetalResourceSnapshot) {
+        total.geometryBufferBytes += shapes.storage?.length ?? 0
+        total.glyphBufferBytes += glyphs.storage?.length ?? 0
+        total.streamBufferBytes += spark.bufferBytes
+        total.intermediateTextureBytes += intermediate?.allocatedSize ?? 0
+    }
+
     let spark = SparklinePipeline()
 
     // Only live submissions carry a serial. An offscreen render always prepares
@@ -50,46 +65,57 @@ final class FrameBuffers {
     var sparkSlots = [RenderPrimitive]()
 
     @discardableResult
-    func prepare(_ scene: RenderScene, serial: UInt64?, device: MTLDevice) throws -> Bool {
-        if let serial, serial == self.serial { return false }
+    func prepare(_ scene: RenderScene, serial: UInt64?, context: SwiftalMetalContext,
+                 owner: ObjectIdentifier) throws -> (rebuilt: Bool, page: GlyphPage?) {
+        let device = context.device
+        var current = page
+        if let serial, serial == self.serial, glyphCount == 0 || current != nil {
+            return (false, current)
+        }
         let signpost = SwiftalSignpost.begin("Prepare")
         defer { SwiftalSignpost.end("Prepare", signpost) }
         self.serial = nil
         shapeCount = 0
-        glyphCount = 0
-        sparkSlots.removeAll(keepingCapacity: true)
+        var nextSlots = [RenderPrimitive]()
         if !scene.primitives.isEmpty {
             let items = ordered(scene.primitives, by: \.zIndex)
             let buffer = try shapes.reserve(items.count * MemoryLayout<Instance>.stride, device: device)
             let destination = buffer.contents().bindMemory(to: Instance.self, capacity: items.count)
             for item in items {
                 if item.kind == .sparklineSlot {
-                    sparkSlots.append(item)
+                    nextSlots.append(item)
                 } else {
                     destination[shapeCount] = Instance(item)
                     shapeCount += 1
                 }
             }
         }
-        if !scene.textRuns.isEmpty {
-            let runs = ordered(scene.textRuns, by: \.zIndex)
-            let prepared = try atlas.prepare(runs, scale: scene.scale, device: device)
-            if !prepared.quads.isEmpty {
-                if prepared.changed || glyphs.storage == nil {
-                    do {
-                        _ = try glyphs.upload(prepared.quads, device: device)
-                    } catch {
-                        atlas.resetBatch()
-                        throw error
-                    }
-                }
-                glyphCount = prepared.quads.count
-            }
-        } else {
-            atlas.resetBatch()
+        if nextSlots != sparkSlots {
+            sparkSlots = nextSlots
+            spark.invalidate()
         }
+        if scene.textRuns.isEmpty {
+            glyphCount = 0
+            lastRuns = []
+            current = nil
+            context.clearScale(owner)
+        } else if let existing = current, existing.scale == scene.scale, lastRuns == scene.textRuns {
+            batchReuseCount &+= 1
+        } else {
+            let runs = ordered(scene.textRuns, by: \.zIndex)
+            let batch = try context.prepare(runs, scale: scene.scale, owner: owner)
+            if !batch.quads.isEmpty { _ = try glyphs.upload(batch.quads, device: device) }
+            glyphCount = batch.quads.count
+            lastRuns = scene.textRuns
+            current = batch.page
+            batchReuseCount &+= batch.reuses
+            shapedHitCount &+= batch.hits
+            shapeMissCount &+= batch.misses
+            glyphRasterMissCount &+= batch.rasters
+        }
+        page = current
         self.serial = serial
-        return true
+        return (true, current)
     }
 
     // Stable sort preserves paint order for equal z indices.
@@ -104,44 +130,83 @@ final class FrameBuffers {
 final class SparklinePipeline {
     private let samples = DynamicBuffer()
     private let instances = DynamicBuffer()
+    private struct PreparedStream {
+        let streamID: UInt32
+        let source: GPURingStream?
+        let sampleOffset: Int
+        let capacity: Int
+        var uploadedGeneration: UInt64?
+        var sampleCount = 0
+    }
+
+    private var prepared = [PreparedStream]()
+    private var indices = [UInt32: Int]()
     private var slots = [Instance]()
+    private var needsLayout = true
+    private var needsInstances = true
+    private(set) var uploadBytes = 0
+    var bufferBytes: Int { (samples.storage?.length ?? 0) + (instances.storage?.length ?? 0) }
+
+    func invalidate() {
+        prepared.removeAll(keepingCapacity: true)
+        needsLayout = true
+    }
 
     func encode(_ primitives: [RenderPrimitive], streams: [UInt32: GPURingStream],
                 encoder: MTLRenderCommandEncoder, state: MTLRenderPipelineState) throws -> Int {
-        var sources = [UInt32: GPURingStream]()
-        for p in primitives {
-            sources[p.streamID] = streams[p.streamID]
-        }
-        guard !sources.isEmpty else { return 0 }
-        let capacity = sources.values.reduce(0) { $0 + $1.capacity }
-        let buffer = try samples.reserve(capacity * MemoryLayout<Float>.stride, device: encoder.device)
-        var ranges = [UInt32: (UInt32, UInt32)]()
-        var offset = 0
-        let base = buffer.contents().assumingMemoryBound(to: Float.self)
-        for stream in sources.values {
-            let destination = UnsafeMutableBufferPointer(start: base + offset, count: stream.capacity)
-            let n = stream.copyNormalized(into: destination)
-            guard n >= 2 else { continue }
-            ranges[stream.id] = (UInt32(offset), UInt32(n))
-            offset += n
-        }
-        slots.removeAll(keepingCapacity: true)
-        for p in primitives where p.frame.width > 0 && p.frame.height > 0 {
-            guard let range = ranges[p.streamID] else { continue }
-            var slot = Instance(p)
-            // Resolve the occupied width at upload time so stream changes never require layout.
-            if p.param2 > Float(range.1) {
-                let width = p.frame.width * Float(range.1 - 1) / (p.param2 - 1)
-                slot.frame.x += p.frame.width - width
-                slot.frame.z = width
+        uploadBytes = 0
+        if needsLayout || prepared.contains(where: { streams[$0.streamID] !== $0.source }) {
+            needsLayout = true
+            prepared.removeAll(keepingCapacity: true)
+            indices.removeAll(keepingCapacity: true)
+            var capacity = 0
+            for p in primitives where indices[p.streamID] == nil {
+                let source = streams[p.streamID]
+                indices[p.streamID] = prepared.count
+                prepared.append(PreparedStream(streamID: p.streamID, source: source,
+                                               sampleOffset: capacity, capacity: source?.capacity ?? 0))
+                capacity += source?.capacity ?? 0
             }
-            slot.info.y = range.0
-            slot.info.z = range.1
-            slots.append(slot)
+            if capacity > 0 { _ = try samples.reserve(capacity * MemoryLayout<Float>.stride, device: encoder.device) }
+            needsLayout = false
+            needsInstances = true
         }
-        guard !slots.isEmpty else { return 0 }
+        guard let buffer = samples.storage else { return 0 }
+        let base = buffer.contents().assumingMemoryBound(to: Float.self)
+        for i in prepared.indices {
+            let entry = prepared[i]
+            let destination = UnsafeMutableBufferPointer(start: base + entry.sampleOffset, count: entry.capacity)
+            guard let update = entry.source?.copyNormalized(into: destination, unlessGeneration: entry.uploadedGeneration)
+            else { continue }
+            prepared[i].uploadedGeneration = update.generation
+            prepared[i].sampleCount = update.count
+            uploadBytes += update.count * MemoryLayout<Float>.stride
+            if entry.sampleCount != update.count { needsInstances = true }
+        }
+        if needsInstances {
+            slots.removeAll(keepingCapacity: true)
+            for p in primitives where p.frame.width > 0 && p.frame.height > 0 {
+                let entry = prepared[indices[p.streamID]!]
+                guard entry.sampleCount >= 2 else { continue }
+                var slot = Instance(p)
+                if p.param2 > Float(entry.sampleCount) {
+                    let width = p.frame.width * Float(entry.sampleCount - 1) / (p.param2 - 1)
+                    slot.frame.x += p.frame.width - width
+                    slot.frame.z = width
+                }
+                slot.info.y = UInt32(entry.sampleOffset)
+                slot.info.z = UInt32(entry.sampleCount)
+                slots.append(slot)
+            }
+            if !slots.isEmpty {
+                _ = try instances.upload(slots, device: encoder.device)
+                uploadBytes += slots.count * MemoryLayout<Instance>.stride
+            }
+            needsInstances = false
+        }
+        guard !slots.isEmpty, let storage = instances.storage else { return 0 }
         encoder.setFragmentBuffer(buffer, offset: 0, index: 1)
-        encoder.drawBatch(state, try instances.upload(slots, device: encoder.device), count: slots.count)
+        encoder.drawBatch(state, storage, count: slots.count)
         return 1
     }
 }

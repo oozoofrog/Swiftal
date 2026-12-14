@@ -7,7 +7,19 @@ struct GlyphQuad {
     var frame, clip, color, uv: SIMD4<Float>
 }
 
-/// Owned by a single flight slot. CPU writes only after the slot's previous GPU completion.
+/// Never mutated after publication. Flight slots keep only weak references.
+/// Each submitted command holds its page through GPU completion.
+final class GlyphPage: @unchecked Sendable {
+    let texture: MTLTexture
+    let scale: Float
+
+    init(_ texture: MTLTexture, scale: Float) {
+        self.texture = texture
+        self.scale = scale
+    }
+}
+
+/// All packing and shaping is serialized by the owning context.
 final class GlyphAtlas {
     private struct Key: Hashable {
         let font: CTFont
@@ -16,17 +28,17 @@ final class GlyphAtlas {
     private struct Entry {
         let offset, uv: SIMD4<Float>
     }
-    private struct ShapedKey: Hashable {
+    fileprivate struct ShapedKey: Hashable {
         let text: String
         let font: FontSpec
     }
-    private struct ShapedGlyph {
+    fileprivate struct ShapedGlyph {
         let font: CTFont
         let glyph: CGGlyph
         let x: CGFloat
         let y: CGFloat
     }
-    private struct ShapedLine {
+    fileprivate struct ShapedLine {
         let width: CGFloat
         let ascent: CGFloat
         let descent: CGFloat
@@ -38,8 +50,15 @@ final class GlyphAtlas {
 
     private(set) var texture: MTLTexture?
     private var entries = [Key: Entry]()
-    private var shapedCache = [ShapedKey: ShapedLine]()
-    private var side = 1024
+    final class Lines {
+        fileprivate var cache = [ShapedKey: ShapedLine]()
+    }
+    private let lines: Lines
+    private(set) var page: GlyphPage?
+    private var side = 512
+
+    init(lines: Lines = Lines()) { self.lines = lines }
+
     private var x = 0, y = 0, shelf = 0
     private var scale: CGFloat = 0
     private var quads = [GlyphQuad]()
@@ -50,6 +69,8 @@ final class GlyphAtlas {
     private(set) var glyphRasterMissCount: UInt64 = 0
 
     private func clear() {
+        page = nil
+        texture = nil
         entries.removeAll(keepingCapacity: true)
         lastRuns.removeAll(keepingCapacity: true)
         x = 0
@@ -57,9 +78,26 @@ final class GlyphAtlas {
         shelf = 0
     }
 
-    func resetBatch() {
-        lastRuns.removeAll(keepingCapacity: true)
-        quads.removeAll(keepingCapacity: true)
+    /// Clone only on the first new visible glyph in a batch. Reads of the
+    /// published shared texture can overlap GPU reads, never GPU writes.
+    private func writableTexture(device: MTLDevice) throws -> MTLTexture {
+        if let texture, page == nil { return texture }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm,
+            width: side, height: side, mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = .shaderRead
+        guard let next = device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
+        if let page {
+            let region = MTLRegionMake2D(0, 0, side, side)
+            try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: side * side) { bytes in
+                guard let base = bytes.baseAddress else { throw MetalRenderError.allocation }
+                page.texture.getBytes(base, bytesPerRow: side, from: region, mipmapLevel: 0)
+                next.replace(region: region, mipmapLevel: 0, withBytes: base, bytesPerRow: side)
+            }
+        }
+        page = nil
+        texture = next
+        return next
     }
 
     func prepare(_ runs: [TextRun], scale: Float, device: MTLDevice) throws -> (quads: [GlyphQuad], changed: Bool) {
@@ -75,17 +113,10 @@ final class GlyphAtlas {
         }
         var retryEmpty = !entries.isEmpty
         while true {
-            if texture == nil {
-                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm,
-                    width: side, height: side, mipmapped: false)
-                desc.storageMode = .shared
-                desc.usage = .shaderRead
-                texture = device.makeTexture(descriptor: desc)
-                guard texture != nil else { throw MetalRenderError.allocation }
-            }
             quads.removeAll(keepingCapacity: true)
             do {
-                for run in runs { try append(run) }
+                for run in runs { try append(run, device: device) }
+                if page == nil { page = GlyphPage(try writableTexture(device: device), scale: scale) }
                 lastRuns = runs
                 return (quads, true)
             } catch Packing.full {
@@ -103,7 +134,7 @@ final class GlyphAtlas {
 
     private func shapedLine(for text: String, font: FontSpec) -> ShapedLine {
         let key = ShapedKey(text: text, font: font)
-        if let hit = shapedCache[key] {
+        if let hit = lines.cache[key] {
             shapedHitCount &+= 1
             return hit
         }
@@ -129,13 +160,13 @@ final class GlyphAtlas {
         }
         let result = ShapedLine(width: width, ascent: ascent, descent: descent, glyphs: shapedGlyphs)
         if cacheable {
-            if shapedCache.count >= Self.maxShapedEntries { shapedCache.removeAll(keepingCapacity: true) }
-            shapedCache[key] = result
+            if lines.cache.count >= Self.maxShapedEntries { lines.cache.removeAll(keepingCapacity: true) }
+            lines.cache[key] = result
         }
         return result
     }
 
-    private func append(_ run: TextRun) throws {
+    private func append(_ run: TextRun, device: MTLDevice) throws {
         let shaped = shapedLine(for: run.text, font: run.font)
         let slack = CGFloat(run.frame.width) - shaped.width
         let alignment: CGFloat = switch run.alignment {
@@ -149,7 +180,7 @@ final class GlyphAtlas {
         let clip = run.clipRect.vector
         let scaleFloat = Float(scale)
         for item in shaped.glyphs {
-            let entry = try rasterize(Key(font: item.font, glyph: item.glyph))
+            let entry = try rasterize(Key(font: item.font, glyph: item.glyph), device: device)
             guard entry.offset.z > 0 else { continue }
             let px = ((left + item.x) * scale).rounded()
             let py = ((baseline - item.y) * scale).rounded()
@@ -158,7 +189,7 @@ final class GlyphAtlas {
         }
     }
 
-    private func rasterize(_ key: Key) throws -> Entry {
+    private func rasterize(_ key: Key, device: MTLDevice) throws -> Entry {
         if let hit = entries[key] { return hit }
         glyphRasterMissCount &+= 1
         var glyph = key.glyph
@@ -185,7 +216,7 @@ final class GlyphAtlas {
         ctx.scaleBy(x: scale, y: scale)
         var origin = CGPoint.zero
         CTFontDrawGlyphs(key.font, &glyph, &origin, 1, ctx)
-        texture!.replace(region: MTLRegionMake2D(x, y, w, h), mipmapLevel: 0,
+        try writableTexture(device: device).replace(region: MTLRegionMake2D(x, y, w, h), mipmapLevel: 0,
                          withBytes: bytes, bytesPerRow: w)
         let entry = Entry(offset: SIMD4(Float(left), -Float(top), Float(w), Float(h)),
                           uv: SIMD4(Float(x), Float(y), Float(w), Float(h)) / Float(side))

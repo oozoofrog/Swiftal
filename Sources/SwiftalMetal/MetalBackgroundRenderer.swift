@@ -43,7 +43,7 @@ public struct RenderMetrics: Equatable, Sendable, Codable {
 }
 
 public struct OffscreenBenchmark: Sendable {
-    public let averageCPUEncodeMS, p95CPUEncodeMS: Double
+    public let averageCPUEncodeMS, medianCPUEncodeMS, p95CPUEncodeMS, p99CPUEncodeMS: Double
     public let averageGPUMS, p95GPUMS: Double
     public let drawCallCount: Int
     public let iterations: Int
@@ -58,7 +58,9 @@ public struct OffscreenBenchmark: Sendable {
         let index = Int(ceil(Double(frames.count) * 0.95)) - 1
         averageCPUEncodeMS = cpu.reduce(0, +) / Double(frames.count)
         averageGPUMS = gpu.reduce(0, +) / Double(frames.count)
+        medianCPUEncodeMS = (cpu[(iterations - 1) / 2] + cpu[iterations / 2]) / 2
         p95CPUEncodeMS = cpu[index]
+        p99CPUEncodeMS = cpu[Int(ceil(Double(iterations) * 0.99)) - 1]
         p95GPUMS = gpu[index]
         drawCallCount = frames.map(\.drawCallCount).max() ?? 0
     }
@@ -68,16 +70,21 @@ public struct OffscreenBenchmark: Sendable {
 /// slot indices and completion statistics are protected by separate short locks.
 public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sendable {
     public let device: MTLDevice
-    private let commands: MTLCommandQueue
-    private var crtPipeline: MTLRenderPipelineState?
+    public let context: SwiftalMetalContext
     private let shaders: SwiftalShaders
     private let renderQueue = DispatchQueue(label: "swiftal.metal.render", qos: .userInteractive,
                                              autoreleaseFrequency: .workItem)
     private let flights = DispatchSemaphore(value: 3)
     private let free = OSAllocatedUnfairLock(initialState: [0, 1, 2])
-    private let frames = (0..<3).map { _ in FrameBuffers() }
+    private var frames = (0..<3).map { _ in FrameBuffers() }
     private let telemetry = OSAllocatedUnfairLock(initialState: RenderMetrics())
+    private struct Timing {
+        var sample = FrameTimingSnapshot()
+        var lastPresentation = 0.0
+    }
+    private let timing = OSAllocatedUnfairLock(initialState: Timing())
     private struct Input {
+        var subscriptions = [UInt32: UUID]()
         var scene: RenderScene?
         var screenEffect = CRTScreenEffect.off
         var envelope = CRTEnvelope.identity
@@ -89,17 +96,60 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     }
     private let input = OSAllocatedUnfairLock(initialState: Input())
     // Confined to renderQueue.
-    private var lastEncodedSerial: UInt64 = 0
+    private var lastEncodedSerial: UInt64?
 
     public var metrics: RenderMetrics { telemetry.withLock { $0 } }
     public var isAnimating: Bool { input.withLock { $0.animatedPrimitiveCount > 0 } }
 
-    public init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) throws {
-        guard let device else { throw MetalRenderError.noDevice }
-        guard let queue = device.makeCommandQueue() else { throw MetalRenderError.allocation }
-        self.device = device
-        commands = queue
-        shaders = try SwiftalShaders(device: device)
+    public convenience init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) throws {
+        if let device, device.registryID != MTLCreateSystemDefaultDevice()?.registryID {
+            try self.init(context: SwiftalMetalContext(device: device))
+        } else {
+            try self.init(context: SwiftalMetalContext.shared())
+        }
+    }
+
+    public init(context: SwiftalMetalContext) throws {
+        self.context = context
+        device = context.device
+        shaders = context.shaders
+        context.update(ObjectIdentifier(self), resources: MetalResourceSnapshot())
+    }
+
+    deinit {
+        input.withLock { state in
+            for (id, token) in state.subscriptions { state.streams[id]?.removeObserver(token) }
+        }
+        context.clearScale(ObjectIdentifier(self))
+        context.update(ObjectIdentifier(self), resources: nil)
+    }
+
+    public func resourceSnapshot() -> MetalResourceSnapshot { context.resources(for: ObjectIdentifier(self)) }
+    public func frameTimingSnapshot() -> FrameTimingSnapshot { timing.withLock { $0.sample } }
+
+    func recordMainThreadTick() {
+        timing.withLock { $0.sample.mainActorCallbacks += 1 }
+    }
+
+    private func publishResources() {
+        var resources = MetalResourceSnapshot()
+        for frame in frames { frame.addResources(to: &resources) }
+        context.update(ObjectIdentifier(self), resources: resources)
+    }
+
+    /// Call after hiding a surface. A later submission can rebuild from the retained scene.
+    public func releaseResources(_ policy: ResourceReleasePolicy = .transient) async {
+        await withCheckedContinuation { continuation in
+            renderQueue.async { [self] in
+                for _ in frames { flights.wait() }
+                frames = frames.map { _ in FrameBuffers() }
+                for _ in frames { flights.signal() }
+                context.clearScale(ObjectIdentifier(self))
+                if policy == .allRecreatable { context.purgeUnusedResources() }
+                publishResources()
+                continuation.resume()
+            }
+        }
     }
 
     func onDemand(_ wake: @escaping @Sendable () -> Void) {
@@ -107,7 +157,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     }
 
     public func submit(scene: RenderScene) {
-        let animated = scene.primitives.reduce(0) { $0 + ($1.motion.isAnimated ? 1 : 0) }
+        let animated = scene.animatedPrimitiveCount
         SwiftalSignpost.event("SceneSubmit")
         input.withLock { state in
             state.scene = scene
@@ -131,15 +181,38 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             state.screenEffect = effect
             return state.wake
         }
+        if !effect.enabled {
+            renderQueue.async { [self] in dropIntermediates() }
+        }
         wake?()
     }
 
+    private func dropIntermediates() {
+        guard frames.contains(where: { $0.intermediate != nil }) else { return }
+        // Metal command buffers retain their attachments through completion.
+        for frame in frames { frame.dropIntermediate() }
+        publishResources()
+    }
+
     public func registerStream(_ stream: GPURingStream) {
-        input.withLock { $0.streams[stream.id] = stream }
-        stream.setObserver { [weak self] _, _ in
-            self?.input.withLock { $0.wake }?()
-        }
-        input.withLock { $0.wake }?()
+        input.withLock { state in
+            if state.subscriptions[stream.id] == nil {
+                state.streams[stream.id] = stream
+                state.subscriptions[stream.id] = stream.addObserver { [weak self] _, _ in
+                    self?.input.withLock { $0.wake }?()
+                }
+            }
+            return state.wake
+        }?()
+    }
+
+    public func unregisterStream(_ stream: GPURingStream) {
+        input.withLock { state in
+            if let token = state.subscriptions.removeValue(forKey: stream.id) {
+                state.streams.removeValue(forKey: stream.id)?.removeObserver(token)
+            }
+            return state.wake
+        }?()
     }
 
     // Restrict background access to CAMetalLayer's thread-safe drawable acquisition.
@@ -160,8 +233,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             telemetry.withLock { $0.skippedTicks &+= 1 }
             return false
         }
+        let requested = CACurrentMediaTime()
         let surface = Surface(layer)
         renderQueue.async { [self] in
+            let delay = (CACurrentMediaTime() - requested) * 1e6
             defer { input.withLock { $0.scheduled = false } }
             let snapshot = input.withLock { $0 }
             guard let scene = snapshot.scene, scene.viewport.width > 0, scene.viewport.height > 0,
@@ -186,7 +261,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 _ = try encode(scene, streams: snapshot.streams, target: drawable.texture,
                                drawable: drawable, serial: snapshot.serial, crtEnvelope: snapshot.envelope,
                                screenEffect: snapshot.screenEffect, animationClock: timestamp,
-                               drawableWaitMS: drawableWaitMS, slotPreacquired: true)
+                               drawableWaitMS: drawableWaitMS, slotPreacquired: true,
+                               animatedCount: snapshot.animatedPrimitiveCount, schedulingDelay: delay)
             } catch {
                 Logger(subsystem: "Swiftal", category: "Metal").error("Encoding failed: \(String(describing: error))")
             }
@@ -222,7 +298,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                         target: MTLTexture, drawable: CAMetalDrawable? = nil,
                         serial: UInt64? = nil, crtEnvelope: CRTEnvelope = .identity,
                         screenEffect: CRTScreenEffect = .off, animationClock: Double = 0,
-                        drawableWaitMS: Double = 0, slotPreacquired: Bool = false) throws -> Pending {
+                        drawableWaitMS: Double = 0, slotPreacquired: Bool = false,
+                        animatedCount: Int, schedulingDelay: Double = 0) throws -> Pending {
         if !slotPreacquired { flights.wait() }
         let index = free.withLock { $0.removeLast() }
         let frame = frames[index]
@@ -231,8 +308,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let encodeSignpost = SwiftalSignpost.begin("Encode")
         let start = CACurrentMediaTime()
         let isGPUOnly = serial != nil && serial == lastEncodedSerial
-        if let serial { lastEncodedSerial = serial }
-        let rebuilt = try frame.prepare(scene, serial: serial, device: device)
+        let (rebuilt, page) = try frame.prepare(scene, serial: serial, context: context,
+                                                owner: ObjectIdentifier(self))
+        if !screenEffect.enabled { dropIntermediates() }
+        let hadIntermediate = frame.intermediate
         let pass = MTLRenderPassDescriptor()
         let attachment = pass.colorAttachments[0]!
         let intermediate = screenEffect.enabled ? try frame.sceneTexture(for: target) : nil
@@ -241,7 +320,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         attachment.storeAction = .store
         let c = scene.clearColor
         attachment.clearColor = MTLClearColorMake(Double(c.r*c.a), Double(c.g*c.a), Double(c.b*c.a), Double(c.a))
-        guard let command = commands.makeCommandBuffer(),
+        guard let command = context.commands.makeCommandBuffer(),
               let encoder = command.makeRenderCommandEncoder(descriptor: pass)
         else {
             SwiftalSignpost.end("Encode", encodeSignpost)
@@ -249,7 +328,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         }
         var stats = RenderMetrics()
         stats.primitiveCount = scene.primitives.count
-        stats.animatedPrimitiveCount = scene.primitives.reduce(0) { $0 + ($1.motion.isAnimated ? 1 : 0) }
+        stats.animatedPrimitiveCount = animatedCount
         stats.drawableWaitMS = drawableWaitMS
         do {
             defer { encoder.endEncoding() }
@@ -276,7 +355,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             }
             stats.glyphCount = frame.glyphCount
             if frame.glyphCount > 0, let glyphs = frame.glyphs.storage {
-                encoder.setFragmentTexture(frame.atlas.texture, index: 0)
+                encoder.setFragmentTexture(page?.texture, index: 0)
                 encoder.drawBatch(shaders.text, glyphs, count: frame.glyphCount)
                 stats.drawCallCount += 1
             }
@@ -287,15 +366,14 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             }
         }
         if let intermediate {
-            if crtPipeline == nil { crtPipeline = try shaders.makeCRTPostProcess() }
             attachment.texture = target
             attachment.loadAction = .dontCare
-            guard let crtPipeline, let post = command.makeRenderCommandEncoder(descriptor: pass)
+            guard let post = command.makeRenderCommandEncoder(descriptor: pass)
             else {
                 SwiftalSignpost.end("Encode", encodeSignpost)
                 throw MetalRenderError.allocation
             }
-            post.setRenderPipelineState(crtPipeline)
+            post.setRenderPipelineState(shaders.crt)
             post.setFragmentTexture(intermediate, index: 0)
             let fx = screenEffect
             var controls = SIMD8(fx.curvature, fx.scanlineIntensity, fx.grilleIntensity, fx.chromaticAberration,
@@ -305,24 +383,33 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             post.endEncoding()
             stats.drawCallCount += 1
         }
-        if let drawable { command.present(drawable) }
-        stats.cpuEncodeMS = (CACurrentMediaTime() - start) * 1000
-        SwiftalSignpost.end("Encode", encodeSignpost)
-        stats.textBatchReuses = frames.reduce(0) { $0 &+ $1.atlas.batchReuseCount }
-        stats.shapedLineHits = frames.reduce(0) { $0 &+ $1.atlas.shapedHitCount }
-        stats.shapedLineMisses = frames.reduce(0) { $0 &+ $1.atlas.shapeMissCount }
-        stats.glyphRasterMisses = frames.reduce(0) { $0 &+ $1.atlas.glyphRasterMissCount }
+        if let drawable {
+            drawable.addPresentedHandler { [weak self] presented in
+                self?.presented(at: presented.presentedTime)
+            }
+            command.present(drawable)
+        }
+        let uploaded = frame.sparkSlots.isEmpty ? 0 : frame.spark.uploadBytes
+        if rebuilt || intermediate !== hadIntermediate || uploaded > 0 { publishResources() }
+        stats.textBatchReuses = frames.reduce(0) { $0 &+ $1.batchReuseCount }
+        stats.shapedLineHits = frames.reduce(0) { $0 &+ $1.shapedHitCount }
+        stats.shapedLineMisses = frames.reduce(0) { $0 &+ $1.shapeMissCount }
+        stats.glyphRasterMisses = frames.reduce(0) { $0 &+ $1.glyphRasterMissCount }
         let gpuSignpost = SwiftalSignpost.begin("GPU")
-        command.addCompletedHandler { [self, stats, isGPUOnly, rebuilt, gpuSignpost] completed in
+        command.addCompletedHandler { [self, stats, isGPUOnly, rebuilt, gpuSignpost, page] completed in
             SwiftalSignpost.end("GPU", gpuSignpost)
+            withExtendedLifetime(page) {}
             defer { releaseSlot(index) }
             guard completed.status == .completed else {
                 Logger(subsystem: "Swiftal", category: "Metal").error("GPU failure: \(String(describing: completed.error))")
                 return
             }
             let duration = (completed.gpuEndTime - completed.gpuStartTime) * 1000
+            timing.withLock {
+                $0.sample.gpuUS = duration * 1000
+                context.record($0.sample)
+            }
             telemetry.withLock { latest in
-                latest.cpuEncodeMS = stats.cpuEncodeMS
                 latest.drawableWaitMS = stats.drawableWaitMS
                 latest.gpuMS = duration
                 latest.primitiveCount = stats.primitiveCount
@@ -338,9 +425,37 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 latest.glyphRasterMisses = max(latest.glyphRasterMisses, stats.glyphRasterMisses)
             }
         }
+        lastEncodedSerial = serial
         committed = true
+        let beforeCommit = CACurrentMediaTime()
         command.commit()
+        let end = CACurrentMediaTime()
+        SwiftalSignpost.end("Encode", encodeSignpost)
+        stats.cpuEncodeMS = (end - start) * 1000
+        telemetry.withLock { [stats] in $0.cpuEncodeMS = stats.cpuEncodeMS }
+        let missed = drawable != nil && end > animationClock
+        timing.withLock {
+            $0.sample.schedulingDelayUS = schedulingDelay
+            $0.sample.drawableWaitUS = drawableWaitMS * 1000
+            $0.sample.encodeUS = (beforeCommit - start) * 1e6
+            $0.sample.commitUS = (end - beforeCommit) * 1e6
+            $0.sample.streamUploadBytes = uploaded
+            if !isGPUOnly { $0.sample.sceneRebuilds &+= 1 }
+            if missed { $0.sample.missedDeadlines &+= 1 }
+            context.record($0.sample)
+        }
         return Pending(command: command, cpu: stats)
+    }
+
+    private func presented(at time: Double) {
+        timing.withLock { state in
+            guard time > state.lastPresentation else { return }
+            if state.lastPresentation > 0 {
+                state.sample.presentationIntervalUS = (time - state.lastPresentation) * 1e6
+                context.record(state.sample)
+            }
+            state.lastPresentation = time
+        }
     }
 
     private func releaseSlot(_ index: Int) {
@@ -386,7 +501,8 @@ extension MetalBackgroundRenderer {
             for stream in streams { sources[stream.id] = stream }
             let texture = try target(scene)
             _ = try encode(scene, streams: sources, target: texture, crtEnvelope: crtEnvelope,
-                           screenEffect: screenEffect, animationClock: animationClock).finish()
+                           screenEffect: screenEffect, animationClock: animationClock,
+                           animatedCount: scene.animatedPrimitiveCount).finish()
             let w = texture.width, h = texture.height
             var data = Data(count: w * h * 4)
             data.withUnsafeMutableBytes {
@@ -412,7 +528,7 @@ extension MetalBackgroundRenderer {
             return try encode(scene, streams: snapshot.streams, target: target(scene),
                               serial: snapshot.serial, crtEnvelope: snapshot.envelope,
                               screenEffect: screenEffect ?? snapshot.screenEffect,
-                              animationClock: animationClock).finish()
+                              animationClock: animationClock, animatedCount: snapshot.animatedPrimitiveCount).finish()
         }
     }
 
@@ -425,11 +541,17 @@ extension MetalBackgroundRenderer {
         return try offscreen { [self] in
             let sources = input.withLock { $0.streams }
             let targets = try (0..<3).map { _ in try target(scene) }
-            let serial: UInt64? = reuseScene ? (input.withLock { $0.serial &+ 1 }) : nil
-            if let serial { input.withLock { $0.serial = serial } }
+            // Zero is reserved for benchmarks. Never overwrite a live submission's serial.
+            let serial: UInt64? = reuseScene ? 0 : nil
+            if reuseScene {
+                lastEncodedSerial = nil
+                for frame in frames where frame.serial == 0 { frame.serial = nil }
+            }
+            let animatedCount = scene.animatedPrimitiveCount
             var pending = [Pending]()
             for texture in targets {
-                pending.append(try encode(scene, streams: sources, target: texture, serial: serial))
+                pending.append(try encode(scene, streams: sources, target: texture, serial: serial,
+                                          animatedCount: animatedCount))
             }
             for frame in pending { _ = try frame.finish() }
             pending.removeAll()
@@ -439,10 +561,16 @@ extension MetalBackgroundRenderer {
                 if pending.count == 3 { results.append(try pending.removeFirst().finish()) }
                 let clock = animated ? Double(i + 1) / 60.0 : 0
                 pending.append(try encode(scene, streams: sources, target: targets[i % 3],
-                                          serial: serial, animationClock: clock))
+                                          serial: serial, animationClock: clock, animatedCount: animatedCount))
             }
             for frame in pending { results.append(try frame.finish()) }
             return OffscreenBenchmark(results, elapsed: CACurrentMediaTime() - start)
         }
+    }
+}
+
+private extension RenderScene {
+    var animatedPrimitiveCount: Int {
+        primitives.reduce(0) { $0 + ($1.motion.isAnimated ? 1 : 0) }
     }
 }

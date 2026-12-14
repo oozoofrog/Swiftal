@@ -17,6 +17,19 @@ public final class GPURingStream: @unchecked Sendable {
     private var maxValue: Float
     private var onUpdate: (@Sendable (UInt32, UInt64) -> Void)?
 
+    private var observers = [UUID: @Sendable (UInt32, UInt64) -> Void]()
+
+    /// Independent subscriptions coexist with the legacy setObserver callback.
+    public func addObserver(_ observer: @escaping @Sendable (UInt32, UInt64) -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock { observers[token] = observer }
+        return token
+    }
+
+    public func removeObserver(_ token: UUID) {
+        _ = lock.withLock { observers.removeValue(forKey: token) }
+    }
+
     public init(capacity: Int = 120, minValue: Float = 0, maxValue: Float = 1) {
         let cap = max(2, capacity)
         self.capacity = cap
@@ -50,9 +63,11 @@ public final class GPURingStream: @unchecked Sendable {
         if count < capacity { count += 1 }
         _generation &+= 1
         let gen = _generation
+        let callbacks = observers.values
         let observer = onUpdate
         lock.unlock()
         observer?(id, gen)
+        for callback in callbacks { callback(id, gen) }
     }
 
     public func push<S: Sequence>(contentsOf samples: S) where S.Element == Float {
@@ -77,9 +92,11 @@ public final class GPURingStream: @unchecked Sendable {
         }
         _generation &+= 1
         let gen = _generation
+        let callbacks = observers.values
         let observer = onUpdate
         lock.unlock()
         observer?(id, gen)
+        for callback in callbacks { callback(id, gen) }
     }
 
     /// Copies normalized [0, 1] chronological samples into `destination` without extra allocation.
@@ -101,6 +118,15 @@ public final class GPURingStream: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return copyLocked(into: destination)
+    }
+
+    /// Compare and copy under one lock so a concurrent push cannot mark stale samples current.
+    public func copyNormalized(into destination: UnsafeMutableBufferPointer<Float>,
+                               unlessGeneration generation: UInt64?) -> (count: Int, generation: UInt64)? {
+        lock.withLock {
+            guard generation != _generation else { return nil }
+            return (copyLocked(into: destination), _generation)
+        }
     }
 
     private func copyLocked(into destination: UnsafeMutableBufferPointer<Float>) -> Int {

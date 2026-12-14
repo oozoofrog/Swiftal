@@ -1,7 +1,6 @@
 import AppKit
 import QuartzCore
 import SwiftalCore
-import os
 
 @MainActor
 public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
@@ -18,7 +17,7 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     public var frameRatePolicy: FrameRatePolicy = .automatic {
         didSet {
             guard frameRatePolicy != oldValue else { return }
-            reconcileDisplayLink()
+            invalidateFrame()
         }
     }
 
@@ -26,7 +25,7 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     public var animationSuspended = false {
         didSet {
             guard animationSuspended != oldValue else { return }
-            reconcileDisplayLink()
+            invalidateFrame()
         }
     }
 
@@ -40,21 +39,13 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     public var onPointerMove: ((Point2D?) -> Void)?
 
     private let surface = CAMetalLayer()
-    private let wakeScheduled = OSAllocatedUnfairLock(initialState: false)
+    private var driver: MetalFrameDriver?
     private var lastSize: Size2D?
     private var lastScale: Float = 0
     private var tracking: NSTrackingArea?
-    private var link: CADisplayLink?
-    private var dirty = true
     private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
 
-    @MainActor private final class Tick: NSObject {
-        weak var view: SwiftalMetalView?
-        @objc func fire(_ sender: CADisplayLink) {
-            guard let view else { sender.invalidate(); return }
-            view.drawIfNeeded(at: sender.targetTimestamp)
-        }
-    }
+    deinit { driver?.stop() }
 
     public init(frame: NSRect = .zero, renderer: MetalBackgroundRenderer) {
         self.renderer = renderer
@@ -67,20 +58,6 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
         surface.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         layer = surface
         wantsLayer = true
-        renderer.onDemand { [weak self] in
-            guard let self else { return }
-            let shouldDispatch = self.wakeScheduled.withLock { pending -> Bool in
-                if pending { return false }
-                pending = true
-                return true
-            }
-            guard shouldDispatch else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.wakeScheduled.withLock { $0 = false }
-                self.invalidateFrame()
-            }
-        }
     }
 
     public convenience init(device: MTLDevice?) throws {
@@ -100,8 +77,8 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
         }
         NotificationCenter.default.removeObserver(self, name: NSNotification.Name.NSProcessInfoPowerStateDidChange,
                                                   object: nil)
-        link?.invalidate()
-        link = nil
+        driver?.stop()
+        driver = nil
         super.viewWillMove(toWindow: newWindow)
     }
 
@@ -109,13 +86,7 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
         super.viewDidMoveToWindow()
         guard let window else { return }
         lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-        let target = Tick()
-        target.view = self
-        let display = displayLink(target: target, selector: #selector(Tick.fire(_:)))
-        display.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
-        display.isPaused = true
-        display.add(to: .main, forMode: .common)
-        link = display
+        driver = MetalFrameDriver(view: self, renderer: renderer, layer: surface)
         NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged(_:)),
             name: NSWindow.didChangeOcclusionStateNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(powerStateChanged(_:)),
@@ -127,7 +98,7 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     @objc private func visibilityChanged(_ notification: Notification) { invalidateFrame() }
     @objc private func powerStateChanged(_ notification: Notification) {
         lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-        reconcileDisplayLink()
+        invalidateFrame()
     }
     public override func viewDidHide() { super.viewDidHide(); invalidateFrame() }
     public override func viewDidUnhide() { super.viewDidUnhide(); invalidateFrame() }
@@ -145,33 +116,9 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
         effectiveMotionFPS > 0
     }
 
-    private func reconcileDisplayLink() {
-        guard let link else { return }
-        let wantsContinuous = continuousAnimationRequested
-        let active = visible && (dirty || wantsContinuous)
-        if active {
-            if dirty {
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
-            } else {
-                let fps = Float(effectiveMotionFPS)
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: min(fps, 15), maximum: fps, preferred: fps)
-            }
-        }
-        link.isPaused = !active
-    }
-
     private func invalidateFrame() {
-        dirty = true
-        reconcileDisplayLink()
-    }
-
-    private func drawIfNeeded(at timestamp: CFTimeInterval) {
-        SwiftalSignpost.event("VsyncTick")
-        let wantsContinuous = continuousAnimationRequested
-        if (dirty || wantsContinuous) && visible && renderer.render(to: surface, at: timestamp) {
-            dirty = false
-        }
-        reconcileDisplayLink()
+        let fps = animationSuspended ? 0 : frameRatePolicy.effectiveFPS(lowPowerMode: lowPowerMode)
+        driver?.wake(.init(visible: visible, fps: fps))
     }
 
     public override func layout() { super.layout(); updateViewport() }

@@ -70,12 +70,38 @@ public final class SwiftalHostView: NSView {
         try self.init(clearColor: clearColor, device: device) { root }
     }
 
-    public init<Root: SwiftalView>(
+    public func resourceSnapshot() -> MetalResourceSnapshot { metalView.renderer.resourceSnapshot() }
+    public func frameTimingSnapshot() -> FrameTimingSnapshot { metalView.renderer.frameTimingSnapshot() }
+
+    public func releaseResources(_ policy: ResourceReleasePolicy = .transient) async {
+        await metalView.renderer.releaseResources(policy)
+    }
+
+    public convenience init<Root: SwiftalView>(
+        root: Root, clearColor: ColorRGBA = .ground, context: SwiftalMetalContext
+    ) throws {
+        try self.init(clearColor: clearColor, context: context) { root }
+    }
+
+    public convenience init<Root: SwiftalView>(
+        clearColor: ColorRGBA = .ground, context: SwiftalMetalContext,
+        @ViewBuilder content: @escaping @Sendable () -> Root
+    ) throws {
+        try self.init(clearColor: clearColor, renderer: MetalBackgroundRenderer(context: context), content: content)
+    }
+
+    public convenience init<Root: SwiftalView>(
         clearColor: ColorRGBA = .ground,
         device: MTLDevice? = MTLCreateSystemDefaultDevice(),
         @ViewBuilder content: @escaping @Sendable () -> Root
     ) throws {
-        let renderer = try MetalBackgroundRenderer(device: device)
+        try self.init(clearColor: clearColor, renderer: MetalBackgroundRenderer(device: device), content: content)
+    }
+
+    private init<Root: SwiftalView>(
+        clearColor: ColorRGBA, renderer: MetalBackgroundRenderer,
+        @ViewBuilder content: @escaping @Sendable () -> Root
+    ) {
         let metalView = SwiftalMetalView(frame: .zero, renderer: renderer)
         let engine = SwiftalEngine(
             consumer: metalView,

@@ -612,6 +612,8 @@ private func run() async throws {
     let gpuPasses = gpuEngine.layoutPassCount - gpuPassesBefore
     let gpuRatio = gpuRenderer.metrics.gpuOnlyRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "0%"
     print("| Zero-layout GPURotor | \(gpuPasses) | \(ms(gpuBench.averageCPUEncodeMS)) | \(ms(gpuBench.averageGPUMS)) | \(ms(gpuBench.averageFrameMS)) | \(gpuRatio) |")
+    print(String(format: "Warm GPU rotor CPU encode + commit (µs): median %.2f, P95 %.2f, P99 %.2f",
+                 gpuBench.medianCPUEncodeMS * 1000, gpuBench.p95CPUEncodeMS * 1000, gpuBench.p99CPUEncodeMS * 1000))
 }
 
 do {

@@ -67,3 +67,36 @@ public enum SwiftalSignpost {
         poster.emitEvent(name)
     }
 }
+
+/// Renderer-local buffer capacities and shared context resources. Context queries
+/// sum the buffer capacities of all live renderers, counting shared pages once.
+public struct MetalResourceSnapshot: Equatable, Sendable, Codable {
+    public var atlasBytes = 0
+    public var intermediateTextureBytes = 0
+    public var geometryBufferBytes = 0
+    public var glyphBufferBytes = 0
+    public var streamBufferBytes = 0
+    public var activeRendererCount = 0
+    public var atlasPageCount = 0
+    public var pipelineCount = 0
+    public var usedPrecompiledLibrary = false
+
+    public init() {}
+}
+
+/// Latest submission, GPU completion and presentation samples in microseconds.
+/// Deadline misses, scene rebuilds and main-thread display ticks are cumulative per renderer.
+public struct FrameTimingSnapshot: Equatable, Sendable, Codable {
+    public var schedulingDelayUS = 0.0
+    public var drawableWaitUS = 0.0
+    public var encodeUS = 0.0
+    public var commitUS = 0.0
+    public var gpuUS = 0.0
+    public var presentationIntervalUS = 0.0
+    public var missedDeadlines: UInt64 = 0
+    public var sceneRebuilds: UInt64 = 0
+    public var streamUploadBytes = 0
+    public var mainActorCallbacks = 0
+
+    public init() {}
+}

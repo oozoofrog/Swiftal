@@ -92,6 +92,37 @@ public struct PrimitiveEmitter: Sendable {
                               alignment: TextAlignment = .leading) {
         emit(TextRun(text: string, frame: frame, font: font, color: color, alignment: alignment))
     }
+
+    /// Evaluates `body` once during layout emission and attaches GPU-driven rotation
+    /// around `pivot` to every `.lineSegment` emitted inside the scope.
+    ///
+    /// Rotating primitives advance on the GPU via `Uniforms.clock` with zero layout
+    /// passes or buffer rebuilds. Non-line primitives remain static.
+    public mutating func rotating(
+        about pivot: Point2D,
+        rate: Float,
+        phase: Float = 0,
+        _ body: (inout PrimitiveEmitter) -> Void
+    ) {
+        let start = primitives.count
+        body(&self)
+        let motion = PrimitiveMotion(pivot: pivot, rate: rate, phase: phase)
+        guard motion.isAnimated || motion.phase != 0 else { return }
+        for i in start..<primitives.count {
+            if primitives[i].kind == .lineSegment {
+                primitives[i].motion = motion
+            }
+        }
+    }
+
+    /// Convenience overload attaching a phase-continuous `GPURotor` to emitted `.lineSegment`s.
+    public mutating func rotating(
+        about pivot: Point2D,
+        rotor: GPURotor,
+        _ body: (inout PrimitiveEmitter) -> Void
+    ) {
+        rotating(about: pivot, rate: rotor.rate, phase: rotor.phase, body)
+    }
 }
 
 extension Canvas: ResolvableView {

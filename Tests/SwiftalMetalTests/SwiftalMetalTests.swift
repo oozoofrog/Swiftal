@@ -363,4 +363,143 @@ struct SwiftalMetalTests {
         #expect(renderer.metrics.frameCounter == 69)
         #expect(stream.generation == 4001)
     }
+
+    @Test func glyphAtlasCachesBatchesShapedRunsAndFonts() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let specA = FontSpec(family: "Menlo-Bold", size: 12, tracking: 0.5)
+        let specB = FontSpec(family: "Menlo-Bold", size: 12, tracking: 1.5)
+        let fontA = CoreTextMeasurer.makeCTFont(specA)
+        let fontB = CoreTextMeasurer.makeCTFont(specB)
+        #expect(fontA === fontB)
+
+        let atlas = GlyphAtlas()
+        let runs: [TextRun] = [
+            .init(text: "CPU", frame: Rect2D(x: 0, y: 0, width: 40, height: 14), font: specA, alignment: .center),
+            .init(text: "42%", frame: Rect2D(x: 0, y: 14, width: 40, height: 16), font: specB, alignment: .center)
+        ]
+        let first = try atlas.prepare(runs, scale: 2, device: device)
+        #expect(first.changed && !first.quads.isEmpty)
+        #expect(atlas.shapeMissCount == 2)
+
+        // Identical runs hit the batch fast path with zero re-shaping.
+        let second = try atlas.prepare(runs, scale: 2, device: device)
+        #expect(!second.changed && second.quads.count == first.quads.count)
+        #expect(atlas.shapeMissCount == 2)
+
+        // Updating one label re-shapes only that label while reusing the unchanged run.
+        var updated = runs
+        updated[1].text = "43%"
+        let third = try atlas.prepare(updated, scale: 2, device: device)
+        #expect(third.changed)
+        #expect(atlas.shapeMissCount == 3)
+
+        // Scale change invalidates the batch and raster atlas while preserving shaped-line cache.
+        let rescaled = try atlas.prepare(updated, scale: 1, device: device)
+        #expect(rescaled.changed && rescaled.quads.count == third.quads.count)
+        #expect(atlas.shapeMissCount == 3)
+
+        // Rendered pixels stay identical when only non-text primitives change.
+        let renderer = try MetalBackgroundRenderer()
+        let baseScene = RenderScene(viewport: Size2D(width: 80, height: 40), scale: 2, clearColor: .clear,
+                                    primitives: [.init(frame: Rect2D(x: 60, y: 4, width: 10, height: 10),
+                                                       kind: .roundedRect, fill: .cyan)],
+                                    textRuns: runs)
+        let movedScene = RenderScene(viewport: Size2D(width: 80, height: 40), scale: 2, clearColor: .clear,
+                                     primitives: [.init(frame: Rect2D(x: 60, y: 20, width: 10, height: 10),
+                                                        kind: .roundedRect, fill: .cyan)],
+                                     textRuns: runs)
+        let img1 = Pixels(try renderer.renderOffscreen(scene: baseScene))
+        let img2 = Pixels(try renderer.renderOffscreen(scene: movedScene))
+        #expect(img1.ink(0..<80, 0..<60) > 0)
+        #expect(img1.ink(0..<80, 0..<60) == img2.ink(0..<80, 0..<60))
+    }
+
+    @Test func gpuMotionLayoutAlignmentParityAndContinuity() throws {
+        #expect(MemoryLayout<Instance>.stride == 128)
+        #expect(MemoryLayout<MetalBackgroundRenderer.Uniforms>.stride == 64)
+
+        // Seamless wrap across 256s boundary and phase continuity across rebase/freeze.
+        let r0 = GPURotor().rebased(rate: 0.85, at: 10.25)
+        let angleBefore = r0.cycles(at: 12.5)
+        let r1 = r0.rebased(rate: 1.92, at: 12.5)
+        let angleAfter = r1.cycles(at: 12.5)
+        #expect(abs(angleBefore - angleAfter) < 1e-5)
+
+        let frozen = r1.frozen(at: 13.75)
+        #expect(!frozen.isSpinning)
+        #expect(abs(frozen.cycles(at: 13.75) - r1.cycles(at: 13.75)) < 1e-5)
+        #expect(abs(frozen.cycles(at: 99.0) - frozen.cycles(at: 13.75)) < 1e-6)
+
+        let wrapPre = r1.cycles(at: 255.999)
+        let wrapPost = r1.cycles(at: 256.001)
+        let expectedStep = Double(r1.rate) * 0.002
+        var actualStep = wrapPost - wrapPre
+        if actualStep < 0 { actualStep += 1 }
+        #expect(abs(actualStep - expectedStep) < 1e-4)
+
+        // Pixel parity: GPU-rotated segment matches CPU-rotated segment.
+        let renderer = try MetalBackgroundRenderer()
+        let viewport = Size2D(width: 80, height: 80)
+        let pivot = Point2D(x: 40, y: 40)
+        let a = Point2D(x: 48, y: 40)
+        let b = Point2D(x: 68, y: 46)
+        let rate: Float = 0.5 // 0.5 cycles/s
+        let clock: Double = 0.375 // angle = 0.1875 cycles = 67.5 deg
+        let rad = Float(clock * Double(rate) * 2 * .pi)
+        func cpuSpin(_ p: Point2D) -> Point2D {
+            let dx = p.x - pivot.x, dy = p.y - pivot.y
+            return Point2D(x: pivot.x + dx * cos(rad) - dy * sin(rad),
+                           y: pivot.y + dx * sin(rad) + dy * cos(rad))
+        }
+        let ca = cpuSpin(a), cb = cpuSpin(b)
+        let cpuScene = RenderScene(viewport: viewport, scale: 2, clearColor: .clear, primitives: [
+            RenderPrimitive(frame: Rect2D(x: 0, y: 0, width: 80, height: 80), kind: .lineSegment,
+                            fill: .cyan, borderColor: .cyan, borderWidth: 2,
+                            param0: ca.x, param1: ca.y, param2: cb.x, param3: cb.y)
+        ])
+        let gpuScene = RenderScene(viewport: viewport, scale: 2, clearColor: .clear, primitives: [
+            RenderPrimitive(frame: Rect2D(x: 0, y: 0, width: 80, height: 80), kind: .lineSegment,
+                            fill: .cyan, borderColor: .cyan, borderWidth: 2,
+                            param0: a.x, param1: a.y, param2: b.x, param3: b.y,
+                            motion: PrimitiveMotion(pivot: pivot, rate: rate, phase: 0))
+        ])
+        let cpuImg = Pixels(try renderer.renderOffscreen(scene: cpuScene))
+        let gpuImg = Pixels(try renderer.renderOffscreen(scene: gpuScene, animationClock: clock))
+        var maxDiff = 0
+        var litPixels = 0
+        for y in 0..<160 {
+            for x in 0..<160 {
+                let p1 = cpuImg.rgba(x, y), p2 = gpuImg.rgba(x, y)
+                if (p1 & 255) > 64 { litPixels += 1 }
+                for shift in [0, 8, 16, 24] {
+                    let c1 = Int((p1 >> shift) & 255)
+                    let c2 = Int((p2 >> shift) & 255)
+                    maxDiff = max(maxDiff, abs(c1 - c2))
+                }
+            }
+        }
+        #expect(litPixels > 30)
+        #expect(maxDiff <= 3)
+
+        // Scene-serial reuse observability & FrameRatePolicy checks on a clean renderer.
+        let obsRenderer = try MetalBackgroundRenderer()
+        obsRenderer.submit(scene: gpuScene)
+        #expect(obsRenderer.isAnimating)
+        for i in 0..<15 {
+            let m = try obsRenderer.measureSubmittedFrame(animationClock: Double(i) / 60.0)
+            #expect(m.animatedPrimitiveCount == 1)
+        }
+        let metrics = obsRenderer.metrics
+        #expect(metrics.gpuOnlyFrames == 14)
+        #expect(metrics.layoutDrivenFrames == 1)
+        #expect(metrics.slotRebuilds <= 3)
+        #expect((metrics.gpuOnlyRatio ?? 0) >= 0.90)
+        #expect(SwiftalProcessProbe.sample() != nil)
+
+        #expect(FrameRatePolicy.automatic.effectiveFPS(lowPowerMode: false) == 60)
+        #expect(FrameRatePolicy.automatic.effectiveFPS(lowPowerMode: true) == 15)
+        #expect(FrameRatePolicy.capped(30).effectiveFPS(lowPowerMode: true) == 30)
+        #expect(FrameRatePolicy.adaptive(maximum: 60, lowPower: 20).effectiveFPS(lowPowerMode: true) == 20)
+        #expect(FrameRatePolicy.onDemand.effectiveFPS(lowPowerMode: false) == 0)
+    }
 }

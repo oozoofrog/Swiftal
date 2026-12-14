@@ -124,13 +124,16 @@ public final class SwiftalEngine: @unchecked Sendable {
         invalidate()
     }
 
-    /// Updates the viewport (and optionally scale) and schedules a background pass.
+    /// Updates the viewport (and optionally scale) and schedules a background pass when changed.
     public func setViewport(_ size: Size2D, scale: Float? = nil) {
-        shared.withLock { state in
+        let changed = shared.withLock { state -> Bool in
+            let nextScale = scale ?? state.scale
+            guard state.viewport != size || state.scale != nextScale else { return false }
             state.viewport = size
-            if let scale { state.scale = scale }
+            state.scale = nextScale
+            return true
         }
-        invalidate()
+        if changed { invalidate() }
     }
 
     public func setClearColor(_ color: ColorRGBA) {
@@ -138,8 +141,12 @@ public final class SwiftalEngine: @unchecked Sendable {
     }
 
     public func updateClearColor(_ color: ColorRGBA) {
-        shared.withLock { $0.clearColor = color }
-        invalidate()
+        let changed = shared.withLock { state -> Bool in
+            guard state.clearColor != color else { return false }
+            state.clearColor = color
+            return true
+        }
+        if changed { invalidate() }
     }
 
     // MARK: - Scheduling
@@ -253,6 +260,8 @@ public final class SwiftalEngine: @unchecked Sendable {
     }
 
     private func runPass(viewport: Size2D, scale: Float, clearColor: ColorRGBA) -> PassOutput {
+        let signpost = SwiftalSignpost.begin("Layout")
+        defer { SwiftalSignpost.end("Layout", signpost) }
         let start = DispatchTime.now().uptimeNanoseconds
         let emitter = Emitter()
         let recorder = DependencyRecorder { [unowned self] source in subscribe(source) }

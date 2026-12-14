@@ -37,6 +37,7 @@ public struct RenderPrimitive: Equatable, Sendable {
     public var zIndex: Int32
     public var streamID: UInt32
     public var nodeID: UInt64
+    public var motion: PrimitiveMotion
 
     public init(
         frame: Rect2D,
@@ -54,7 +55,8 @@ public struct RenderPrimitive: Equatable, Sendable {
         clipRect: Rect2D = .infinite,
         zIndex: Int32 = 0,
         streamID: UInt32 = 0,
-        nodeID: UInt64 = 0
+        nodeID: UInt64 = 0,
+        motion: PrimitiveMotion = .none
     ) {
         self.frame = frame
         self.kind = kind
@@ -72,6 +74,7 @@ public struct RenderPrimitive: Equatable, Sendable {
         self.zIndex = zIndex
         self.streamID = streamID
         self.nodeID = nodeID
+        self.motion = motion
     }
 }
 

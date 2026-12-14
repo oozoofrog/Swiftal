@@ -10,6 +10,7 @@ struct Instance {
     var style: SIMD4<Float>
     var params: SIMD4<Float>
     var info: SIMD4<UInt32>
+    var motion: SIMD4<Float>
 
     init(_ p: RenderPrimitive) {
         frame = p.frame.vector
@@ -19,6 +20,7 @@ struct Instance {
         style = .init(p.cornerRadius, p.borderWidth, p.glowRadius, p.opacity)
         params = .init(p.param0, p.param1, p.param2, p.param3)
         info = .init(p.kind.rawValue, 0, 0, 0)
+        motion = .init(p.motion.pivot.x, p.motion.pivot.y, p.motion.rate, p.motion.phase)
     }
 }
 
@@ -68,7 +70,9 @@ struct SwiftalShaders {
     struct Instance {
         float4 frame, clip, fill, border, style, params;
         uint4 info;
+        float4 motion;
     };
+    static_assert(sizeof(Instance) == 128, "Instance stride must stay 128 bytes");
     struct Uniforms {
         float2 viewport;
         float pixel, flash;
@@ -76,14 +80,24 @@ struct SwiftalShaders {
         float brightness, alpha;
         float4 beam;
         float2 raster;
+        float clock;
     };
+    static_assert(sizeof(Uniforms) == 64, "Uniforms stride must stay 64 bytes");
     struct Vertex {
         float4 position [[position]];
         float2 point;
+        float4 line [[flat]];
         uint index [[flat]];
         float pixel [[flat]];
     };
     float2 corner(uint v) { return float2(v & 1, v >> 1); }
+    float2 spin(float2 p, float4 m, float t) {
+        float cycles = m.w + m.z * t;
+        float a = 2.f * M_PI_F * (cycles - floor(cycles));
+        float c = cos(a), s = sin(a);
+        float2 d = p - m.xy;
+        return m.xy + float2(d.x * c - d.y * s, d.x * s + d.y * c);
+    }
     float4 project(float2 p, constant Uniforms &u) {
         // Scale in clip space, where the viewport center is the origin.
         float2 ndc = p / u.viewport * float2(2,-2) + float2(-1,1);
@@ -100,15 +114,20 @@ struct SwiftalShaders {
                        device const Instance *items [[buffer(0)]], constant Uniforms &u [[buffer(1)]]) {
         Instance s = items[i];
         float2 lo = s.frame.xy, hi = lo + s.frame.zw;
+        float4 seg = s.params;
         float pad = u.pixel + 3 * max(0.f,s.style.z);
         if (s.info.x == 4) {
-            lo = min(s.params.xy, s.params.zw);
-            hi = max(s.params.xy, s.params.zw);
-            pad += s.style.y * .5;
+            if (s.motion.z != 0.f || s.motion.w != 0.f) {
+                seg.xy = spin(seg.xy, s.motion, u.clock);
+                seg.zw = spin(seg.zw, s.motion, u.clock);
+            }
+            lo = min(seg.xy, seg.zw);
+            hi = max(seg.xy, seg.zw);
+            pad += s.style.y * .5f;
         }
         if (s.info.x == 6) pad = 0;
         float2 p = mix(lo-pad,hi+pad,corner(v));
-        return {project(p,u),p,i,u.pixel};
+        return {project(p,u),p,seg,i,u.pixel};
     }
     float segment(float2 p, float2 a, float2 b) {
         float2 ab = b-a;
@@ -260,7 +279,7 @@ struct SwiftalShaders {
             break;
         }
         case 4:
-            d = segment(in.point,a.xy,a.zw)-stroke*.5f;
+            d = segment(in.point,in.line.xy,in.line.zw)-stroke*.5f;
             if (color.a == 0) color = b;
             stroke = 0;
             break;

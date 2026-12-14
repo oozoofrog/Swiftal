@@ -189,3 +189,45 @@ func reservedSparklineSlotsTrackReplacedHistoryWithoutLayout() throws {
     #expect(stream.generation == 3)
     #expect(engine.layoutPassCount == passes)
 }
+
+@MainActor
+@Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+func gpuRotorAnimatesWithZeroLayoutsAndReportsObservability() async throws {
+    let rotor = GPURotor().rebased(rate: 1.0, at: 0)
+    let view = Canvas(size: Size2D(width: 200, height: 88)) { _, out in
+        out.roundedRect(Rect2D(x: 0, y: 0, width: 200, height: 88), fill: .surface, cornerRadius: 12)
+        out.rotating(about: Point2D(x: 44, y: 44), rotor: rotor) { out in
+            for i in 0..<6 {
+                let a = Float(i) * .pi / 3
+                out.line(from: Point2D(x: 44, y: 44),
+                         to: Point2D(x: 44 + 20 * cos(a), y: 44 + 20 * sin(a)),
+                         color: .cyan, width: 1.5, glow: 0)
+            }
+        }
+        out.text("CPU 28%", frame: Rect2D(x: 96, y: 30, width: 92, height: 24),
+                 font: FontSpec(family: "Menlo-Bold", size: 12), color: .text, alignment: .center)
+    }
+    let host = try SwiftalHostView(root: view, clearColor: .clear)
+    host.frame.size = CGSize(width: 200, height: 88)
+    host.frameRatePolicy = .capped(30)
+    await host.engine.waitUntilIdle()
+
+    let start = host.performanceSnapshot()
+    let initialPasses = host.engine.layoutPassCount
+    for i in 0..<20 {
+        let m = try host.metalView.renderer.measureSubmittedFrame(animationClock: Double(i) / 60.0)
+        #expect(m.animatedPrimitiveCount == 6)
+    }
+    let end = host.performanceSnapshot()
+    #expect(host.engine.layoutPassCount == initialPasses)
+
+    let delta = SwiftalPerformanceDelta.between(start, end)
+    #expect(delta.layoutPassesPerSecond == 0)
+    #expect(delta.slotRebuilds <= 3)
+    #expect((delta.gpuOnlyRatio ?? 0) >= 0.90)
+    #expect(delta.summary.contains("gpu-only"))
+
+    let encoded = try JSONEncoder().encode(delta)
+    let decoded = try JSONDecoder().decode(SwiftalPerformanceDelta.self, from: encoded)
+    #expect(decoded == delta)
+}

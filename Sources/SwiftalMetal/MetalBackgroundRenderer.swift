@@ -9,13 +9,37 @@ public enum MetalRenderError: Error {
     case noScene, noDevice, allocation, invalidDimensions, invalidIterations, commandFailed
 }
 
-public struct RenderMetrics: Sendable {
+public struct RenderMetrics: Equatable, Sendable, Codable {
     public fileprivate(set) var cpuEncodeMS: Double = 0
+    public fileprivate(set) var drawableWaitMS: Double = 0
     public fileprivate(set) var gpuMS: Double = 0
     public fileprivate(set) var primitiveCount = 0
     public fileprivate(set) var glyphCount = 0
+    public fileprivate(set) var animatedPrimitiveCount = 0
     public fileprivate(set) var drawCallCount = 0
     public fileprivate(set) var frameCounter: UInt64 = 0
+    public fileprivate(set) var layoutDrivenFrames: UInt64 = 0
+    public fileprivate(set) var gpuOnlyFrames: UInt64 = 0
+    public fileprivate(set) var slotRebuilds: UInt64 = 0
+    public fileprivate(set) var drawableMisses: UInt64 = 0
+    public fileprivate(set) var skippedTicks: UInt64 = 0
+    public fileprivate(set) var textBatchReuses: UInt64 = 0
+    public fileprivate(set) var shapedLineHits: UInt64 = 0
+    public fileprivate(set) var shapedLineMisses: UInt64 = 0
+    public fileprivate(set) var glyphRasterMisses: UInt64 = 0
+
+    /// Fraction of completed frames rendered purely on GPU without a new scene serial.
+    public var gpuOnlyRatio: Double? {
+        let total = layoutDrivenFrames + gpuOnlyFrames
+        return total > 0 ? Double(gpuOnlyFrames) / Double(total) : nil
+    }
+
+    /// Fraction of text batch/line lookups served from cache instead of CoreText shaping.
+    public var textCacheHitRate: Double? {
+        let hits = textBatchReuses + shapedLineHits
+        let total = hits + shapedLineMisses
+        return total > 0 ? Double(hits) / Double(total) : nil
+    }
 }
 
 public struct OffscreenBenchmark: Sendable {
@@ -58,13 +82,17 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var screenEffect = CRTScreenEffect.off
         var envelope = CRTEnvelope.identity
         var serial: UInt64 = 0
+        var animatedPrimitiveCount = 0
         var streams = [UInt32: GPURingStream]()
         var wake: (@Sendable () -> Void)?
         var scheduled = false
     }
     private let input = OSAllocatedUnfairLock(initialState: Input())
+    // Confined to renderQueue.
+    private var lastEncodedSerial: UInt64 = 0
 
     public var metrics: RenderMetrics { telemetry.withLock { $0 } }
+    public var isAnimating: Bool { input.withLock { $0.animatedPrimitiveCount > 0 } }
 
     public init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) throws {
         guard let device else { throw MetalRenderError.noDevice }
@@ -79,9 +107,12 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     }
 
     public func submit(scene: RenderScene) {
+        let animated = scene.primitives.reduce(0) { $0 + ($1.motion.isAnimated ? 1 : 0) }
+        SwiftalSignpost.event("SceneSubmit")
         input.withLock { state in
             state.scene = scene
             state.serial &+= 1
+            state.animatedPrimitiveCount = animated
             return state.wake
         }?()
     }
@@ -120,26 +151,42 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
 
     /// False means the display link should retry on the next refresh.
     @discardableResult
-    public func render(to layer: CAMetalLayer) -> Bool {
+    public func render(to layer: CAMetalLayer, at timestamp: CFTimeInterval = GPUMotionClock.now()) -> Bool {
         guard input.withLock({ state in
             if state.scheduled { return false }
             state.scheduled = true
             return true
-        }) else { return false }
+        }) else {
+            telemetry.withLock { $0.skippedTicks &+= 1 }
+            return false
+        }
         let surface = Surface(layer)
         renderQueue.async { [self] in
             defer { input.withLock { $0.scheduled = false } }
             let snapshot = input.withLock { $0 }
             guard let scene = snapshot.scene, scene.viewport.width > 0, scene.viewport.height > 0,
                   scene.scale > 0 else { return }
-            guard let drawable = surface.acquire() else {
+            guard flights.wait(timeout: .now()) == .success else {
+                telemetry.withLock { $0.skippedTicks &+= 1 }
+                snapshot.wake?()
+                return
+            }
+            let drawSignpost = SwiftalSignpost.begin("NextDrawable")
+            let drawStart = CACurrentMediaTime()
+            let drawable = surface.acquire()
+            let drawableWaitMS = (CACurrentMediaTime() - drawStart) * 1000
+            SwiftalSignpost.end("NextDrawable", drawSignpost)
+            guard let drawable else {
+                flights.signal()
+                telemetry.withLock { $0.drawableMisses &+= 1 }
                 snapshot.wake?()
                 return
             }
             do {
                 _ = try encode(scene, streams: snapshot.streams, target: drawable.texture,
                                drawable: drawable, serial: snapshot.serial, crtEnvelope: snapshot.envelope,
-                               screenEffect: snapshot.screenEffect)
+                               screenEffect: snapshot.screenEffect, animationClock: timestamp,
+                               drawableWaitMS: drawableWaitMS, slotPreacquired: true)
             } catch {
                 Logger(subsystem: "Swiftal", category: "Metal").error("Encoding failed: \(String(describing: error))")
             }
@@ -160,27 +207,32 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         }
     }
 
-    // Matches Uniforms in SwiftalShaders.
-    private struct Uniforms {
+    // Matches Uniforms in SwiftalShaders (stride 64 bytes).
+    struct Uniforms {
         var viewport: SIMD2<Float>
         var pixel, flash: Float
         var scale: SIMD2<Float>
         var brightness, alpha: Float
         var beam = SIMD4<Float>.zero
         var raster = SIMD2<Float>.zero
+        var clock: Float = 0
     }
 
     private func encode(_ scene: RenderScene, streams: [UInt32: GPURingStream],
                         target: MTLTexture, drawable: CAMetalDrawable? = nil,
                         serial: UInt64? = nil, crtEnvelope: CRTEnvelope = .identity,
-                        screenEffect: CRTScreenEffect = .off) throws -> Pending {
-        flights.wait()
+                        screenEffect: CRTScreenEffect = .off, animationClock: Double = 0,
+                        drawableWaitMS: Double = 0, slotPreacquired: Bool = false) throws -> Pending {
+        if !slotPreacquired { flights.wait() }
         let index = free.withLock { $0.removeLast() }
         let frame = frames[index]
         var committed = false
         defer { if !committed { releaseSlot(index) } }
+        let encodeSignpost = SwiftalSignpost.begin("Encode")
         let start = CACurrentMediaTime()
-        try frame.prepare(scene, serial: serial, device: device)
+        let isGPUOnly = serial != nil && serial == lastEncodedSerial
+        if let serial { lastEncodedSerial = serial }
+        let rebuilt = try frame.prepare(scene, serial: serial, device: device)
         let pass = MTLRenderPassDescriptor()
         let attachment = pass.colorAttachments[0]!
         let intermediate = screenEffect.enabled ? try frame.sceneTexture(for: target) : nil
@@ -191,16 +243,22 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         attachment.clearColor = MTLClearColorMake(Double(c.r*c.a), Double(c.g*c.a), Double(c.b*c.a), Double(c.a))
         guard let command = commands.makeCommandBuffer(),
               let encoder = command.makeRenderCommandEncoder(descriptor: pass)
-        else { throw MetalRenderError.allocation }
+        else {
+            SwiftalSignpost.end("Encode", encodeSignpost)
+            throw MetalRenderError.allocation
+        }
         var stats = RenderMetrics()
         stats.primitiveCount = scene.primitives.count
+        stats.animatedPrimitiveCount = scene.primitives.reduce(0) { $0 + ($1.motion.isAnimated ? 1 : 0) }
+        stats.drawableWaitMS = drawableWaitMS
         do {
             defer { encoder.endEncoding() }
             var uniforms = Uniforms(
                 viewport: SIMD2(scene.viewport.width, scene.viewport.height),
                 pixel: 1 / scene.scale, flash: crtEnvelope.flash,
                 scale: SIMD2(crtEnvelope.scaleX, crtEnvelope.scaleY),
-                brightness: crtEnvelope.brightness, alpha: crtEnvelope.alpha
+                brightness: crtEnvelope.brightness, alpha: crtEnvelope.alpha,
+                clock: GPUMotionClock.wrapped(animationClock)
             )
             if let fx = crtEnvelope.phosphor {
                 uniforms.beam = SIMD4(fx.beamWidthFraction, fx.beamHeight, fx.beamOpacity, fx.dotOpacity)
@@ -233,7 +291,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             attachment.texture = target
             attachment.loadAction = .dontCare
             guard let crtPipeline, let post = command.makeRenderCommandEncoder(descriptor: pass)
-            else { throw MetalRenderError.allocation }
+            else {
+                SwiftalSignpost.end("Encode", encodeSignpost)
+                throw MetalRenderError.allocation
+            }
             post.setRenderPipelineState(crtPipeline)
             post.setFragmentTexture(intermediate, index: 0)
             let fx = screenEffect
@@ -246,7 +307,14 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         }
         if let drawable { command.present(drawable) }
         stats.cpuEncodeMS = (CACurrentMediaTime() - start) * 1000
-        command.addCompletedHandler { [self, stats] completed in
+        SwiftalSignpost.end("Encode", encodeSignpost)
+        stats.textBatchReuses = frames.reduce(0) { $0 &+ $1.atlas.batchReuseCount }
+        stats.shapedLineHits = frames.reduce(0) { $0 &+ $1.atlas.shapedHitCount }
+        stats.shapedLineMisses = frames.reduce(0) { $0 &+ $1.atlas.shapeMissCount }
+        stats.glyphRasterMisses = frames.reduce(0) { $0 &+ $1.atlas.glyphRasterMissCount }
+        let gpuSignpost = SwiftalSignpost.begin("GPU")
+        command.addCompletedHandler { [self, stats, isGPUOnly, rebuilt, gpuSignpost] completed in
+            SwiftalSignpost.end("GPU", gpuSignpost)
             defer { releaseSlot(index) }
             guard completed.status == .completed else {
                 Logger(subsystem: "Swiftal", category: "Metal").error("GPU failure: \(String(describing: completed.error))")
@@ -254,10 +322,20 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             }
             let duration = (completed.gpuEndTime - completed.gpuStartTime) * 1000
             telemetry.withLock { latest in
-                let counter = latest.frameCounter
-                latest = stats
-                latest.frameCounter = counter &+ 1
+                latest.cpuEncodeMS = stats.cpuEncodeMS
+                latest.drawableWaitMS = stats.drawableWaitMS
                 latest.gpuMS = duration
+                latest.primitiveCount = stats.primitiveCount
+                latest.glyphCount = stats.glyphCount
+                latest.animatedPrimitiveCount = stats.animatedPrimitiveCount
+                latest.drawCallCount = stats.drawCallCount
+                latest.frameCounter &+= 1
+                if isGPUOnly { latest.gpuOnlyFrames &+= 1 } else { latest.layoutDrivenFrames &+= 1 }
+                if rebuilt { latest.slotRebuilds &+= 1 }
+                latest.textBatchReuses = max(latest.textBatchReuses, stats.textBatchReuses)
+                latest.shapedLineHits = max(latest.shapedLineHits, stats.shapedLineHits)
+                latest.shapedLineMisses = max(latest.shapedLineMisses, stats.shapedLineMisses)
+                latest.glyphRasterMisses = max(latest.glyphRasterMisses, stats.glyphRasterMisses)
             }
         }
         committed = true
@@ -301,13 +379,14 @@ extension MetalBackgroundRenderer {
 
     public func renderOffscreen(scene: RenderScene, streams: [GPURingStream] = [],
                                 crtEnvelope: CRTEnvelope = .identity,
-                                screenEffect: CRTScreenEffect = .off) throws -> CGImage {
+                                screenEffect: CRTScreenEffect = .off,
+                                animationClock: Double = 0) throws -> CGImage {
         try offscreen { [self] in
             var sources = input.withLock { $0.streams }
             for stream in streams { sources[stream.id] = stream }
             let texture = try target(scene)
             _ = try encode(scene, streams: sources, target: texture, crtEnvelope: crtEnvelope,
-                           screenEffect: screenEffect).finish()
+                           screenEffect: screenEffect, animationClock: animationClock).finish()
             let w = texture.width, h = texture.height
             var data = Data(count: w * h * 4)
             data.withUnsafeMutableBytes {
@@ -323,33 +402,44 @@ extension MetalBackgroundRenderer {
         }
     }
 
-    /// Measure one submitted frame, including live scene-serial reuse on envelope-only updates.
+    /// Measure one submitted frame, including live scene-serial reuse on envelope-only or GPU-motion updates.
     /// Blocks until completion. Target allocation and synchronization are outside the encode interval.
-    public func measureSubmittedFrame(screenEffect: CRTScreenEffect? = nil) throws -> RenderMetrics {
+    public func measureSubmittedFrame(screenEffect: CRTScreenEffect? = nil,
+                                      animationClock: Double = 0) throws -> RenderMetrics {
         try offscreen { [self] in
             let snapshot = input.withLock { $0 }
             guard let scene = snapshot.scene else { throw MetalRenderError.noScene }
             return try encode(scene, streams: snapshot.streams, target: target(scene),
                               serial: snapshot.serial, crtEnvelope: snapshot.envelope,
-                              screenEffect: screenEffect ?? snapshot.screenEffect).finish()
+                              screenEffect: screenEffect ?? snapshot.screenEffect,
+                              animationClock: animationClock).finish()
         }
     }
 
     /// Excludes allocation, warmup, readback and slot waits. GPU intervals use Metal timestamps.
-    public func benchmarkOffscreen(scene: RenderScene, iterations: Int = 30) throws -> OffscreenBenchmark {
+    /// Set `reuseScene: true` to benchmark steady-state GPU-only frames where the scene serial stays constant.
+    public func benchmarkOffscreen(scene: RenderScene, iterations: Int = 30,
+                                   reuseScene: Bool = false,
+                                   animated: Bool = false) throws -> OffscreenBenchmark {
         guard iterations > 0 else { throw MetalRenderError.invalidIterations }
         return try offscreen { [self] in
             let sources = input.withLock { $0.streams }
             let targets = try (0..<3).map { _ in try target(scene) }
+            let serial: UInt64? = reuseScene ? (input.withLock { $0.serial &+ 1 }) : nil
+            if let serial { input.withLock { $0.serial = serial } }
             var pending = [Pending]()
-            for texture in targets { pending.append(try encode(scene, streams: sources, target: texture)) }
+            for texture in targets {
+                pending.append(try encode(scene, streams: sources, target: texture, serial: serial))
+            }
             for frame in pending { _ = try frame.finish() }
             pending.removeAll()
             var results = [RenderMetrics]()
             let start = CACurrentMediaTime()
             for i in 0..<iterations {
                 if pending.count == 3 { results.append(try pending.removeFirst().finish()) }
-                pending.append(try encode(scene, streams: sources, target: targets[i % 3]))
+                let clock = animated ? Double(i + 1) / 60.0 : 0
+                pending.append(try encode(scene, streams: sources, target: targets[i % 3],
+                                          serial: serial, animationClock: clock))
             }
             for frame in pending { results.append(try frame.finish()) }
             return OffscreenBenchmark(results, elapsed: CACurrentMediaTime() - start)

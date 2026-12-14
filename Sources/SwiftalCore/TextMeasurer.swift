@@ -59,15 +59,50 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
     }
 
     package static func attributedString(_ text: String, font: FontSpec) -> CFAttributedString {
-        var attributes: [CFString: Any] = [kCTFontAttributeName: makeCTFont(font)]
+        attributedStringWithCacheability(text, font: font).string
+    }
+
+    package static func attributedStringWithCacheability(_ text: String, font: FontSpec) -> (string: CFAttributedString, cacheable: Bool) {
+        let resolved = resolveFont(font)
+        var attributes: [CFString: Any] = [kCTFontAttributeName: resolved.font]
         if font.tracking != 0 {
             attributes[kCTKernAttributeName] = CGFloat(font.tracking)
         }
-        return CFAttributedStringCreate(nil, text as CFString, attributes as CFDictionary)!
+        return (CFAttributedStringCreate(nil, text as CFString, attributes as CFDictionary)!, resolved.cacheable)
     }
 
+    private struct FontCacheKey: Hashable {
+        let family: String?
+        let sizeBits: UInt32
+        let weight: FontWeight
+        let monospaced: Bool
+        let monospacedDigits: Bool
+    }
+
+    private struct CachedFont: @unchecked Sendable {
+        let font: CTFont
+    }
+
+    private static let fontCache = OSAllocatedUnfairLock(initialState: [FontCacheKey: CachedFont]())
+    private static let maxFontEntries = 512
+
     public static func makeCTFont(_ spec: FontSpec) -> CTFont {
-        let size = CGFloat(spec.size.isFinite && spec.size > 0 ? spec.size : 6)
+        resolveFont(spec).font
+    }
+
+    package static func resolveFont(_ spec: FontSpec) -> (font: CTFont, cacheable: Bool) {
+        let normalizedSize: Float = spec.size.isFinite && spec.size > 0 ? spec.size : 6
+        let key = FontCacheKey(
+            family: spec.family,
+            sizeBits: normalizedSize.bitPattern,
+            weight: spec.weight,
+            monospaced: spec.monospaced,
+            monospacedDigits: spec.monospacedDigits
+        )
+        if let hit = fontCache.withLock({ $0[key] }) {
+            return (hit.font, true)
+        }
+        let size = CGFloat(normalizedSize)
         let base: CTFont
         var descAttrs: [CFString: Any] = [:]
         if let family = spec.family, !family.isEmpty {
@@ -99,8 +134,30 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
                 kCTFontFeatureSelectorIdentifierKey: 0 // kMonospacedNumbersSelector
             ]]
         }
-        if descAttrs.isEmpty { return base }
-        let descriptor = CTFontDescriptorCreateCopyWithAttributes(CTFontCopyFontDescriptor(base), descAttrs as CFDictionary)
-        return CTFontCreateCopyWithAttributes(base, size, nil, descriptor)
+        let resolved: CTFont
+        if descAttrs.isEmpty {
+            resolved = base
+        } else {
+            let descriptor = CTFontDescriptorCreateCopyWithAttributes(CTFontCopyFontDescriptor(base), descAttrs as CFDictionary)
+            resolved = CTFontCreateCopyWithAttributes(base, size, nil, descriptor)
+        }
+        // Avoid poisoning the cache with a fallback if a custom font hasn't been registered yet.
+        let shouldCache: Bool
+        if let family = spec.family, !family.isEmpty {
+            let ps = CTFontCopyPostScriptName(resolved) as String
+            let fam = CTFontCopyFamilyName(resolved) as String
+            shouldCache = ps.caseInsensitiveCompare(family) == .orderedSame
+                || fam.caseInsensitiveCompare(family) == .orderedSame
+        } else {
+            shouldCache = true
+        }
+        if shouldCache {
+            let box = CachedFont(font: resolved)
+            fontCache.withLock { store in
+                if store.count >= maxFontEntries { store.removeAll(keepingCapacity: true) }
+                store[key] = box
+            }
+        }
+        return (resolved, shouldCache)
     }
 }

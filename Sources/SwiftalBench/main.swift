@@ -473,6 +473,31 @@ private func summary<T>(_ samples: [T], by time: KeyPath<T, Double>) -> (T, Stri
     return (middle, "\(ms(middle[keyPath: time])) [\(range)]")
 }
 
+private func drawMotionBenchHUD(_ out: inout PrimitiveEmitter, spin: Float, rotor: GPURotor?) {
+    let labels = ["CPU", "GPU", "MEM", "SSD", "NET", "28%", "42%", "71%", "1.1T", "↓470K", "31W · 77°C · 1.1k RPM", "3"]
+    out.roundedRect(Rect2D(x: 0, y: 0, width: 400, height: 88), fill: .surface, cornerRadius: 16, border: .cyan, borderWidth: 1)
+    let center = Point2D(x: 44, y: 44)
+    func blades(_ target: inout PrimitiveEmitter, angleOffset: Float) {
+        for i in 0..<19 {
+            let a = Float(i) * 2 * .pi / 19 + angleOffset
+            let p0 = Point2D(x: center.x + 8 * cos(a), y: center.y + 8 * sin(a))
+            let p1 = Point2D(x: center.x + 22 * cos(a + 0.15), y: center.y + 22 * sin(a + 0.15))
+            target.line(from: p0, to: p1, color: .cyan, width: 1.2, glow: 0)
+        }
+    }
+    if let rotor {
+        out.rotating(about: center, rotor: rotor) { blades(&$0, angleOffset: 0) }
+    } else {
+        blades(&out, angleOffset: spin)
+    }
+    for (idx, text) in labels.enumerated() {
+        let x = Float(96 + (idx % 6) * 48)
+        let y: Float = idx < 6 ? 16 : 48
+        out.text(text, frame: Rect2D(x: x, y: y, width: 46, height: 18),
+                 font: FontSpec(family: "Menlo-Bold", size: 11), color: .text, alignment: .center)
+    }
+}
+
 @MainActor
 private func run() async throws {
     _ = NSApplication.shared
@@ -545,6 +570,48 @@ private func run() async throws {
             print("| \(backend.rawValue) | \(ms(r.main)) | \(total) | \(live ? ms(r.total / 120) : "—") | \(r.passes) | \(note) |")
         }
     }
+
+    // Section 4: Zero-layout GPU motion vs layout-driven animation (19 blades + 12 text labels, 120 frames).
+    print("\n## 4. Continuous GPU motion · 19-blade rotor + 12 labels · 120 frames · 400×88 @2x")
+    print("Compares rebuilding a Signal-driven scene each frame versus retaining one scene with `GPURotor` + `PrimitiveEmitter.rotating`.\n")
+    print("| Mode | Layout passes | CPU encode ms | GPU ms | Wall ms/frame | GPU-only ratio |")
+    print("|---|---:|---:|---:|---:|---:|")
+    let viewport = Size2D(width: 400, height: 88)
+
+    // Layout-driven rebuild (120 Signal mutations)
+    let angle = Signal(Float(0))
+    let rebuildRenderer = try MetalBackgroundRenderer()
+    let rebuildEngine = SwiftalEngine(consumer: rebuildRenderer, viewport: viewport, scale: 2, clearColor: .clear) {
+        Canvas(size: viewport) { _, out in drawMotionBenchHUD(&out, spin: angle.value, rotor: nil) }
+    }
+    _ = rebuildEngine.buildSceneSync()
+    let rebuildPassesBefore = rebuildEngine.layoutPassCount
+    let rebuildStart = CACurrentMediaTime()
+    var rebuildEncode = 0.0, rebuildGPU = 0.0
+    for i in 1...120 {
+        angle.value = Float(i) * 0.05
+        _ = rebuildEngine.buildSceneSync()
+        let m = try rebuildRenderer.measureSubmittedFrame()
+        rebuildEncode += m.cpuEncodeMS
+        rebuildGPU += m.gpuMS
+    }
+    let rebuildWall = (CACurrentMediaTime() - rebuildStart) * 1000 / 120
+    let rebuildPasses = rebuildEngine.layoutPassCount - rebuildPassesBefore
+    let rebuildRatio = rebuildRenderer.metrics.gpuOnlyRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "0%"
+    print("| Layout-driven Signal | \(rebuildPasses) | \(ms(rebuildEncode / 120)) | \(ms(rebuildGPU / 120)) | \(ms(rebuildWall)) | \(rebuildRatio) |")
+
+    // Zero-layout GPU rotor (1 layout pass, 120 GPU-only frames)
+    let rotor = GPURotor().rebased(rate: 0.85, at: 0)
+    let gpuRenderer = try MetalBackgroundRenderer()
+    let gpuEngine = SwiftalEngine(consumer: gpuRenderer, viewport: viewport, scale: 2, clearColor: .clear) {
+        Canvas(size: viewport) { _, out in drawMotionBenchHUD(&out, spin: 0, rotor: rotor) }
+    }
+    let gpuScene = gpuEngine.buildSceneSync()
+    let gpuPassesBefore = gpuEngine.layoutPassCount
+    let gpuBench = try gpuRenderer.benchmarkOffscreen(scene: gpuScene, iterations: 120, reuseScene: true, animated: true)
+    let gpuPasses = gpuEngine.layoutPassCount - gpuPassesBefore
+    let gpuRatio = gpuRenderer.metrics.gpuOnlyRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "0%"
+    print("| Zero-layout GPURotor | \(gpuPasses) | \(ms(gpuBench.averageCPUEncodeMS)) | \(ms(gpuBench.averageGPUMS)) | \(ms(gpuBench.averageFrameMS)) | \(gpuRatio) |")
 }
 
 do {

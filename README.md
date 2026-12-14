@@ -112,6 +112,58 @@ let hostView = try SwiftalHostView(root: TelemetryCard(model: model), clearColor
 
 ---
 
+## Performance Tiers & How to Use Them
+
+Swiftal separates work into four explicit performance tiers so apps stay at **0% idle CPU** and avoid layout rebuilds during continuous animation:
+
+| Tier | Public API | Layout Passes | When to Use |
+|---|---|---:|---|
+| **1. Static UI** | Declarative DSL (`SwiftalView`) | 0 after initial render | Idle cards, chrome, readouts (`CADisplayLink` paused) |
+| **2. Reactive UI** | `@Signal` / `Signal` | 1 coalesced BG pass per change | Discrete state or 1–2 Hz telemetry updates |
+| **3. Streaming Data** | `GPURingStream` + `Sparkline` | **0** per sample | High-frequency waveforms and telemetry histories |
+| **4. Continuous GPU Motion** | `GPURotor` + `out.rotating(...)` + `frameRatePolicy` | **0** per animation frame | Spinning fans, rotors, indicators driven directly by `CADisplayLink` |
+
+### Zero-Layout GPU Motion & Frame Pacing
+
+Instead of driving a `Foundation.Timer` that mutates a `@Signal` every frame (forcing layout, text preparation, and buffer uploads), describe the motion once inside `Canvas` and let `SwiftalHostView` pace the display link:
+
+```swift
+// Rebase smoothly when speed changes (or `.frozen(at:)` to stop without jumping):
+let rotor = GPURotor().rebased(rate: 0.85, at: GPUMotionClock.now())
+
+Canvas(size: viewport) { _, out in
+    out.rotating(about: Point2D(x: 44, y: 44), rotor: rotor) { out in
+        // Emitted once during layout; rotated in the Metal vertex shader every vsync.
+        out.line(from: Point2D(x: 44, y: 44), to: Point2D(x: 64, y: 44), color: .cyan, width: 1.5, glow: 0)
+    }
+}
+
+// Control power & frame rate directly on SwiftalHostView / SwiftalMetalView:
+hostView.frameRatePolicy = .adaptive(maximum: 60, lowPower: 15) // or .capped(30), .onDemand
+```
+
+### Observing & Verifying Performance
+
+Swiftal exposes built-in observability so you can verify zero-layout GPU rendering, text/glyph cache hit rates, and real process CPU/instruction cost without external profilers:
+
+```swift
+let before = hostView.performanceSnapshot()
+// ... run workload ...
+let after = hostView.performanceSnapshot()
+let report = SwiftalPerformanceDelta.between(before, after)
+
+print(report.summary)
+// e.g. "30.0 fps | layout 0.0/s | gpu-only 100% | rebuilds 0 | text-cache 100.0% | encode 0.014 ms | gpu 0.062 ms | cpu 2.10% (28.4M inst/s, 36.2 wk/s)"
+
+let json = try JSONEncoder().encode(report) // Codable for telemetry logs or CI gates
+```
+
+- **Instruments profiling**: Swiftal emits `OSSignposter` intervals under subsystem `"Swiftal"`, category `.pointsOfInterest` (`Layout`, `Prepare`, `NextDrawable`, `Encode`, `GPU`, `SceneSubmit`, `VsyncTick`), guarded by `poster.isEnabled` for near-zero overhead when detached.
+- **Process truth**: `SwiftalProcessProbe.sample()` reads `proc_pid_rusage(RUSAGE_INFO_V4)` in a single syscall (`userSeconds`, `systemSeconds`, `instructions`, `cycles`, `interruptWakeups`, `physicalFootprintMB`).
+- **Cached text pipeline**: `CoreTextMeasurer.makeCTFont(_:)` caches `CTFont` instances, `GlyphAtlas` caches both whole `TextRun` batches and per-run shaped `CTLine` glyphs, and `FrameBuffers` skips GPU buffer uploads when text runs are unchanged.
+
+---
+
 ## Architecture & Modules
 
 ```text

@@ -49,8 +49,11 @@ final class FrameBuffers {
     var glyphCount = 0
     var sparkSlots = [RenderPrimitive]()
 
-    func prepare(_ scene: RenderScene, serial: UInt64?, device: MTLDevice) throws {
-        if let serial, serial == self.serial { return }
+    @discardableResult
+    func prepare(_ scene: RenderScene, serial: UInt64?, device: MTLDevice) throws -> Bool {
+        if let serial, serial == self.serial { return false }
+        let signpost = SwiftalSignpost.begin("Prepare")
+        defer { SwiftalSignpost.end("Prepare", signpost) }
         self.serial = nil
         shapeCount = 0
         glyphCount = 0
@@ -70,13 +73,23 @@ final class FrameBuffers {
         }
         if !scene.textRuns.isEmpty {
             let runs = ordered(scene.textRuns, by: \.zIndex)
-            let quads = try atlas.prepare(runs, scale: scene.scale, device: device)
-            if !quads.isEmpty {
-                _ = try glyphs.upload(quads, device: device)
-                glyphCount = quads.count
+            let prepared = try atlas.prepare(runs, scale: scene.scale, device: device)
+            if !prepared.quads.isEmpty {
+                if prepared.changed || glyphs.storage == nil {
+                    do {
+                        _ = try glyphs.upload(prepared.quads, device: device)
+                    } catch {
+                        atlas.resetBatch()
+                        throw error
+                    }
+                }
+                glyphCount = prepared.quads.count
             }
+        } else {
+            atlas.resetBatch()
         }
         self.serial = serial
+        return true
     }
 
     // Stable sort preserves paint order for equal z indices.

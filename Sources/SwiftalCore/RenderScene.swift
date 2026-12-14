@@ -224,9 +224,9 @@ public struct CRTScreenEffect: Hashable, Sendable {
     public var curvature, scanlineIntensity, grilleIntensity, chromaticAberration: Float
     public var vignette, bloom, glitchIntensity, time: Float
 
-    public init(enabled: Bool = true, curvature: Float = 0.035, scanlineIntensity: Float = 0.20,
-                grilleIntensity: Float = 0.08, chromaticAberration: Float = 0.0022,
-                vignette: Float = 0.18, bloom: Float = 0.14, glitchIntensity: Float = 0, time: Float = 0) {
+    public init(enabled: Bool = true, curvature: Float = 0.035, scanlineIntensity: Float = 0.34,
+                grilleIntensity: Float = 0.36, chromaticAberration: Float = 0.0022,
+                vignette: Float = 0.18, bloom: Float = 0.22, glitchIntensity: Float = 0, time: Float = 0) {
         self.enabled = enabled
         self.curvature = curvature
         self.scanlineIntensity = scanlineIntensity

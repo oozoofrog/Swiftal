@@ -76,7 +76,6 @@ final class FrameBuffers {
 final class SparklinePipeline {
     private let samples = DynamicBuffer()
     private let instances = DynamicBuffer()
-    private var staging = [Float]()
     private var slots = [Instance]()
 
     func encode(_ primitives: [RenderPrimitive], streams: [UInt32: GPURingStream],
@@ -90,14 +89,11 @@ final class SparklinePipeline {
         let buffer = try samples.reserve(capacity * MemoryLayout<Float>.stride, device: encoder.device)
         var ranges = [UInt32: (UInt32, UInt32)]()
         var offset = 0
+        let base = buffer.contents().assumingMemoryBound(to: Float.self)
         for stream in sources.values {
-            // Core accepts only inout [Float]. Reuse one array and copy just the populated prefix.
-            let n = stream.copyNormalized(into: &staging).count
+            let destination = UnsafeMutableBufferPointer(start: base + offset, count: stream.capacity)
+            let n = stream.copyNormalized(into: destination)
             guard n >= 2 else { continue }
-            staging.withUnsafeBytes {
-                buffer.contents().advanced(by: offset * MemoryLayout<Float>.stride)
-                    .copyMemory(from: $0.baseAddress!, byteCount: n * MemoryLayout<Float>.stride)
-            }
             ranges[stream.id] = (UInt32(offset), UInt32(n))
             offset += n
         }

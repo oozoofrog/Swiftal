@@ -3,7 +3,8 @@ import CoreGraphics
 import Foundation
 import Metal
 import SwiftalCore
-import SwiftalMetal
+@testable import SwiftalMetal
+import os
 import Testing
 
 private struct Pixels {
@@ -30,6 +31,107 @@ private struct Pixels {
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
 struct SwiftalMetalTests {
+    @Test func envelopeWakesRenderer() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let wakes = OSAllocatedUnfairLock(initialState: 0)
+        renderer.onDemand { wakes.withLock { $0 += 1 } }
+        renderer.setCRTEnvelope(.init(scaleY: 0.08))
+        renderer.setCRTEnvelope(.identity)
+        #expect(wakes.withLock { $0 } == 2)
+    }
+
+    @Test func ringWritesSharedBuffer() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let stream = GPURingStream(capacity: 4, minValue: 10, maxValue: 20)
+        let buffer = try #require(device.makeBuffer(length: 4 * MemoryLayout<Float>.stride, options: .storageModeShared))
+        let destination = UnsafeMutableBufferPointer(start: buffer.contents().assumingMemoryBound(to: Float.self), count: 4)
+        #expect(stream.copyNormalized(into: destination) == 0)
+        stream.push(contentsOf: [19, 9, 12, 15, 22])
+        #expect(stream.copyNormalized(into: destination) == 4)
+        #expect(Array(destination) == stream.snapshotNormalized().values)
+        #expect(Array(destination) == [0, 0.2, 0.5, 1])
+        let suffix = UnsafeMutableBufferPointer(rebasing: destination[2...])
+        #expect(stream.copyNormalized(into: suffix) == 2)
+        #expect(Array(destination) == [0, 0.2, 0, 0.2])
+        withExtendedLifetime(buffer) {}
+    }
+
+    @Test func trackingWidensRenderedGlyphSpan() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let frame = Rect2D(width: 160, height: 32)
+        func span(_ tracking: Float) throws -> Int {
+            let font = FontSpec(family: "Menlo-Bold", size: 16, tracking: tracking)
+            let scene = RenderScene(viewport: frame.size, scale: 2, clearColor: .clear,
+                textRuns: [.init(text: "MMMMMM", frame: frame, font: font)])
+            let pixels = Pixels(try renderer.renderOffscreen(scene: scene))
+            let columns = (0..<320).filter { pixels.ink($0..<($0 + 1), 0..<64) > 0 }
+            let first = try #require(columns.first)
+            let last = try #require(columns.last)
+            return last - first
+        }
+        // Five gaps, two points per gap, two pixels per point.
+        let delta = try span(2) - span(0)
+        #expect(delta == 20)
+    }
+
+    @MainActor @Test func mouseDownRouting() throws {
+        final class Receiver: NSResponder {
+            var clicks = 0
+            override func mouseDown(with event: NSEvent) { clicks += 1 }
+        }
+        let view = try SwiftalMetalView(frame: NSRect(x: 0, y: 0, width: 80, height: 40),
+                                        renderer: MetalBackgroundRenderer())
+        let receiver = Receiver()
+        view.nextResponder = receiver
+        let event = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 12, y: 10),
+            modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        #expect(!view.mouseDownCanMoveWindow)
+        #expect(!view.acceptsFirstMouse(for: event))
+        view.allowsWindowDrag = true
+        view.acceptsFirstMouseClick = true
+        #expect(view.mouseDownCanMoveWindow)
+        #expect(view.acceptsFirstMouse(for: event))
+        var tap: Point2D?
+        view.onPointerTap = { tap = $0; return true }
+        view.mouseDown(with: event)
+        #expect(tap == Point2D(x: 12, y: 30))
+        #expect(receiver.clicks == 0)
+        view.onPointerTap = { _ in false }
+        view.mouseDown(with: event)
+        #expect(receiver.clicks == 1)
+        view.onPointerTap = nil
+        view.mouseDown(with: event)
+        #expect(receiver.clicks == 2)
+    }
+
+    @Test func crtEnvelopePixels() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let box = Rect2D(width: 120, height: 100)
+        let scene = RenderScene(viewport: box.size, scale: 1, clearColor: .clear, primitives: [
+            .init(frame: box, kind: .roundedRect, fill: ColorRGBA(hex: 0x102030), cornerRadius: 16)
+        ])
+        let normal = Pixels(try renderer.renderOffscreen(scene: scene, crtEnvelope: .identity))
+        #expect(normal.rgba(60, 50) == 0x102030ff)
+        for x in [0, 119] {
+            for y in [0, 99] { #expect(normal.rgba(x, y) == 0) }
+        }
+        let collapsed = CRTEnvelope(scaleX: 1, scaleY: 0.08, brightness: 1.8, alpha: 1, flash: 0.7)
+        let line = Pixels(try renderer.renderOffscreen(scene: scene, crtEnvelope: collapsed))
+        let bytes = line.data as Data
+        #expect(bytes.prefix(46 * line.stride).allSatisfy { $0 == 0 })
+        #expect(bytes.suffix(46 * line.stride).allSatisfy { $0 == 0 })
+        #expect(line.ink(16..<104, 46..<54) == 88 * 8)
+        let center = line.rgba(60, 50)
+        #expect((206...208).contains(center >> 24))
+        #expect((center & 255) == 255)
+        let narrow = Pixels(try renderer.renderOffscreen(scene: scene, crtEnvelope: .init(scaleX: 0.5)))
+        #expect(narrow.ink(0..<30, 0..<100) == 0)
+        #expect(narrow.ink(30..<90, 49..<51) == 120)
+        #expect(narrow.ink(90..<120, 0..<100) == 0)
+        let off = Pixels(try renderer.renderOffscreen(scene: scene, crtEnvelope: .init(alpha: 0, flash: 1)))
+        #expect((off.data as Data).allSatisfy { $0 == 0 })
+    }
+
     @Test func composite() throws {
         let renderer = try MetalBackgroundRenderer()
         let stream = GPURingStream(capacity: 5)
@@ -202,6 +304,7 @@ struct SwiftalMetalTests {
                         var update = scene
                         update.revision = UInt64(worker * 500 + i)
                         renderer.submit(scene: update)
+                        renderer.setCRTEnvelope(.init(scaleY: Float(i) / 500))
                         stream.push(Float(i % 10) / 10)
                         _ = renderer.metrics
                     }

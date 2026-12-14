@@ -56,6 +56,12 @@ struct SwiftalShaders {
         float4 frame, clip, fill, border, style, params;
         uint4 info;
     };
+    struct Uniforms {
+        float2 viewport;
+        float pixel, flash;
+        float2 scale;
+        float brightness, alpha;
+    };
     struct Vertex {
         float4 position [[position]];
         float2 point;
@@ -63,17 +69,23 @@ struct SwiftalShaders {
         float pixel [[flat]];
     };
     float2 corner(uint v) { return float2(v & 1, v >> 1); }
-    float4 project(float2 p, float2 viewport) {
-        return float4(p / viewport * float2(2,-2) + float2(-1,1), 0, 1);
+    float4 project(float2 p, constant Uniforms &u) {
+        // Scale in clip space, where the viewport center is the origin.
+        float2 ndc = p / u.viewport * float2(2,-2) + float2(-1,1);
+        return float4(ndc * u.scale, 0, 1);
+    }
+    float4 phosphor(float4 color, constant Uniforms &u) {
+        color.rgb = min(color.rgb * u.brightness + u.flash * color.a, float3(color.a));
+        return color * u.alpha;
     }
     bool outside(float2 p, float4 rect) {
         return any(p < rect.xy) || any(p >= rect.xy + rect.zw);
     }
     vertex Vertex shapeVertex(uint v [[vertex_id]], uint i [[instance_id]],
-                       device const Instance *items [[buffer(0)]], constant float4 &view [[buffer(1)]]) {
+                       device const Instance *items [[buffer(0)]], constant Uniforms &u [[buffer(1)]]) {
         Instance s = items[i];
         float2 lo = s.frame.xy, hi = lo + s.frame.zw;
-        float pad = view.z + 3 * max(0.f,s.style.z);
+        float pad = u.pixel + 3 * max(0.f,s.style.z);
         if (s.info.x == 4) {
             lo = min(s.params.xy, s.params.zw);
             hi = max(s.params.xy, s.params.zw);
@@ -81,7 +93,7 @@ struct SwiftalShaders {
         }
         if (s.info.x == 6) pad = 0;
         float2 p = mix(lo-pad,hi+pad,corner(v));
-        return {project(p,view.xy),p,i,view.z};
+        return {project(p,u),p,i,u.pixel};
     }
     float segment(float2 p, float2 a, float2 b) {
         float2 ab = b-a;
@@ -101,7 +113,8 @@ struct SwiftalShaders {
     float halo(float d, float radius) {
         return radius > 0 ? .55f*exp(-2*max(d,0.f)/radius) : 0;
     }
-    fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]]) {
+    fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
+                          constant Uniforms &u [[buffer(2)]]) {
         Instance s = items[in.index];
         if (outside(in.point,s.clip)) discard_fragment();
         float2 size = s.frame.zw*.5f, p = in.point-s.frame.xy-size;
@@ -157,7 +170,7 @@ struct SwiftalShaders {
             body = mix(body,float4(outer),rim);
         }
         float4 light = stroke > 0 && b.a > 0 ? b : color;
-        return (body + premul(light)*halo(d,s.style.z)*(1-outer))*saturate(s.style.w);
+        return phosphor((body + premul(light)*halo(d,s.style.z)*(1-outer))*saturate(s.style.w), u);
     }
 
     struct Glyph { float4 frame, clip, color, uv; };
@@ -167,19 +180,21 @@ struct SwiftalShaders {
         float4 clip [[flat]], color [[flat]];
     };
     vertex GlyphVertex glyphVertex(uint v [[vertex_id]], uint i [[instance_id]],
-                                   device const Glyph *items [[buffer(0)]], constant float4 &view [[buffer(1)]]) {
+                                   device const Glyph *items [[buffer(0)]], constant Uniforms &u [[buffer(1)]]) {
         Glyph g = items[i];
         float2 point = g.frame.xy+corner(v)*g.frame.zw;
-        return {project(point,view.xy),point,g.uv.xy+corner(v)*g.uv.zw,g.clip,g.color};
+        return {project(point,u),point,g.uv.xy+corner(v)*g.uv.zw,g.clip,g.color};
     }
-    fragment float4 ink(GlyphVertex in [[stage_in]], texture2d<float> atlas [[texture(0)]]) {
+    fragment float4 ink(GlyphVertex in [[stage_in]], texture2d<float> atlas [[texture(0)]],
+                        constant Uniforms &u [[buffer(2)]]) {
         if (outside(in.point,in.clip)) discard_fragment();
         constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
-        return premul(in.color)*atlas.sample(linearSampler,in.uv).r;
+        return phosphor(premul(in.color)*atlas.sample(linearSampler,in.uv).r, u);
     }
 
     fragment float4 wave(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
-                         device const float *values [[buffer(1)]]) {
+                         device const float *values [[buffer(1)]],
+                         constant Uniforms &u [[buffer(2)]]) {
         Instance s = items[in.index];
         if (outside(in.point,s.clip)) discard_fragment();
         float2 p = in.point-s.frame.xy;
@@ -203,7 +218,7 @@ struct SwiftalShaders {
         float area = coverage(y-p.y,in.pixel)*saturate(s.params.y)*(1-p.y/height);
         float stroke = coverage(d,in.pixel);
         float alpha = mix(max(area,halo(d,s.style.z)),1.f,stroke);
-        return premul(s.fill)*alpha*saturate(s.style.w);
+        return phosphor(premul(s.fill)*alpha*saturate(s.style.w), u);
     }
     """
 }

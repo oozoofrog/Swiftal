@@ -1,108 +1,555 @@
-import Foundation
+import AppKit
 import Metal
+import QuartzCore
 import Swiftal
+import SwiftalDSL
+import SwiftUI
 
-struct Matrix10KView: SwiftalView {
-    let rows: Int
-    let cols: Int
-    let seed: Signal<Int>
+private func elapsed(_ start: Double) -> Double { (CACurrentMediaTime() - start) * 1000 }
+private func ms(_ value: Double) -> String { String(format: "%.4f", value) }
+
+private enum Backend: String, CaseIterable {
+    case swiftal = "Swiftal"
+    case swiftUI = "SwiftUI"
+    case appKit = "AppKit/CALayer (UIKit equiv.)"
+}
+
+private struct Failure: Error, CustomStringConvertible {
+    let description: String
+    init(_ message: String) { description = message }
+}
+
+private extension ColorRGBA {
+    var cg: CGColor {
+        CGColor(srgbRed: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: CGFloat(a))
+    }
+    var color: SwiftUI.Color {
+        SwiftUI.Color(.sRGB, red: Double(r), green: Double(g), blue: Double(b), opacity: Double(a))
+    }
+}
+
+// Offscreen layer-hosting NSView. Use the same top-left point coordinates as the DSL and SwiftUI.
+@MainActor
+private final class Surface {
+    let view: NSView
+    let root = CALayer()
+
+    init(width: Int, height: Int, scale: CGFloat) {
+        view = NSView(frame: CGRect(x: 0, y: 0, width: width, height: height))
+        root.frame = view.bounds
+        root.contentsScale = scale
+        root.backgroundColor = ColorRGBA.ground.cg
+        view.layer = root
+        view.wantsLayer = true
+    }
+
+    func image() throws -> CGImage {
+        let scale = root.contentsScale
+        let w = Int(root.bounds.width * scale), h = Int(root.bounds.height * scale)
+        let ctx = try Bitmap(w, h).context
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: scale, y: -scale)
+        root.render(in: ctx)
+        guard let image = ctx.makeImage() else { throw Failure("Layer snapshot failed") }
+        return image
+    }
+}
+
+@MainActor
+private func transaction(_ changes: () -> Void) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    changes()
+    CATransaction.commit()
+    CATransaction.flush()
+}
+
+@MainActor
+private func snapshot<V: SwiftUI.View>(_ content: V, scale: CGFloat) throws -> CGImage {
+    let renderer = ImageRenderer(content: content)
+    renderer.scale = scale
+    guard let image = renderer.cgImage else { throw Failure("ImageRenderer returned nil") }
+    return image
+}
+
+// Force potentially deferred CGImages into the same CPU-readable destination on every backend.
+private struct Bitmap {
+    let context: CGContext
+
+    init(_ width: Int, _ height: Int) throws {
+        let info = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: info) else { throw Failure("Bitmap allocation failed") }
+        self.context = context
+    }
+
+    func draw(_ image: CGImage) throws {
+        guard image.width == context.width, image.height == context.height else {
+            throw Failure("Invalid snapshot \(image.width)×\(image.height)")
+        }
+        context.setBlendMode(.copy)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        context.flush()
+    }
+
+    private func lit(_ x: Int, _ y: Int) -> Bool {
+        let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
+        let p = (y * context.width + x) * 4
+        return max(bytes[p], bytes[p + 1], bytes[p + 2]) > 64
+    }
+
+    func checkGrid(_ count: Int) throws {
+        for i in 0..<count where !lit(i % 100 * 10 + 5, i / 100 * 10 + 5) {
+            throw Failure("Missing grid cell \(i)")
+        }
+    }
+
+    func checkTraces(_ step: Int) throws {
+        for row in 0..<8 {
+            // Sample near the midpoint of the trace, well away from line caps.
+            let y = 2 * (8 + row * 58) + Int(100 * (1 - sample(row, step - 60)))
+            guard (y-3...y+3).contains(where: { lit(793, $0) }) else {
+                throw Failure("Missing waveform \(row) at step \(step)")
+            }
+        }
+    }
+}
+
+// MARK: - Grid and reactive state
+
+private func cellColor(_ index: Int, _ seed: Int) -> ColorRGBA {
+    let v = Float((index + seed * 7) % 100) / 100
+    let base: ColorRGBA = v > 0.85 ? .danger : (v > 0.55 ? .amber : .cyan)
+    return base.opacity(0.4 + 0.6 * v)
+}
+
+private struct MetalGrid: SwiftalView {
+    let count: Int
+    @Signal var seed = 0
 
     var body: some SwiftalView {
-        let s = seed.value
-        VStack(alignment: .leading, spacing: 1) {
-            ForEach(0..<rows, id: \.self) { r in
-                HStack(spacing: 1) {
-                    ForEach(0..<cols, id: \.self) { c in
-                        let v = Float((r * cols + c + s * 7) % 100) / 100.0
-                        let color: ColorRGBA = v > 0.85 ? .danger : (v > 0.55 ? .amber : .cyan)
-                        RoundedRect(cornerRadius: 2, fill: color.opacity(0.4 + v * 0.6))
+        let value = seed
+        SwiftalDSL.VStack(alignment: .leading, spacing: 2) {
+            SwiftalDSL.ForEach(0..<(count / 100), id: \.self) { row in
+                SwiftalDSL.HStack(spacing: 2) {
+                    SwiftalDSL.ForEach(0..<100, id: \.self) { column in
+                        RoundedRect(cornerRadius: 2, fill: cellColor(row * 100 + column, value))
+                            .frame(width: 8, height: 8)
+                    }
+                }
+            }
+        }.padding(1)
+    }
+
+    func engine() -> SwiftalEngine {
+        SwiftalEngine(root: self, viewport: Size2D(width: 1000, height: 1000), scale: 1)
+    }
+}
+
+@MainActor
+private final class GridModel: ObservableObject {
+    @Published var seed = 0
+    var evaluatedSeed = -1
+
+    func read() -> Int {
+        evaluatedSeed = seed
+        return seed
+    }
+}
+
+private struct NativeGrid: SwiftUI.View {
+    let count: Int
+    @ObservedObject var model: GridModel
+
+    var body: some SwiftUI.View {
+        let value = model.read()
+        SwiftUI.VStack(alignment: .leading, spacing: 2) {
+            SwiftUI.ForEach(0..<(count / 100), id: \.self) { row in
+                SwiftUI.HStack(spacing: 2) {
+                    SwiftUI.ForEach(0..<100, id: \.self) { column in
+                        RoundedRectangle(cornerRadius: 2, style: .circular)
+                            .fill(cellColor(row * 100 + column, value).color)
                             .frame(width: 8, height: 8)
                     }
                 }
             }
         }
-        .padding(8)
+        .padding(1)
+        .frame(width: 1000, height: 1000, alignment: .topLeading)
+        .background(ColorRGBA.ground.color)
     }
 }
 
-struct StreamDeckView: SwiftalView {
-    let streams: [GPURingStream]
+@MainActor
+private final class GridHost: NSHostingView<NativeGrid> {
+    var passes = 0
+    override func layout() {
+        passes += 1
+        super.layout()
+    }
 
-    var body: some SwiftalView {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(0..<streams.count, id: \.self) { i in
-                Sparkline(stream: streams[i], color: i % 2 == 0 ? .cyan : .magenta, strokeWidth: 2, fillAlpha: 0.25)
-                    .frame(height: 44)
+    func update() {
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+}
+
+@MainActor
+private func makeHost(_ grid: NativeGrid) -> GridHost {
+    let host = GridHost(rootView: grid)
+    host.frame = CGRect(x: 0, y: 0, width: 1000, height: 1000)
+    host.update()
+    return host
+}
+
+@MainActor
+private func layerGrid(_ count: Int) -> Surface {
+    let surface = Surface(width: 1000, height: 1000, scale: 1)
+    transaction {
+        for i in 0..<count {
+            let cell = CALayer()
+            cell.frame = CGRect(x: i % 100 * 10 + 1, y: i / 100 * 10 + 1, width: 8, height: 8)
+            cell.cornerRadius = 2
+            cell.backgroundColor = cellColor(i, 0).cg
+            surface.root.addSublayer(cell)
+        }
+        surface.root.layoutIfNeeded()
+    }
+    return surface
+}
+
+private struct GridResult {
+    let main, total, raster: Double
+    let passes: Int
+    var enqueue: Double?
+    var cold: Double?
+    var warm: Double?
+    var metal: OffscreenBenchmark?
+}
+
+@MainActor
+private func grid(_ backend: Backend, count: Int, renderer: MetalBackgroundRenderer) async throws -> GridResult {
+    switch backend {
+    case .swiftal:
+        let start = CACurrentMediaTime()
+        let engine = MetalGrid(count: count).engine()
+        let dispatch = CACurrentMediaTime()
+        engine.invalidate()
+        let enqueue = elapsed(dispatch)
+        let main = elapsed(start)
+        await engine.waitUntilIdle()
+        guard let scene = engine.latestScene, scene.primitives.count == count else {
+            throw Failure("Incomplete grid scene")
+        }
+        let (raster, total) = try await Task.detached {
+            let t = CACurrentMediaTime()
+            let bitmap = try Bitmap(1000, 1000)
+            try bitmap.draw(renderer.renderOffscreen(scene: scene))
+            let duration = elapsed(t)
+            let total = elapsed(start)
+            try bitmap.checkGrid(count)
+            return (duration, total)
+        }.value
+        let passes = engine.layoutPassCount
+        engine.invalidate()
+        await engine.waitUntilIdle()
+        guard let warm = engine.latestScene, warm.revision > scene.revision else {
+            throw Failure("Missing warm layout")
+        }
+        let metal = try await Task.detached {
+            try renderer.benchmarkOffscreen(scene: warm, iterations: 60)
+        }.value
+        return GridResult(main: main, total: total, raster: raster, passes: passes,
+                          enqueue: enqueue, cold: scene.layoutDurationUs / 1000, warm: warm.layoutDurationUs / 1000, metal: metal)
+    case .swiftUI:
+        return try autoreleasepool {
+            let start = CACurrentMediaTime()
+            let content = NativeGrid(count: count, model: GridModel())
+            let host = makeHost(content)
+            let layout = elapsed(start)
+            guard host.passes > 0, content.model.evaluatedSeed == 0 else { throw Failure("Host did not layout") }
+            let t = CACurrentMediaTime()
+            let bitmap = try Bitmap(1000, 1000)
+            try bitmap.draw(snapshot(content, scale: 1))
+            let raster = elapsed(t)
+            try bitmap.checkGrid(count)
+            return GridResult(main: layout + raster, total: layout + raster, raster: raster, passes: host.passes)
+        }
+    case .appKit:
+        return try autoreleasepool {
+            let start = CACurrentMediaTime()
+            let surface = layerGrid(count)
+            let layout = elapsed(start)
+            guard surface.root.sublayers?.count == count else { throw Failure("Incomplete CA grid") }
+            let t = CACurrentMediaTime()
+            let bitmap = try Bitmap(1000, 1000)
+            try bitmap.draw(surface.image())
+            let raster = elapsed(t)
+            try bitmap.checkGrid(count)
+            return GridResult(main: layout + raster, total: layout + raster, raster: raster, passes: 1)
+        }
+    }
+}
+
+private struct UpdateResult: Sendable {
+    let main, total: Double
+    let passes: Int
+}
+
+@MainActor
+private func burst(_ backend: Backend) async throws -> UpdateResult {
+    switch backend {
+    case .swiftal:
+        let content = MetalGrid(count: 1000)
+        let engine = content.engine()
+        engine.invalidate()
+        await engine.waitUntilIdle()
+        let before = engine.layoutPassCount
+        let start = CACurrentMediaTime()
+        for seed in 1...50 { content.seed = seed }
+        let main = elapsed(start)
+        await engine.waitUntilIdle()
+        let total = elapsed(start)
+        guard let scene = engine.latestScene, scene.primitives.count == 1000,
+              scene.primitives.first?.fill == cellColor(0, 50), engine.layoutPassCount > before else {
+            throw Failure("Signal burst did not settle")
+        }
+        return UpdateResult(main: main, total: total, passes: engine.layoutPassCount - before)
+    case .swiftUI:
+        let model = GridModel()
+        let host = makeHost(NativeGrid(count: 1000, model: model))
+        let before = host.passes
+        let start = CACurrentMediaTime()
+        for seed in 1...50 {
+            model.seed = seed
+            host.update()
+            guard model.evaluatedSeed == seed else { throw Failure("Stale SwiftUI grid at \(seed)") }
+        }
+        let total = elapsed(start)
+        return UpdateResult(main: total, total: total, passes: host.passes - before)
+    case .appKit:
+        let surface = layerGrid(1000)
+        guard let cells = surface.root.sublayers, cells.count == 1000 else { throw Failure("Missing layers") }
+        let start = CACurrentMediaTime()
+        for seed in 1...50 {
+            transaction {
+                for (index, cell) in cells.enumerated() { cell.backgroundColor = cellColor(index, seed).cg }
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        let total = elapsed(start)
+        guard cells[0].backgroundColor == cellColor(0, 50).cg else { throw Failure("Stale CA grid") }
+        return UpdateResult(main: total, total: total, passes: 50)
+    }
+}
+
+// MARK: - Eight 784×50 point traces with 8 point gaps
+
+private func sample(_ row: Int, _ step: Int) -> Float {
+    0.5 + 0.4 * sin(Float(step + row) * 0.15)
+}
+
+private func ink(_ row: Int) -> ColorRGBA { row.isMultiple(of: 2) ? .cyan : .magenta }
+
+private struct Traces: Sendable {
+    let streams = (0..<8).map { _ in GPURingStream(capacity: 120) }
+
+    init() {
+        for step in 0..<120 { push(step) }
+    }
+
+    func push(_ step: Int) {
+        for (row, stream) in streams.enumerated() { stream.push(sample(row, step)) }
+    }
+
+    func path(_ row: Int) -> CGPath {
+        let path = CGMutablePath()
+        let values = streams[row].snapshotNormalized().values
+        for (i, value) in values.enumerated() {
+            let point = CGPoint(x: 8 + CGFloat(i) * 784 / 119,
+                                y: CGFloat(8 + row * 58) + 50 * CGFloat(1 - value))
+            if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        }
+        return path
+    }
+}
+
+private struct MetalTraces: SwiftalView {
+    let traces: Traces
+    var body: some SwiftalView {
+        SwiftalDSL.VStack(alignment: .leading, spacing: 8) {
+            SwiftalDSL.ForEach(0..<8, id: \.self) { row in
+                Sparkline(stream: traces.streams[row], color: ink(row), strokeWidth: 2, fillAlpha: 0)
+                    .frame(width: 784, height: 50)
+            }
+        }.padding(8)
+    }
+}
+
+private struct NativeTraces: SwiftUI.View {
+    let traces: Traces
+    var body: some SwiftUI.View {
+        SwiftUI.Canvas { context, _ in
+            for row in 0..<8 {
+                context.stroke(Path(traces.path(row)), with: .color(ink(row).color),
+                               style: StrokeStyle(lineWidth: 2, lineJoin: .round))
+            }
+        }
+        .frame(width: 800, height: 480)
+        .background(ColorRGBA.ground.color)
+    }
+}
+
+// Measure full synchronous CGImage production, including ring pushes and per-frame allocations.
+private func frames(_ traces: Traces, render: () throws -> CGImage) throws -> UpdateResult {
+    // A synchronous loop stays on its caller's thread. Attribute the entire interval to that thread.
+    let onMain = Thread.isMainThread
+    var completed = 0
+    let bitmap = try Bitmap(1600, 960)
+    let start = CACurrentMediaTime()
+    for step in 120..<240 {
+        try autoreleasepool {
+            traces.push(step)
+            try bitmap.draw(render())
+            try bitmap.checkTraces(step)
+            completed += 1
+        }
+    }
+    let total = elapsed(start)
+    guard traces.streams.allSatisfy({ $0.generation == 240 }) else {
+        throw Failure("Incomplete waveform sequence")
+    }
+    return UpdateResult(main: onMain ? total : 0, total: total, passes: completed)
+}
+
+@MainActor
+private func waveform(_ backend: Backend, renderer: MetalBackgroundRenderer) async throws -> UpdateResult {
+    if backend == .swiftal {
+        return try await Task.detached {
+            precondition(!Thread.isMainThread)
+            let traces = Traces()
+            let engine = SwiftalEngine(root: MetalTraces(traces: traces),
+                                       viewport: Size2D(width: 800, height: 480), scale: 2)
+            let scene = engine.buildSceneSync()
+            guard scene.primitives.count == 8 else { throw Failure("Missing sparkline slots") }
+            let before = engine.layoutPassCount
+            let result = try frames(traces) {
+                try renderer.renderOffscreen(scene: scene, streams: traces.streams)
+            }
+            return UpdateResult(main: result.main, total: result.total, passes: engine.layoutPassCount - before)
+        }.value
+    }
+    let traces = Traces()
+    if backend == .swiftUI {
+        return try frames(traces) { try snapshot(NativeTraces(traces: traces), scale: 2) }
+    } else {
+        let surface = Surface(width: 800, height: 480, scale: 2)
+        let layers = (0..<8).map { row in
+            let layer = CAShapeLayer()
+            layer.frame = surface.root.bounds
+            layer.contentsScale = 2
+            layer.fillColor = nil
+            layer.strokeColor = ink(row).cg
+            layer.lineWidth = 2
+            layer.lineJoin = .round
+            surface.root.addSublayer(layer)
+            return layer
+        }
+        return try frames(traces) {
+            transaction {
+                for (row, layer) in layers.enumerated() { layer.path = traces.path(row) }
+            }
+            return try surface.image()
+        }
+    }
+}
+
+// MARK: - Report the actual median-wall trial, keeping its component timings together.
+
+private func summary<T>(_ samples: [T], by time: KeyPath<T, Double>) -> (T, String) {
+    let sorted = samples.sorted { $0[keyPath: time] < $1[keyPath: time] }
+    let middle = sorted[sorted.count / 2]
+    let range = "\(ms(sorted.first![keyPath: time]))–\(ms(sorted.last![keyPath: time]))"
+    return (middle, "\(ms(middle[keyPath: time])) [\(range)]")
+}
+
+@MainActor
+private func run() async throws {
+    _ = NSApplication.shared
+    let renderer = try MetalBackgroundRenderer()
+    print("# SwiftalBench · \(renderer.device.name) · macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+    print("Median wall trial [min–max], 5 rotating trials unless capped. All times in ms.")
+    print("Offscreen CGImages drawn to BGRA bitmaps, no WindowServer presentation. Main counts workload only, excluding async waits.")
+    print("\n## 1. Eager grid · 100 columns · 1000×1000 @1x")
+    print("SwiftUI host layout and independent ImageRenderer snapshot are additive. CA builds once then snapshots.")
+    print("Swiftal main = engine setup + enqueue. Total includes first layout, scheduling and readback. Warm layout is separate.\n")
+    print("| Cells | Backend | Main ms | Build/layout ms | Image ms | Total ms [range] | Layout passes | Draw calls / notes |")
+    print("|---:|---|---:|---:|---:|---:|---:|---|")
+    var metalRows = [String]()
+    var capped = false
+    for count in [1000, 5000, 10000] {
+        var results = [Backend: [GridResult]]()
+        for trial in 0..<5 {
+            for offset in 0..<3 {
+                let backend = Backend.allCases[(trial + offset) % 3]
+                if backend == .swiftUI && capped { continue }
+                let result = try await grid(backend, count: count, renderer: renderer)
+                results[backend, default: []].append(result)
+                if backend == .swiftUI && result.total > 5000 { capped = true }
+            }
+        }
+        for backend in Backend.allCases {
+            guard let samples = results[backend] else {
+                print("| \(count) | \(backend.rawValue) | — | — | — | — | — | Skipped after >5 s trial |")
+                continue
+            }
+            let (r, total) = summary(samples, by: \.total)
+            var layout = ms(r.main - r.raster)
+            var notes = backend == .swiftUI ? "Host layouts" : "Explicit placement"
+            if let gpu = r.metal, let enqueue = r.enqueue, let cold = r.cold, let warm = r.warm {
+                layout = "\(ms(cold)) cold / \(ms(warm)) warm (BG)"
+                notes = "Enqueue \(ms(enqueue)) · \(gpu.drawCallCount) draw/frame"
+                let fps = String(format: "%.0f", 1000 / gpu.averageFrameMS)
+                metalRows.append("| \(count) | \(ms(gpu.averageCPUEncodeMS)) | \(ms(gpu.averageGPUMS)) | \(ms(gpu.averageFrameMS)) | \(fps) |")
+            }
+            if samples.count < 5 { notes += " · capped at \(samples.count) trial(s), >5 s" }
+            print("| \(count) | \(backend.rawValue) | \(ms(r.main)) | \(layout) | \(ms(r.raster)) | \(total) | \(r.passes) | \(notes) |")
+        }
+    }
+    print("\nSwiftal Metal means over 60 warmed, pipelined frames on a fixed scene, excluding readback. Other draw counts unavailable.\n")
+    print("| Cells | CPU encode ms | GPU ms | Wall ms/frame | FPS equivalent |")
+    print("|---:|---:|---:|---:|---:|")
+    metalRows.forEach { print($0) }
+
+    for live in [false, true] {
+        print(live ? "\n## 3. Live telemetry · 8 × 120 samples · 120 frames · 800×480 @2x"
+                   : "\n## 2. State burst · 50 mutations × 1000 cells · no rasterization")
+        print("\n| Backend | Main ms | Total ms [range] | ms/frame | Layout passes / cycles | Notes |")
+        print("|---|---:|---:|---:|---:|---|")
+        var results = [Backend: [UpdateResult]]()
+        for trial in 0..<5 {
+            for offset in 0..<3 {
+                let backend = Backend.allCases[(trial + offset) % 3]
+                let result = live ? try await waveform(backend, renderer: renderer) : try await burst(backend)
+                results[backend, default: []].append(result)
+            }
+        }
+        for backend in Backend.allCases {
+            let (r, total) = summary(results[backend]!, by: \.total)
+            let note: String
+            switch backend {
+            case .swiftal: note = live ? "DSL layouts · worker-only Metal readbacks" : "BG layouts · coalesced to idle"
+            case .swiftUI: note = live ? "Main Canvas renders" : "Host layouts · forced per mutation"
+            case .appKit: note = live ? "Main shape renders" : "Color batches + flushes"
+            }
+            print("| \(backend.rawValue) | \(ms(r.main)) | \(total) | \(live ? ms(r.total / 120) : "—") | \(r.passes) | \(note) |")
+        }
     }
 }
 
 do {
-    let renderer = try MetalBackgroundRenderer()
-    print("SwiftalBench on GPU: \(renderer.device.name)")
-
-    // 1. 10,000-Node End-to-End Declarative DSL + Background Layout + Metal Single-Draw-Call Benchmark
-    let seed = Signal(0)
-    let viewport = Size2D(width: 1000, height: 1000)
-    let engine = SwiftalEngine(
-        root: Matrix10KView(rows: 100, cols: 100, seed: seed),
-        consumer: renderer,
-        viewport: viewport,
-        scale: 1,
-        clearColor: .ground
-    )
-    let coldScene = engine.buildSceneSync(viewport: viewport, scale: 1, clearColor: .ground)
-    var warmLayoutMS: [Double] = []
-    var latestScene = coldScene
-    for i in 1...10 {
-        seed.value = i
-        latestScene = engine.buildSceneSync(viewport: viewport, scale: 1, clearColor: .ground)
-        warmLayoutMS.append(latestScene.layoutDurationUs / 1000.0)
-    }
-    let avgLayoutMS = warmLayoutMS.reduce(0, +) / Double(warmLayoutMS.count)
-    let gpuBench = try renderer.benchmarkOffscreen(scene: latestScene, iterations: 60)
-
-    print("\n=== Benchmark 1: 10,000 Declarative UI Nodes (100x100 ForEach Grid) ===")
-    print(String(format: "Primitives emitted:   %d", latestScene.primitives.count))
-    print(String(format: "DSL+Layout (cold):    %.3f ms", coldScene.layoutDurationUs / 1000.0))
-    print(String(format: "DSL+Layout (warm):    %.3f ms (avg over 10 passes, off-main-thread)", avgLayoutMS))
-    print(String(format: "Metal Draw Calls:     %d", gpuBench.drawCallCount))
-    print(String(format: "Metal CPU Encode:     avg %.3f ms | p95 %.3f ms", gpuBench.averageCPUEncodeMS, gpuBench.p95CPUEncodeMS))
-    print(String(format: "Metal GPU Render:     avg %.3f ms | p95 %.3f ms", gpuBench.averageGPUMS, gpuBench.p95GPUMS))
-    print(String(format: "GPU Wall Frame Time:  %.3f ms (%.0f FPS equivalent)", gpuBench.averageFrameMS, 1000.0 / max(0.001, gpuBench.averageFrameMS)))
-
-    // 2. Zero-Layout-Invalidation 8-Stream 120Hz GPU Sparkline Update Benchmark
-    let streams = (0..<8).map { _ in GPURingStream(capacity: 120, minValue: 0, maxValue: 100) }
-    for (idx, stream) in streams.enumerated() {
-        for j in 0..<120 { stream.push(50 + sin(Float(j + idx) * 0.15) * 40) }
-    }
-    let streamEngine = SwiftalEngine(
-        root: StreamDeckView(streams: streams),
-        consumer: renderer,
-        viewport: Size2D(width: 800, height: 480),
-        scale: 2,
-        clearColor: .ground
-    )
-    let streamScene = streamEngine.buildSceneSync(viewport: Size2D(width: 800, height: 480), scale: 2, clearColor: .ground)
-    let passesBefore = streamEngine.layoutPassCount
-    let t0 = ContinuousClock.now
-    for step in 0..<120 {
-        for (idx, stream) in streams.enumerated() {
-            stream.push(50 + sin(Float(step + idx) * 0.2) * 42)
-        }
-        _ = try renderer.renderOffscreen(scene: streamScene, streams: streams)
-    }
-    let elapsed = t0.duration(to: .now)
-    let totalMS = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
-    let passesAfter = streamEngine.layoutPassCount
-
-    print("\n=== Benchmark 2: 8 Live GPU Sparkline Streams x 120 Frames (Retina 1600x960) ===")
-    print("DSL Layout passes during 120 stream frames: \(passesAfter - passesBefore) (0 = zero tree rebuilds!)")
-    print(String(format: "120 full Retina offscreen readbacks: %.2f ms total (%.3f ms/frame)", totalMS, totalMS / 120.0))
+    try await run()
 } catch {
-    fputs("SwiftalBench failed: \(error)\n", stderr)
+    FileHandle.standardError.write(Data("SwiftalBench failed: \(error)\n".utf8))
     exit(1)
 }

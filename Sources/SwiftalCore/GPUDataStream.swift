@@ -78,14 +78,28 @@ public final class GPURingStream: @unchecked Sendable {
         if destination.count < n {
             destination = Array(repeating: 0, count: n)
         }
+        let written = destination.withUnsafeMutableBufferPointer { copyLocked(into: $0) }
+        return (written, _generation)
+    }
+
+    /// Writes the oldest samples first, up to the destination's capacity.
+    @discardableResult
+    public func copyNormalized(into destination: UnsafeMutableBufferPointer<Float>) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return copyLocked(into: destination)
+    }
+
+    private func copyLocked(into destination: UnsafeMutableBufferPointer<Float>) -> Int {
+        let n = min(count, destination.count)
         let span = max(1e-6, maxValue - minValue)
-        let start = (head - n + capacity) % capacity
+        let start = (head - count + capacity) % capacity
         for i in 0..<n {
             let raw = values[(start + i) % capacity]
             let norm = (raw - minValue) / span
             destination[i] = min(1, max(0, norm))
         }
-        return (n, _generation)
+        return n
     }
 
     public func snapshotNormalized() -> (values: [Float], generation: UInt64) {

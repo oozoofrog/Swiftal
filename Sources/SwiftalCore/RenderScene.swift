@@ -178,3 +178,24 @@ public protocol SwiftalSceneConsumer: AnyObject, Sendable {
     func submit(scene: RenderScene)
     func registerStream(_ stream: GPURingStream)
 }
+
+/// Per-frame transform and phosphor intensity for the rendered content.
+/// Clear color and interaction coordinates remain in the original viewport.
+public struct CRTEnvelope: Hashable, Sendable {
+    public var scaleX: Float
+    public var scaleY: Float
+    public var brightness: Float
+    public var alpha: Float
+    public var flash: Float
+
+    public init(scaleX: Float = 1, scaleY: Float = 1, brightness: Float = 1,
+                alpha: Float = 1, flash: Float = 0) {
+        self.scaleX = scaleX
+        self.scaleY = scaleY
+        self.brightness = brightness
+        self.alpha = alpha
+        self.flash = flash
+    }
+
+    public static let identity = CRTEnvelope()
+}

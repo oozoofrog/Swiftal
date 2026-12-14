@@ -12,6 +12,7 @@ enum ViewModifierKind: Sendable {
     // Environment / identity (no layout node of their own).
     case foreground(ColorRGBA)
     case font(FontSpec)
+    case tracking(Float)
     case textAlignment(TextAlignment)
     case identity(UInt64)
     // Layout & decoration.
@@ -110,6 +111,11 @@ extension SwiftalView {
         modifier(.font(font))
     }
 
+    /// Overrides the font's letter spacing in points.
+    public func tracking(_ value: Float) -> ModifiedContent<Self> {
+        modifier(.tracking(value))
+    }
+
     public func multilineTextAlignment(_ alignment: TextAlignment) -> ModifiedContent<Self> {
         modifier(.textAlignment(alignment))
     }
@@ -164,6 +170,10 @@ extension ModifiedContent: ResolvableView {
             inner.font = font
             resolveView(content, inner, into: &nodes)
             return
+        case .tracking(let value):
+            inner.tracking = value
+            resolveView(content, inner, into: &nodes)
+            return
         case .textAlignment(let alignment):
             inner.textAlignment = alignment
             resolveView(content, inner, into: &nodes)
@@ -186,7 +196,7 @@ extension ModifiedContent: ResolvableView {
         func id(_ tag: NodeTag) -> UInt64 { Identity.mix(child.id, tag.rawValue) }
 
         switch modifier {
-        case .foreground, .font, .textAlignment, .identity:
+        case .foreground, .font, .tracking, .textAlignment, .identity:
             return child
         case .padding(let insets):
             return PaddingNode(id: id(.padding), insets: insets, child: child)

@@ -31,9 +31,7 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
         if let hit = cache.withLock({ $0[key] }) {
             return hit
         }
-        let ctFont = Self.makeCTFont(font)
-        let attrs: [CFString: Any] = [kCTFontAttributeName: ctFont]
-        let attrStr = CFAttributedStringCreate(nil, text as CFString, attrs as CFDictionary)!
+        let attrStr = Self.attributedString(text, font: font)
         let measured: Size2D
         if let maxWidth, maxWidth > 0 {
             let framesetter = CTFramesetterCreateWithAttributedString(attrStr)
@@ -60,35 +58,48 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
         return measured
     }
 
+    package static func attributedString(_ text: String, font: FontSpec) -> CFAttributedString {
+        var attributes: [CFString: Any] = [kCTFontAttributeName: makeCTFont(font)]
+        if font.tracking != 0 {
+            attributes[kCTKernAttributeName] = CGFloat(font.tracking)
+        }
+        return CFAttributedStringCreate(nil, text as CFString, attributes as CFDictionary)!
+    }
+
     public static func makeCTFont(_ spec: FontSpec) -> CTFont {
         let size = CGFloat(max(6, spec.size))
         let base: CTFont
+        var descAttrs: [CFString: Any] = [:]
         if let family = spec.family, !family.isEmpty {
+            // Applying weight traits can replace an explicitly selected PostScript face.
             base = CTFontCreateWithName(family as CFString, size, nil)
-        } else if spec.monospaced {
-            let uiType: CTFontUIFontType = .userFixedPitch
-            base = CTFontCreateUIFontForLanguage(uiType, size, nil) ?? CTFontCreateWithName("Menlo" as CFString, size, nil)
         } else {
-            base = CTFontCreateUIFontForLanguage(.system, size, nil) ?? CTFontCreateWithName("HelveticaNeue" as CFString, size, nil)
+            if spec.monospaced {
+                let uiType: CTFontUIFontType = .userFixedPitch
+                base = CTFontCreateUIFontForLanguage(uiType, size, nil) ?? CTFontCreateWithName("Menlo" as CFString, size, nil)
+            } else {
+                base = CTFontCreateUIFontForLanguage(.system, size, nil) ?? CTFontCreateWithName("HelveticaNeue" as CFString, size, nil)
+            }
+            let weightValue: CGFloat = switch spec.weight {
+            case .regular: 0.0
+            case .medium: 0.23
+            case .semibold: 0.30
+            case .bold: 0.40
+            case .heavy: 0.56
+            }
+            var traits: [CFString: Any] = [kCTFontWeightTrait: weightValue]
+            if spec.monospaced {
+                traits[kCTFontSymbolicTrait] = CTFontSymbolicTraits.traitMonoSpace.rawValue
+            }
+            descAttrs[kCTFontTraitsAttribute] = traits
         }
-        let weightValue: CGFloat = switch spec.weight {
-        case .regular: 0.0
-        case .medium: 0.23
-        case .semibold: 0.30
-        case .bold: 0.40
-        case .heavy: 0.56
-        }
-        var traits: [CFString: Any] = [kCTFontWeightTrait: weightValue]
-        if spec.monospaced {
-            traits[kCTFontSymbolicTrait] = CTFontSymbolicTraits.traitMonoSpace.rawValue
-        }
-        var descAttrs: [CFString: Any] = [kCTFontTraitsAttribute: traits]
-        if spec.monospacedDigits && !spec.monospaced {
+        if spec.monospacedDigits {
             descAttrs[kCTFontFeatureSettingsAttribute] = [[
                 kCTFontFeatureTypeIdentifierKey: 6, // kNumberSpacingType
                 kCTFontFeatureSelectorIdentifierKey: 0 // kMonospacedNumbersSelector
             ]]
         }
+        if descAttrs.isEmpty { return base }
         let descriptor = CTFontDescriptorCreateCopyWithAttributes(CTFontCopyFontDescriptor(base), descAttrs as CFDictionary)
         return CTFontCreateCopyWithAttributes(base, size, nil, descriptor)
     }

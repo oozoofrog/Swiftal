@@ -8,7 +8,13 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     public var onViewportChange: ((Size2D, Float) -> Void)? {
         didSet { lastSize = nil; updateViewport() }
     }
-    public var onPointerTap: ((Point2D) -> Void)?
+    public var allowsWindowDrag = false
+    public var acceptsFirstMouseClick = false
+    public override var mouseDownCanMoveWindow: Bool { allowsWindowDrag }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { acceptsFirstMouseClick }
+
+    /// Return true to consume the click, or false to let AppKit handle it.
+    public var onPointerTap: ((Point2D) -> Bool)?
     public var onPointerMove: ((Point2D?) -> Void)?
 
     private let surface = CAMetalLayer()
@@ -132,7 +138,11 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
         return Point2D(x: Float(location.x - bounds.minX), y: Float(bounds.maxY - location.y))
     }
 
-    public override func mouseDown(with event: NSEvent) { onPointerTap?(point(event)) }
+    public override func mouseDown(with event: NSEvent) {
+        if onPointerTap?(point(event)) != true {
+            super.mouseDown(with: event)
+        }
+    }
     public override func mouseEntered(with event: NSEvent) { onPointerMove?(point(event)) }
     public override func mouseMoved(with event: NSEvent) { onPointerMove?(point(event)) }
     public override func mouseDragged(with event: NSEvent) { onPointerMove?(point(event)) }

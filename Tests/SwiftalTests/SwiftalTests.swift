@@ -77,3 +77,49 @@ private struct EndToEndHUD: SwiftalView {
     let scene2 = engine.buildSceneSync(viewport: viewport, scale: 2, clearColor: .ground)
     #expect(scene2.textRuns.contains(where: { $0.text == "OVERDRIVE" }))
 }
+
+@MainActor @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+func overlayHostUpdates() async throws {
+    let locked = Signal(false)
+    let host = try SwiftalHostView(root: RoundedRect().frame(width: 32, height: 20)
+        .onTap { locked.update { $0.toggle() } })
+    host.allowsWindowDrag = true
+    host.acceptsFirstMouseClick = true
+    #expect(host.mouseDownCanMoveWindow && host.metalView.mouseDownCanMoveWindow)
+    #expect(host.acceptsFirstMouse(for: nil) && host.metalView.acceptsFirstMouse(for: nil))
+
+    let scene = host.engine.buildSceneSync()
+    let tap = try #require(host.metalView.onPointerTap)
+    #expect(tap(Point2D(x: 16, y: 10)))
+    #expect(locked.peek())
+    #expect(!tap(Point2D(x: 60, y: 10)))
+
+    host.updateClearColor(.clear)
+    await host.engine.waitUntilIdle()
+    let updated = try #require(host.engine.latestScene)
+    #expect(updated.revision > scene.revision)
+    #expect(updated.clearColor == .clear)
+
+    let passes = host.engine.layoutPassCount
+    for i in 1...120 {
+        host.setCRTEnvelope(.init(scaleY: Float(i) / 120))
+    }
+    await host.engine.waitUntilIdle()
+    #expect(host.engine.layoutPassCount == passes)
+}
+
+@Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+func snapshotEnvelopeHidesAllPipelines() throws {
+    let stream = GPURingStream()
+    stream.push(contentsOf: [0, 1, 0])
+    let root = ZStack {
+        RoundedRect(fill: .white)
+        Sparkline(stream: stream)
+        Text("CPU").font(.headline).tracking(0.7)
+    }
+    let snapshot = try SwiftalSnapshot.render(root: root, viewport: .init(width: 100, height: 50),
+                                               clearColor: .clear, crtEnvelope: .init(alpha: 0, flash: 1))
+    #expect(snapshot.metrics.drawCallCount == 3)
+    let bytes = try #require(snapshot.image.dataProvider?.data)
+    #expect((bytes as Data).allSatisfy { $0 == 0 })
+}

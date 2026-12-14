@@ -132,6 +132,10 @@ public final class SwiftalEngine: @unchecked Sendable {
     }
 
     public func setClearColor(_ color: ColorRGBA) {
+        updateClearColor(color)
+    }
+
+    public func updateClearColor(_ color: ColorRGBA) {
         shared.withLock { $0.clearColor = color }
         invalidate()
     }

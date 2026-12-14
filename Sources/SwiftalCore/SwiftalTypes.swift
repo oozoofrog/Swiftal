@@ -158,14 +158,16 @@ public struct FontSpec: Equatable, Hashable, Sendable {
     public var weight: FontWeight
     public var monospaced: Bool
     public var monospacedDigits: Bool
+    public var tracking: Float = 0
 
     public init(family: String? = nil, size: Float = 13, weight: FontWeight = .regular,
-                monospaced: Bool = false, monospacedDigits: Bool = false) {
+                monospaced: Bool = false, monospacedDigits: Bool = false, tracking: Float = 0) {
         self.family = family
         self.size = size
         self.weight = weight
         self.monospaced = monospaced
         self.monospacedDigits = monospacedDigits
+        self.tracking = tracking
     }
 
     public static let body = FontSpec(size: 13, weight: .regular)

@@ -65,9 +65,7 @@ final class GlyphAtlas {
     }
 
     private func append(_ run: TextRun) throws {
-        let font = CoreTextMeasurer.makeCTFont(run.font)
-        let attrs = [kCTFontAttributeName: font] as CFDictionary
-        let string = CFAttributedStringCreate(nil, run.text as CFString, attrs)!
+        let string = CoreTextMeasurer.attributedString(run.text, font: run.font)
         let line = CTLineCreateWithAttributedString(string)
         var ascent: CGFloat = 0, descent: CGFloat = 0
         let width = CTLineGetTypographicBounds(line, &ascent, &descent, nil)

@@ -54,6 +54,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     private let telemetry = OSAllocatedUnfairLock(initialState: RenderMetrics())
     private struct Input {
         var scene: RenderScene?
+        var envelope = CRTEnvelope.identity
         var serial: UInt64 = 0
         var streams = [UInt32: GPURingStream]()
         var wake: (@Sendable () -> Void)?
@@ -79,6 +80,14 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         input.withLock { state in
             state.scene = scene
             state.serial &+= 1
+            return state.wake
+        }?()
+    }
+
+    /// Wake the display link without changing the scene serial or invalidating layout.
+    public func setCRTEnvelope(_ envelope: CRTEnvelope) {
+        input.withLock { state in
+            state.envelope = envelope
             return state.wake
         }?()
     }
@@ -118,7 +127,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             }
             do {
                 _ = try encode(scene, streams: snapshot.streams, target: drawable.texture,
-                               drawable: drawable, serial: snapshot.serial)
+                               drawable: drawable, serial: snapshot.serial, crtEnvelope: snapshot.envelope)
             } catch {
                 Logger(subsystem: "Swiftal", category: "Metal").error("Encoding failed: \(String(describing: error))")
             }
@@ -139,9 +148,17 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         }
     }
 
+    // Matches Uniforms in SwiftalShaders.
+    private struct Uniforms {
+        var viewport: SIMD2<Float>
+        var pixel, flash: Float
+        var scale: SIMD2<Float>
+        var brightness, alpha: Float
+    }
+
     private func encode(_ scene: RenderScene, streams: [UInt32: GPURingStream],
                         target: MTLTexture, drawable: CAMetalDrawable? = nil,
-                        serial: UInt64? = nil) throws -> Pending {
+                        serial: UInt64? = nil, crtEnvelope: CRTEnvelope = .identity) throws -> Pending {
         flights.wait()
         let index = free.withLock { $0.removeLast() }
         let frame = frames[index]
@@ -163,8 +180,14 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         stats.primitiveCount = scene.primitives.count
         do {
             defer { encoder.endEncoding() }
-            var view = SIMD4(scene.viewport.width, scene.viewport.height, 1 / scene.scale, 0)
-            encoder.setVertexBytes(&view, length: MemoryLayout.size(ofValue: view), index: 1)
+            var uniforms = Uniforms(
+                viewport: SIMD2(scene.viewport.width, scene.viewport.height),
+                pixel: 1 / scene.scale, flash: crtEnvelope.flash,
+                scale: SIMD2(crtEnvelope.scaleX, crtEnvelope.scaleY),
+                brightness: crtEnvelope.brightness, alpha: crtEnvelope.alpha
+            )
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
             if frame.shapeCount > 0, let shapes = frame.shapes.storage {
                 encoder.drawBatch(shaders.shapes, shapes, count: frame.shapeCount)
                 stats.drawCallCount += 1
@@ -235,12 +258,13 @@ extension MetalBackgroundRenderer {
         return texture
     }
 
-    public func renderOffscreen(scene: RenderScene, streams: [GPURingStream] = []) throws -> CGImage {
+    public func renderOffscreen(scene: RenderScene, streams: [GPURingStream] = [],
+                                crtEnvelope: CRTEnvelope = .identity) throws -> CGImage {
         try offscreen { [self] in
             var sources = input.withLock { $0.streams }
             for stream in streams { sources[stream.id] = stream }
             let texture = try target(scene)
-            _ = try encode(scene, streams: sources, target: texture).finish()
+            _ = try encode(scene, streams: sources, target: texture, crtEnvelope: crtEnvelope).finish()
             let w = texture.width, h = texture.height
             var data = Data(count: w * h * 4)
             data.withUnsafeMutableBytes {

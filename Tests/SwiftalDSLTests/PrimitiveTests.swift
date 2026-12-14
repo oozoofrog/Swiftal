@@ -1,9 +1,27 @@
+import CoreText
 import SwiftalCore
 import SwiftalDSL
 import Testing
 
 @Suite("GPU-native primitives & modifiers")
 struct PrimitiveTests {
+    @Test func namedFaceAndTracking() throws {
+        let text = "CPU 0123"
+        let font = FontSpec(family: "Menlo-Bold", size: 16, monospacedDigits: true)
+        let face = CoreTextMeasurer.makeCTFont(font)
+        #expect(CTFontCopyPostScriptName(face) as String == "Menlo-Bold")
+        let run = try #require(render(Text(text).font(font).tracking(0.7)).textRuns.first)
+        var tracked = font
+        tracked.tracking = 0.7
+        #expect(run.font == tracked)
+        let measurer = CoreTextMeasurer.shared
+        for limit: Float? in [nil, 500] {
+            let plain = measurer.measure(text, font: font, maxWidth: limit)
+            let spaced = measurer.measure(text, font: tracked, maxWidth: limit)
+            #expect(spaced.width > plain.width)
+        }
+    }
+
     @Test func sparklineEmitsSlotAndRegistersStreamOnce() async throws {
         let stream = GPURingStream(capacity: 64, minValue: 0, maxValue: 100)
         let consumer = MockConsumer()

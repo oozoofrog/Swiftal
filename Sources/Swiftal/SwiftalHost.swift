@@ -13,41 +13,36 @@ public final class SwiftalHostView: NSView {
     public let metalView: SwiftalMetalView
     public let engine: SwiftalEngine
 
-    public init<Root: SwiftalView>(
+    public var allowsWindowDrag: Bool {
+        get { metalView.allowsWindowDrag }
+        set { metalView.allowsWindowDrag = newValue }
+    }
+
+    public var acceptsFirstMouseClick: Bool {
+        get { metalView.acceptsFirstMouseClick }
+        set { metalView.acceptsFirstMouseClick = newValue }
+    }
+
+    public override var mouseDownCanMoveWindow: Bool { allowsWindowDrag }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { acceptsFirstMouseClick }
+
+    public func updateClearColor(_ color: ColorRGBA) {
+        engine.updateClearColor(color)
+    }
+
+    public func setCRTEnvelope(_ envelope: CRTEnvelope) {
+        metalView.renderer.setCRTEnvelope(envelope)
+    }
+
+    public convenience init<Root: SwiftalView>(
         root: Root,
         clearColor: ColorRGBA = .ground,
         device: MTLDevice? = MTLCreateSystemDefaultDevice()
     ) throws {
-        let renderer = try MetalBackgroundRenderer(device: device)
-        let metalView = SwiftalMetalView(frame: .zero, renderer: renderer)
-        let engine = SwiftalEngine(
-            root: root,
-            consumer: metalView,
-            viewport: Size2D(width: 800, height: 600),
-            scale: Float(NSScreen.main?.backingScaleFactor ?? 2),
-            clearColor: clearColor
-        )
-        self.metalView = metalView
-        self.engine = engine
-        super.init(frame: .zero)
-
-        metalView.frame = bounds
-        metalView.autoresizingMask = [.width, .height]
-        addSubview(metalView)
-
-        metalView.onViewportChange = { [weak engine] size, scale in
-            guard size.width > 0, size.height > 0 else { return }
-            engine?.setViewport(size, scale: scale)
-        }
-        metalView.onPointerTap = { [weak engine] point in
-            _ = engine?.handleTap(at: point)
-        }
-        metalView.onPointerMove = { [weak engine] point in
-            engine?.handleHover(at: point)
-        }
+        try self.init(clearColor: clearColor, device: device) { root }
     }
 
-    public convenience init<Root: SwiftalView>(
+    public init<Root: SwiftalView>(
         clearColor: ColorRGBA = .ground,
         device: MTLDevice? = MTLCreateSystemDefaultDevice(),
         @ViewBuilder content: @escaping @Sendable () -> Root
@@ -61,10 +56,6 @@ public final class SwiftalHostView: NSView {
             clearColor: clearColor,
             content: content
         )
-        try self.init(metalView: metalView, engine: engine)
-    }
-
-    private init(metalView: SwiftalMetalView, engine: SwiftalEngine) throws {
         self.metalView = metalView
         self.engine = engine
         super.init(frame: .zero)
@@ -76,7 +67,7 @@ public final class SwiftalHostView: NSView {
             engine?.setViewport(size, scale: scale)
         }
         metalView.onPointerTap = { [weak engine] point in
-            _ = engine?.handleTap(at: point)
+            engine?.handleTap(at: point) ?? false
         }
         metalView.onPointerMove = { [weak engine] point in
             engine?.handleHover(at: point)
@@ -95,6 +86,7 @@ public enum SwiftalSnapshot {
         scale: Float = 2,
         clearColor: ColorRGBA = .ground,
         streams: [GPURingStream] = [],
+        crtEnvelope: CRTEnvelope = .identity,
         device: MTLDevice? = MTLCreateSystemDefaultDevice()
     ) throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
         let renderer = try MetalBackgroundRenderer(device: device)
@@ -107,7 +99,7 @@ public enum SwiftalSnapshot {
             clearColor: clearColor
         )
         let scene = engine.buildSceneSync(viewport: viewport, scale: scale, clearColor: clearColor)
-        let image = try renderer.renderOffscreen(scene: scene, streams: streams)
+        let image = try renderer.renderOffscreen(scene: scene, streams: streams, crtEnvelope: crtEnvelope)
         return (image, scene, renderer.metrics)
     }
 }

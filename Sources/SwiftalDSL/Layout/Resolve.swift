@@ -10,6 +10,7 @@ struct ResolveContext {
     var identity: UInt64
     var foreground: ColorRGBA = .text
     var font: FontSpec = .body
+    var tracking: Float?
     var textAlignment: TextAlignment = .leading
     let measurer: any TextMeasurer
 

@@ -15,10 +15,12 @@ public struct Text: SwiftalView {
 
 extension Text: ResolvableView {
     func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+        var font = context.font
+        if let tracking = context.tracking { font.tracking = tracking }
         nodes.append(TextNode(
             id: context.nodeID(.text),
             text: content,
-            font: context.font,
+            font: font,
             color: context.foreground,
             alignment: context.textAlignment,
             measurer: context.measurer

@@ -1,0 +1,320 @@
+import Foundation
+import os
+import SwiftalCore
+
+/// Background layout, diff and interaction engine.
+///
+/// Every pass — `body` evaluation, `measure` → `place` → `emit`, zIndex sort — runs on one dedicated
+/// serial `userInteractive` queue (`swiftal.layout`), never on the main thread. Invalidations are
+/// single-flight / latest-wins: however many arrive while a pass is running, at most one follow-up pass runs.
+///
+/// The root view is placed at the viewport's top-leading corner at its measured size
+/// (use `.frame(maxWidth: .infinity, maxHeight: .infinity)` on the root to fill the viewport).
+public final class SwiftalEngine: @unchecked Sendable {
+    public static let layoutQueueLabel = "swiftal.layout"
+
+    private enum Phase: Sendable {
+        case idle, scheduled, running, runningDirty
+    }
+
+    private struct Hovered: Sendable {
+        let nodeID: UInt64
+        let handler: @Sendable (Bool) -> Void
+    }
+
+    private struct Shared: Sendable {
+        var phase: Phase = .idle
+        var viewport: Size2D
+        var scale: Float
+        var clearColor: ColorRGBA
+        var consumer: (any SwiftalSceneConsumer)?
+        var scene: RenderScene?
+        var handlers: [UInt64: InteractionHandlers] = [:]
+        var hovered: Hovered?
+        var passCount = 0
+    }
+
+    private struct Subscription {
+        let source: any InvalidationSource
+        let token: UInt64
+    }
+
+    private struct PassOutput {
+        let scene: RenderScene
+        let handlers: [UInt64: InteractionHandlers]
+        let streams: [GPURingStream]
+    }
+
+    private let queue: DispatchQueue
+    private let queueKey = DispatchSpecificKey<UInt8>()
+    private let root: AnySwiftalView
+    private let measurer: any TextMeasurer
+    private let shared: OSAllocatedUnfairLock<Shared>
+
+    // Confined to `queue`.
+    private var revision: UInt64 = 0
+    private var registeredStreamIDs: Set<UInt32> = []
+    private var subscriptions: [ObjectIdentifier: Subscription] = [:]
+
+    public init<Root: SwiftalView>(
+        root: Root,
+        consumer: (any SwiftalSceneConsumer)? = nil,
+        measurer: any TextMeasurer = CoreTextMeasurer.shared,
+        viewport: Size2D = Size2D(width: 800, height: 600),
+        scale: Float = 2,
+        clearColor: ColorRGBA = .ground
+    ) {
+        self.root = AnySwiftalView(root)
+        self.measurer = measurer
+        self.queue = DispatchQueue(label: Self.layoutQueueLabel, qos: .userInteractive, autoreleaseFrequency: .workItem)
+        self.shared = OSAllocatedUnfairLock(initialState: Shared(
+            viewport: viewport, scale: scale, clearColor: clearColor, consumer: consumer
+        ))
+        queue.setSpecific(key: queueKey, value: 1)
+    }
+
+    /// Root built by a `@Sendable` closure that is re-run (off the main thread) on every pass.
+    public convenience init<Root: SwiftalView>(
+        consumer: (any SwiftalSceneConsumer)? = nil,
+        measurer: any TextMeasurer = CoreTextMeasurer.shared,
+        viewport: Size2D = Size2D(width: 800, height: 600),
+        scale: Float = 2,
+        clearColor: ColorRGBA = .ground,
+        @ViewBuilder content: @escaping @Sendable () -> Root
+    ) {
+        self.init(root: ClosureView(make: content), consumer: consumer, measurer: measurer,
+                  viewport: viewport, scale: scale, clearColor: clearColor)
+    }
+
+    deinit {
+        for subscription in subscriptions.values {
+            subscription.source.removeInvalidationObserver(subscription.token)
+        }
+    }
+
+    // MARK: - Observable state
+
+    /// Most recently published scene (async or sync pass).
+    public var latestScene: RenderScene? {
+        shared.withLock { $0.scene }
+    }
+
+    /// Number of completed layout passes (async + sync).
+    public var layoutPassCount: Int {
+        shared.withLock { $0.passCount }
+    }
+
+    public var viewport: Size2D {
+        shared.withLock { $0.viewport }
+    }
+
+    /// Node currently receiving hover, if any.
+    public var hoveredNodeID: UInt64? {
+        shared.withLock { $0.hovered?.nodeID }
+    }
+
+    // MARK: - Configuration
+
+    /// Replaces the consumer; streams are re-registered with it on the next pass.
+    public func attach(consumer: (any SwiftalSceneConsumer)?) {
+        shared.withLock { $0.consumer = consumer }
+        queue.async { [self] in registeredStreamIDs.removeAll() }
+        invalidate()
+    }
+
+    /// Updates the viewport (and optionally scale) and schedules a background pass.
+    public func setViewport(_ size: Size2D, scale: Float? = nil) {
+        shared.withLock { state in
+            state.viewport = size
+            if let scale { state.scale = scale }
+        }
+        invalidate()
+    }
+
+    public func setClearColor(_ color: ColorRGBA) {
+        shared.withLock { $0.clearColor = color }
+        invalidate()
+    }
+
+    // MARK: - Scheduling
+
+    /// Schedules a background pass. Thread-safe; never blocks; coalesces with any pending / running pass.
+    public func invalidate() {
+        let shouldDispatch = shared.withLock { state -> Bool in
+            switch state.phase {
+            case .idle:
+                state.phase = .scheduled
+                return true
+            case .running:
+                state.phase = .runningDirty
+                return false
+            case .scheduled, .runningDirty:
+                return false
+            }
+        }
+        if shouldDispatch {
+            queue.async { [self] in drain() }
+        }
+    }
+
+    /// Suspends until every pass scheduled so far (including coalesced follow-ups) has been published.
+    public func waitUntilIdle() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { continuation.resume() }
+        }
+    }
+
+    /// Runs one pass synchronously and returns its scene (also published to the consumer).
+    ///
+    /// The pass still executes on the layout queue — the caller blocks until it finishes — so `body`
+    /// never runs on the main thread, and sync passes serialise with background ones.
+    /// Non-`nil` arguments update the engine's configuration for subsequent passes.
+    public func buildSceneSync(viewport: Size2D? = nil, scale: Float? = nil, clearColor: ColorRGBA? = nil) -> RenderScene {
+        shared.withLock { state in
+            if let viewport { state.viewport = viewport }
+            if let scale { state.scale = scale }
+            if let clearColor { state.clearColor = clearColor }
+        }
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            return passAndPublish()
+        }
+        let result = OSAllocatedUnfairLock<RenderScene?>(initialState: nil)
+        let done = DispatchSemaphore(value: 0)
+        queue.async { [self] in
+            let scene = passAndPublish()
+            result.withLock { $0 = scene }
+            done.signal()
+        }
+        done.wait()
+        return result.withLock { $0! }
+    }
+
+    private func drain() {
+        shared.withLock { $0.phase = .running }
+        while true {
+            _ = passAndPublish()
+            let again = shared.withLock { state -> Bool in
+                if state.phase == .runningDirty {
+                    state.phase = .running
+                    return true
+                }
+                state.phase = .idle
+                return false
+            }
+            if !again { return }
+        }
+    }
+
+    // MARK: - Pass (layout queue only)
+
+    private func passAndPublish() -> RenderScene {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let (viewport, scale, clearColor) = shared.withLock { ($0.viewport, $0.scale, $0.clearColor) }
+        let output = runPass(viewport: viewport, scale: scale, clearColor: clearColor)
+        let consumer = shared.withLock { state -> (any SwiftalSceneConsumer)? in
+            state.scene = output.scene
+            state.handlers = output.handlers
+            state.passCount += 1
+            return state.consumer
+        }
+        if let consumer {
+            for stream in output.streams where registeredStreamIDs.insert(stream.id).inserted {
+                consumer.registerStream(stream)
+            }
+            consumer.submit(scene: output.scene)
+        }
+        return output.scene
+    }
+
+    private func runPass(viewport: Size2D, scale: Float, clearColor: ColorRGBA) -> PassOutput {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let emitter = Emitter()
+        let recorder = DependencyRecorder { [unowned self] source in subscribe(source) }
+
+        DependencyTracking.$recorder.withValue(recorder) {
+            var nodes: [LayoutNode] = []
+            resolveView(root, ResolveContext(measurer: measurer), into: &nodes)
+            let rootNode: LayoutNode? = switch nodes.count {
+            case 0: nil
+            case 1: nodes[0]
+            default: ZStackNode(id: Identity.mix(Identity.root, NodeTag.implicitGroup.rawValue), alignment: .topLeading, children: nodes)
+            }
+            guard let rootNode else { return }
+            var size = rootNode.measure(ProposedSize(viewport))
+            if !size.width.isFinite { size.width = viewport.width }
+            if !size.height.isFinite { size.height = viewport.height }
+            rootNode.place(in: Rect2D(origin: .zero, size: size))
+            rootNode.emit(emitter)
+        }
+        emitter.finalizeZOrder()
+        pruneSubscriptions(keeping: recorder.sources)
+
+        revision &+= 1
+        let elapsedUs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000
+        let scene = RenderScene(
+            viewport: viewport,
+            scale: scale,
+            clearColor: clearColor,
+            primitives: emitter.primitives,
+            textRuns: emitter.textRuns,
+            hitRegions: emitter.hitRegions,
+            revision: revision,
+            layoutDurationUs: elapsedUs
+        )
+        return PassOutput(scene: scene, handlers: emitter.handlers, streams: emitter.streams)
+    }
+
+    /// Subscribes on first read, so a write racing the rest of the pass still marks it dirty.
+    private func subscribe(_ source: any InvalidationSource) {
+        let key = ObjectIdentifier(source)
+        guard subscriptions[key] == nil else { return }
+        let token = source.addInvalidationObserver { [weak self] in self?.invalidate() }
+        subscriptions[key] = Subscription(source: source, token: token)
+    }
+
+    private func pruneSubscriptions(keeping live: [ObjectIdentifier: any InvalidationSource]) {
+        for (key, subscription) in subscriptions where live[key] == nil {
+            subscription.source.removeInvalidationObserver(subscription.token)
+            subscriptions[key] = nil
+        }
+    }
+
+    // MARK: - Interaction
+
+    /// Routes a tap through `RenderScene.hitTest(_:)` (zIndex, paint order, clip) to the topmost
+    /// region's tap handler. Returns `false` when nothing tappable is hit. Thread-safe; the handler
+    /// runs synchronously on the calling thread.
+    @discardableResult
+    public func handleTap(at point: Point2D) -> Bool {
+        let (scene, handlers) = shared.withLock { ($0.scene, $0.handlers) }
+        guard let scene, let nodeID = scene.hitTest(point), let action = handlers[nodeID]?.tap else {
+            return false
+        }
+        action()
+        return true
+    }
+
+    /// Updates hover state for a pointer position (`nil` = pointer left). Only the topmost hit region
+    /// is considered; enter / exit callbacks fire on the calling thread. Returns whether a hover target is active.
+    @discardableResult
+    public func handleHover(at point: Point2D?) -> Bool {
+        let (scene, handlers) = shared.withLock { ($0.scene, $0.handlers) }
+        let target: Hovered? = if let point, let scene, let nodeID = scene.hitTest(point),
+                                  let handler = handlers[nodeID]?.hover {
+            Hovered(nodeID: nodeID, handler: handler)
+        } else {
+            nil
+        }
+        let previous = shared.withLock { state -> Hovered?? in
+            guard state.hovered?.nodeID != target?.nodeID else { return .none }
+            let previous = state.hovered
+            state.hovered = target
+            return .some(previous)
+        }
+        if case .some(let exited) = previous {
+            exited?.handler(false)
+            target?.handler(true)
+        }
+        return target != nil
+    }
+}

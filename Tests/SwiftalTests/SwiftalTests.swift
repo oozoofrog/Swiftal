@@ -1,7 +1,79 @@
+import CoreGraphics
+import Foundation
+import Metal
 import Testing
 @testable import Swiftal
-@Test func coreSmoke() {
-    let stream = GPURingStream(capacity: 8, minValue: 0, maxValue: 100)
-    stream.push(50)
-    #expect(stream.snapshotNormalized().values == [0.5])
+
+private struct EndToEndHUD: SwiftalView {
+    let active: Signal<Bool>
+    let stream: GPURingStream
+
+    var body: some SwiftalView {
+        let on = active.value
+        VStack(alignment: .leading, spacing: 10) {
+            ChamferCard(cut: 10, fill: .surface, border: on ? .danger : .cyan, borderWidth: 1.5, glow: 6) {
+                HStack(spacing: 8) {
+                    Text(on ? "OVERDRIVE" : "NOMINAL")
+                        .font(.headline)
+                        .foregroundColor(on ? .danger : .cyan)
+                    Spacer()
+                    Button("TOGGLE") {
+                        active.update { $0.toggle() }
+                    }
+                }
+                .padding(12)
+            }
+            .frame(maxWidth: .infinity)
+
+            GlassPanel(cornerRadius: 12, tint: ColorRGBA.surface.opacity(0.75), specular: 0.8, border: .cyan) {
+                Sparkline(stream: stream, color: .yellow, strokeWidth: 2, fillAlpha: 0.25)
+                    .frame(height: 60)
+                    .padding(10)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+@Test func endToEndDSLToMetalOffscreenAndZeroLayoutStreamUpdate() throws {
+    guard MTLCreateSystemDefaultDevice() != nil else { return }
+    let active = Signal(false)
+    let stream = GPURingStream(capacity: 32, minValue: 0, maxValue: 100)
+    for i in 0..<32 { stream.push(Float(i * 3)) }
+
+    let renderer = try MetalBackgroundRenderer()
+    let viewport = Size2D(width: 420, height: 200)
+    let engine = SwiftalEngine(
+        root: EndToEndHUD(active: active, stream: stream),
+        consumer: renderer,
+        viewport: viewport,
+        scale: 2,
+        clearColor: .ground
+    )
+
+    let scene1 = engine.buildSceneSync(viewport: viewport, scale: 2, clearColor: .ground)
+    #expect(!scene1.primitives.isEmpty)
+    #expect(!scene1.textRuns.isEmpty)
+    #expect(!scene1.hitRegions.isEmpty)
+
+    let img1 = try renderer.renderOffscreen(scene: scene1, streams: [stream])
+    #expect(img1.width == 840 && img1.height == 400)
+
+    // Pushing to the GPU ring stream must NOT trigger any DSL/layout pass.
+    let passCountBefore = engine.layoutPassCount
+    for i in 0..<32 { stream.push(100 - Float(i * 3)) }
+    let img2 = try renderer.renderOffscreen(scene: scene1, streams: [stream])
+    #expect(engine.layoutPassCount == passCountBefore)
+    #expect(img2.width == 840 && img2.height == 400)
+
+    // Tapping the button hit region mutates the Signal cleanly.
+    let buttonRegion = try #require(scene1.hitRegions.first)
+    let tapped = engine.handleTap(at: Point2D(x: buttonRegion.frame.midX, y: buttonRegion.frame.midY))
+    #expect(tapped)
+    #expect(active.peek() == true)
+
+    let scene2 = engine.buildSceneSync(viewport: viewport, scale: 2, clearColor: .ground)
+    #expect(scene2.textRuns.contains(where: { $0.text == "OVERDRIVE" }))
 }

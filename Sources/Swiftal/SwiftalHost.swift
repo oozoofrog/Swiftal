@@ -88,6 +88,37 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
         set { engine.onTransformChange = newValue }
     }
 
+    // MARK: 3D viewports & surfaces
+
+    /// Replaces the camera of `Viewport3D(id:)` on the GPU (zero layout passes, no scene rebuild).
+    public func setCamera3D(_ camera: Camera3D, forViewport id: String) { engine.setCamera3D(camera, forViewport: id) }
+
+    /// Flies the camera of `transition.viewportID` (zero layout passes). Use a zero-duration timeline under
+    /// Reduce Motion to snap. `completion` runs on the main actor unless superseded.
+    public func playCameraTransition(_ transition: CameraTransition,
+                                     completion: (@MainActor @Sendable () -> Void)? = nil) {
+        engine.playCameraTransition(transition, completion: completion)
+    }
+
+    /// Places `Surface3D(id:)` / `Scene3D(id:)` (zero layout passes, no scene rebuild).
+    public func setSpatialTransform(_ transform: Transform3D, forLayer id: String) {
+        engine.setSpatialTransform(transform, forLayer: id)
+    }
+
+    /// Flies `Surface3D(id:)` / `Scene3D(id:)` (zero layout passes). `completion` runs on the main actor.
+    public func playSpatialTransition(_ transition: SpatialTransition,
+                                      completion: (@MainActor @Sendable () -> Void)? = nil) {
+        engine.playSpatialTransition(transition, completion: completion)
+    }
+
+    /// Shades the meshes of `Viewport3D(id:)` by depth.
+    public func setDebugDepthBuffer(_ enabled: Bool, forViewport id: String) {
+        engine.setDebugDepthBuffer(enabled, forViewport: id)
+    }
+
+    public func camera(forViewport id: String) -> Camera3D? { engine.camera(forViewport: id) }
+    public func spatialTransform(forLayer id: String) -> Transform3D? { engine.spatialTransform(forLayer: id) }
+
     // MARK: Text editing
 
     /// Id of the `TextField` / `TextArea` currently edited through the native AppKit editor.
@@ -602,6 +633,9 @@ public enum SwiftalSnapshot {
         textures: [TextureKey: CGImage] = [:],
         scrollOffsets: [String: Point2D] = [:],
         transforms: [String: GroupTransform] = [:],
+        cameras: [String: Camera3D] = [:],
+        spatialTransforms: [String: Transform3D] = [:],
+        debugDepthViewports: Set<String> = [],
         device: MTLDevice? = MTLCreateSystemDefaultDevice()
     ) throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
         let renderer = try MetalBackgroundRenderer(device: device)
@@ -620,7 +654,9 @@ public enum SwiftalSnapshot {
                                                  screenEffect: screenEffect, envelope: envelope, transition: transition,
                                                  scrollTransition: scrollTransition, scrollOffsetY: scrollOffsetY,
                                                  focusedID: focusedID, animationClock: animationClock,
-                                                 scrollOffsets: scrollOffsets, transforms: transforms)
+                                                 scrollOffsets: scrollOffsets, transforms: transforms,
+                                                 cameras: cameras, spatialTransforms: spatialTransforms,
+                                                 debugDepthViewports: debugDepthViewports)
         return (image, scene, renderer.metrics)
     }
 }

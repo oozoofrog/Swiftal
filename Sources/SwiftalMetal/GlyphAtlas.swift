@@ -208,7 +208,7 @@ final class GlyphAtlas {
             guard crop.z > 0, crop.w > 0 else { continue }
             let ratio = SIMD4(entry.uv.z, entry.uv.w, entry.uv.z, entry.uv.w) / SIMD4(frame.z, frame.w, frame.z, frame.w)
             let uv = entry.uv + (crop - frame) * ratio
-            quads.append(GlyphQuad(frame: crop, clip: clip, color: color, uv: uv, scrollGroup: run.scrollGroup))
+            quads.append(GlyphQuad(frame: crop, clip: clip, color: color, uv: uv, scrollGroup: min(run.scrollGroup, 0xFFFF)))
         }
     }
 

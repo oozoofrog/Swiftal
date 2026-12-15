@@ -261,6 +261,27 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--render-previ
     exit(0)
 }
 
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--topview-3d-video" {
+    let directory = CommandLine.arguments[2]
+    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+    try renderTopViewVideo(to: directory)
+    exit(0)
+}
+
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--3d-snapshot" {
+    let directory = CommandLine.arguments[2]
+    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+    try render3DSnapshots(to: directory)
+    exit(0)
+}
+
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--3d-video" {
+    let directory = CommandLine.arguments[2]
+    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+    try render3DVideoFrames(to: directory)
+    exit(0)
+}
+
 /// Launch with --panel to exercise a fixed header and a scrollable keyboard/AX list.
 private struct PanelDemo: SwiftalView {
     let selection = Signal(0)
@@ -294,12 +315,18 @@ private struct PanelDemo: SwiftalView {
 @MainActor
 final class DemoAppDelegate: NSObject, NSApplicationDelegate {
     let model = DemoModel()
+    let model3D = Demo3DModel()
+    let controller3D = Demo3DController()
     var window: NSWindow?
     var timer: Timer?
     var phase: Float = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
+            if CommandLine.arguments.contains("--3d") {
+                try launch3D()
+                return
+            }
             let panel = CommandLine.arguments.contains("--panel")
             let host = panel ? try SwiftalHostView(root: PanelDemo()) : try SwiftalHostView(root: SwiftalHUDView(model: model))
             host.allowsKeyboardFocus = panel
@@ -335,6 +362,32 @@ final class DemoAppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             fputs("SwiftalDemo error: \(error)\n", stderr)
             NSApp.terminate(nil)
+        }
+    }
+
+    /// `--3d`: multi-strata Z-depth deck (drag = orbit, click = focus) beside the mesh-occlusion scene.
+    private func launch3D() throws {
+        let host = try make3DHost(model: model3D, controller: controller3D)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1500, height: 640),
+                         styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                         backing: .buffered, defer: false)
+        w.title = "Swiftal 0.8 — Full 3D Spatial Metal"
+        w.contentView = host
+        w.center()
+        w.makeKeyAndOrderFront(nil)
+        w.makeFirstResponder(host.metalView)
+        NSApp.activate(ignoringOtherApps: true)
+        window = w
+        controller3D.startChassisSpin()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.phase += 0.1
+                for (k, stream) in self.model3D.streams.enumerated() {
+                    let t = self.phase + Float(k) * 1.7
+                    stream.push(48 + sin(t) * 22 + cos(t * 2.6) * 9)
+                }
+            }
         }
     }
 

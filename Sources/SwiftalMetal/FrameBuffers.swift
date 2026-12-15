@@ -13,6 +13,8 @@ final class DynamicBuffer {
         return buffer
     }
 
+    func release() { storage = nil }
+
     func upload<T>(_ values: [T], device: MTLDevice) throws -> MTLBuffer {
         let bytes = values.count * MemoryLayout<T>.stride
         let buffer = try reserve(bytes, device: device)
@@ -49,6 +51,59 @@ final class FrameBuffers {
         return texture
     }
 
+    /// Depth attachment of 3D scenes (nil for 2D scenes and after a release).
+    private(set) var depth: MTLTexture?
+    private(set) var depthIsMemoryless = false
+
+    /// `depth32Float` matching `target`. Memoryless textures never touch system memory (Apple GPUs only);
+    /// private ones are counted in `MetalResourceSnapshot.depthTextureBytes`.
+    func depthTexture(for target: MTLTexture, memoryless: Bool) throws -> MTLTexture {
+        if let depth, depth.width == target.width, depth.height == target.height, depthIsMemoryless == memoryless {
+            return depth
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: target.width,
+                                                            height: target.height, mipmapped: false)
+        desc.storageMode = memoryless ? .memoryless : .private
+        desc.usage = .renderTarget
+        guard let texture = target.device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
+        depth = texture
+        depthIsMemoryless = memoryless
+        return texture
+    }
+
+    func dropDepth() {
+        depth = nil
+        depthIsMemoryless = false
+    }
+
+    /// One `Mesh3DInstance` inside the shared mesh buffers (byte offsets).
+    struct MeshDraw: Equatable {
+        var instance: Int
+        var vertexOffset: Int
+        var indexOffset: Int
+        var indexCount: Int
+        var lineOffset: Int
+        var segmentCount: Int
+    }
+
+    private(set) var meshVertices = DynamicBuffer()
+    private(set) var meshIndices = DynamicBuffer()
+    private(set) var meshLines = DynamicBuffer()
+    private(set) var meshDraws = [MeshDraw]()
+    /// Per-frame spatial layer table when it exceeds 51 inline layers.
+    let layers = DynamicBuffer()
+
+    /// Releases the depth attachment and every 3D buffer. The next frame re-prepares this slot.
+    func dropSpatial() {
+        dropDepth()
+        meshVertices = DynamicBuffer()
+        meshIndices = DynamicBuffer()
+        meshLines = DynamicBuffer()
+        layers.release()
+        if !meshDraws.isEmpty { serial = nil }
+        meshDraws = []
+    }
+
     private(set) var shapes = DynamicBuffer()
     private(set) var images = DynamicBuffer()
     private(set) var glyphs = DynamicBuffer()
@@ -76,6 +131,11 @@ final class FrameBuffers {
         total.geometryBufferBytes += spaces.storage?.length ?? 0
         total.streamBufferBytes += spark.bufferBytes
         total.intermediateTextureBytes += intermediate?.allocatedSize ?? 0
+        if !depthIsMemoryless { total.depthTextureBytes += depth?.allocatedSize ?? 0 }
+        for buffer in [meshVertices, meshIndices, meshLines] where counted.insert(ObjectIdentifier(buffer)).inserted {
+            total.meshBufferBytes += buffer.storage?.length ?? 0
+        }
+        total.meshBufferBytes += layers.storage?.length ?? 0
     }
 
     let spark = SparklinePipeline()
@@ -88,6 +148,11 @@ final class FrameBuffers {
     var glyphCount = 0
     var sparkSlots = [RenderPrimitive]()
     private(set) var bands = [DrawBand]()
+    /// `linesBefore[b]` = 3D line draws (in `lineOrder`) painted before `bands[b]`. Lines paint at their
+    /// declaration position (zIndex, paint segment), so a link declared between two surfaces sits between them.
+    private(set) var linesBefore = [Int]()
+    /// Mesh instance indices whose line segments paint in Pass 2, in paint order.
+    private(set) var lineOrder = [Int]()
     /// Texture id (`TextureKey.id`) of each image instance.
     private(set) var imageTextures = [UInt32]()
     /// `runGlyphEnds[i]` = quads emitted for ordered runs `0...i`.
@@ -119,6 +184,12 @@ final class FrameBuffers {
                 imageCount = peer.imageCount
                 glyphCount = peer.glyphCount
                 bands = peer.bands
+                linesBefore = peer.linesBefore
+                lineOrder = peer.lineOrder
+                meshVertices = peer.meshVertices
+                meshIndices = peer.meshIndices
+                meshLines = peer.meshLines
+                meshDraws = peer.meshDraws
                 imageTextures = peer.imageTextures
                 runGlyphEnds = peer.runGlyphEnds
                 lastRuns = peer.lastRuns
@@ -138,6 +209,11 @@ final class FrameBuffers {
         imageCount = 0
         imageTextures.removeAll(keepingCapacity: true)
         bands.removeAll(keepingCapacity: true)
+        linesBefore.removeAll(keepingCapacity: true)
+        lineOrder = scene.meshes3D.indices.filter { !scene.meshes3D[$0].mesh.lines.isEmpty }
+            .sorted { (scene.meshes3D[$0].zIndex, scene.meshes3D[$0].paintSegment, $0)
+                < (scene.meshes3D[$1].zIndex, scene.meshes3D[$1].paintSegment, $1) }
+        let lineKeys = lineOrder.map { (scene.meshes3D[$0].zIndex, scene.meshes3D[$0].paintSegment) }
         var nextSlots = [RenderPrimitive]()
         let items = ordered(scene.primitives, by: \.zIndex)
         let runs = scene.textRuns.isEmpty ? [] : ordered(scene.textRuns, by: \.zIndex)
@@ -162,10 +238,13 @@ final class FrameBuffers {
                 shapeCount += 1
             }
         }
-        if runs.isEmpty && imageInstances.isEmpty && nextSlots.isEmpty {
-            if shapeCount > 0 { bands.append(DrawBand(shapes: 0..<shapeCount, images: 0..<0, sparks: 0..<0, runs: 0..<0)) }
+        if runs.isEmpty && imageInstances.isEmpty && nextSlots.isEmpty && lineKeys.isEmpty {
+            if shapeCount > 0 {
+                bands.append(DrawBand(shapes: 0..<shapeCount, images: 0..<0, sparks: 0..<0, runs: 0..<0))
+                linesBefore.append(0)
+            }
         } else {
-            computeBands(items, runs)
+            computeBands(items, runs, lines: lineKeys)
         }
         imageCount = imageInstances.count
         if !imageInstances.isEmpty {
@@ -176,6 +255,7 @@ final class FrameBuffers {
             sparkSlots = nextSlots
             spark.invalidate()
         }
+        try prepareMeshes(scene.meshes3D, device: device)
         if scene.textRuns.isEmpty {
             glyphCount = 0
             lastRuns = []
@@ -204,25 +284,87 @@ final class FrameBuffers {
         return (true, current)
     }
 
+    /// Packs every mesh instance's triangles and line segments into three shared buffers. 2D scenes hold none.
+    private func prepareMeshes(_ instances: [Mesh3DInstance], device: MTLDevice) throws {
+        meshDraws.removeAll(keepingCapacity: true)
+        guard instances.contains(where: { !$0.mesh.isEmpty }) else {
+            meshVertices = DynamicBuffer()
+            meshIndices = DynamicBuffer()
+            meshLines = DynamicBuffer()
+            return
+        }
+        var vertexBytes = 0, indexBytes = 0, lineBytes = 0
+        for instance in instances {
+            vertexBytes += instance.mesh.vertices.count * MemoryLayout<Vertex3D>.stride
+            indexBytes += instance.mesh.indices.count * MemoryLayout<UInt32>.stride
+            lineBytes += instance.mesh.lines.count * MemoryLayout<Line3DVertex>.stride
+        }
+        if !isKnownUniquelyReferenced(&meshVertices) { meshVertices = DynamicBuffer() }
+        if !isKnownUniquelyReferenced(&meshIndices) { meshIndices = DynamicBuffer() }
+        if !isKnownUniquelyReferenced(&meshLines) { meshLines = DynamicBuffer() }
+        let vertices = vertexBytes > 0 ? try meshVertices.reserve(vertexBytes, device: device) : nil
+        let indices = indexBytes > 0 ? try meshIndices.reserve(indexBytes, device: device) : nil
+        let lines = lineBytes > 0 ? try meshLines.reserve(lineBytes, device: device) : nil
+        var v = 0, i = 0, l = 0
+        for (index, instance) in instances.enumerated() where !instance.mesh.isEmpty {
+            let mesh = instance.mesh
+            let draw = MeshDraw(instance: index, vertexOffset: v, indexOffset: i, indexCount: mesh.indices.count,
+                                lineOffset: l, segmentCount: mesh.lines.count / 2)
+            mesh.vertices.withUnsafeBytes { bytes in
+                if let vertices, let base = bytes.baseAddress {
+                    (vertices.contents() + v).copyMemory(from: base, byteCount: bytes.count)
+                }
+                v += bytes.count
+            }
+            mesh.indices.withUnsafeBytes { bytes in
+                if let indices, let base = bytes.baseAddress {
+                    (indices.contents() + i).copyMemory(from: base, byteCount: bytes.count)
+                }
+                i += bytes.count
+            }
+            mesh.lines.withUnsafeBytes { bytes in
+                if let lines, let base = bytes.baseAddress {
+                    (lines.contents() + l).copyMemory(from: base, byteCount: bytes.count)
+                }
+                l += bytes.count
+            }
+            meshDraws.append(draw)
+        }
+    }
+
     /// Merge-walks primitives and text in z order (primitives first on ties, matching v0.6 where text always
     /// painted last). Pipeline stages: 0 shapes, 1 images, 2 sparklines, 3 glyphs. A band closes whenever an
     /// item must paint under a stage the current band already used.
-    private func computeBands(_ items: [RenderPrimitive], _ runs: [TextRun]) {
+    /// 3D line draws (keys sorted) also close the band: everything before a line's key paints under it.
+    private func computeBands(_ items: [RenderPrimitive], _ runs: [TextRun], lines: [(Int32, UInt32)] = []) {
         var counts = (shapes: 0, images: 0, sparks: 0, runs: 0)
         var start = counts
         var stage = -1
+        var lineCursor = 0
+        var bandLines = 0
         func close() {
             let band = DrawBand(shapes: start.shapes..<counts.shapes, images: start.images..<counts.images,
                                 sparks: start.sparks..<counts.sparks, runs: start.runs..<counts.runs)
             if !band.shapes.isEmpty || !band.images.isEmpty || !band.sparks.isEmpty || !band.runs.isEmpty {
                 bands.append(band)
+                linesBefore.append(bandLines)
             }
             start = counts
+            bandLines = lineCursor
+        }
+        func passLines(before key: (Int32, UInt32)) {
+            guard lineCursor < lines.count, lines[lineCursor] < key else { return }
+            close()
+            while lineCursor < lines.count && lines[lineCursor] < key { lineCursor += 1 }
+            bandLines = lineCursor
+            stage = -1
         }
         var i = 0
         while i < items.count || counts.runs < runs.count {
             let j = counts.runs
-            if j >= runs.count || (i < items.count && items[i].zIndex <= runs[j].zIndex) {
+            if j >= runs.count || (i < items.count
+                && (items[i].zIndex, items[i].paintSegment) <= (runs[j].zIndex, runs[j].paintSegment)) {
+                passLines(before: (items[i].zIndex, items[i].paintSegment))
                 let next: Int = switch items[i].kind {
                 case .image: 1
                 case .sparklineSlot: 2
@@ -237,6 +379,7 @@ final class FrameBuffers {
                 }
                 i += 1
             } else {
+                passLines(before: (runs[j].zIndex, runs[j].paintSegment))
                 stage = 3
                 counts.runs += 1
             }

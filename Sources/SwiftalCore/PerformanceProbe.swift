@@ -76,6 +76,10 @@ public struct MetalResourceSnapshot: Equatable, Sendable, Codable {
     public var geometryBufferBytes = 0
     public var glyphBufferBytes = 0
     public var streamBufferBytes = 0
+    /// Depth attachments of 3D scenes. Memoryless (Apple GPU) attachments count as 0 bytes.
+    public var depthTextureBytes = 0
+    /// Mesh vertex / index, 3D line and large spatial-layer buffers.
+    public var meshBufferBytes = 0
     public var activeRendererCount = 0
     public var atlasPageCount = 0
     public var pipelineCount = 0

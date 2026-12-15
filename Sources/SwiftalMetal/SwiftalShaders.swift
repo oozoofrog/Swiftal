@@ -2,6 +2,7 @@ import Foundation
 import Metal
 import SwiftalCore
 import os
+import simd
 
 // Each field has the same 16-byte alignment and stride in Swift and Metal (128 bytes).
 // `info.x` packs kind (bits 0-7), flags (bit 8 = linear gradient) and the coordinate-space id (bits 16-31).
@@ -84,30 +85,83 @@ extension Rect2D {
     var vector: SIMD4<Float> { .init(x, y, width, height) }
 }
 
-/// Matches `Space` in SwiftalShaders.metal (32 bytes).
+/// Matches `Space` in SwiftalShaders.metal (32 bytes). `layerIndex` 0 keeps the flat 2D projection
+/// (bit-identical to v0.7); `k > 0` projects through `SpatialLayerGPU` slot `k - 1`.
 struct SpaceGPU {
     var clip: SIMD4<Float>
     var translate: SIMD2<Float>
     var scale: Float
-    var pad: Float = 0
+    var layerIndex: UInt32 = 0
 
     init(_ s: SpaceTransform) {
         clip = s.clip.vector
         translate = SIMD2(s.translation.x, s.translation.y)
         scale = s.scale
+        layerIndex = s.projection?.layerSlot ?? 0
+    }
+}
+
+/// Matches `SpatialLayer` in SwiftalShaders.metal (80 bytes): flat view point → clip space, plus
+/// `params` = (opacity, projected points per flat point, depth brightness, flags: bit 0 = depth tested).
+struct SpatialLayerGPU {
+    var mvp: simd_float4x4
+    var params: SIMD4<Float>
+
+    static let zero = SpatialLayerGPU(mvp: matrix_identity_float4x4, params: .zero)
+    /// Largest table passed inline with `setVertexBytes` (51 × 80 = 4080 bytes <= 4 KB).
+    static let inlineLimit = 51
+
+    init(mvp: simd_float4x4, params: SIMD4<Float>) {
+        self.mvp = mvp
+        self.params = params
+    }
+
+    init(_ p: SpaceProjection, depthTested: Bool) {
+        mvp = p.mvp
+        params = SIMD4(max(0, min(1, p.opacity)), max(p.minScale, 1e-3), max(0, min(1, p.brightness)),
+                       depthTested ? 1 : 0)
+    }
+
+    /// Layer table for a resolved space list (`table[slot - 1]`), empty for flat scenes.
+    static func table(_ spaces: [SpaceTransform], depthTested: Bool) -> [SpatialLayerGPU] {
+        var table = [SpatialLayerGPU]()
+        for space in spaces {
+            guard let p = space.projection, p.layerSlot > 0 else { continue }
+            let slot = Int(p.layerSlot)
+            if table.count < slot { table.append(contentsOf: repeatElement(.zero, count: slot - table.count)) }
+            table[slot - 1] = SpatialLayerGPU(p, depthTested: depthTested)
+        }
+        return table
+    }
+}
+
+/// Matches `MeshUniforms` in SwiftalShaders.metal (160 bytes, inline `setVertexBytes` per mesh draw).
+struct MeshUniforms {
+    var mvp: simd_float4x4
+    var model: simd_float4x4
+    /// `xyz` camera eye (parallax-shifted), `w` depth brightness.
+    var eye: SIMD4<Float>
+    /// debug depth (0 / 1), near, far, opacity.
+    var params: SIMD4<Float>
+
+    init(_ m: ResolvedMesh3D) {
+        mvp = m.mvp
+        model = m.model
+        eye = SIMD4(m.eye, max(0, min(1, m.brightness)))
+        params = SIMD4(m.debugDepth ? 1 : 0, m.near, m.far, m.opacity)
     }
 }
 
 struct SwiftalShaders {
     private final class BundleLocator {}
 
-    /// Compiled on first use so scenes without images keep the v0.6 pipeline set.
-    final class LazyPipeline: @unchecked Sendable {
-        private let make: () throws -> MTLRenderPipelineState
-        private let state = OSAllocatedUnfairLock<MTLRenderPipelineState?>(uncheckedState: nil)
-        init(_ make: @escaping () throws -> MTLRenderPipelineState) { self.make = make }
+    /// Compiled on first use so scenes without images (or 3D) keep the v0.6 pipeline set.
+    final class Lazy<Value>: @unchecked Sendable {
+        private let make: () throws -> Value
+        private let state = OSAllocatedUnfairLock<Value?>(uncheckedState: nil)
+        init(_ make: @escaping () throws -> Value) { self.make = make }
         var isLoaded: Bool { state.withLockUnchecked { $0 != nil } }
-        func get() throws -> MTLRenderPipelineState {
+        func get() throws -> Value {
             try state.withLockUnchecked { cached in
                 if let cached { return cached }
                 let made = try make()
@@ -117,8 +171,46 @@ struct SwiftalShaders {
         }
     }
 
+    typealias LazyPipeline = Lazy<MTLRenderPipelineState>
+
+    /// Depth-attachment variants of every pass-2 pipeline plus the opaque mesh pipeline (Pass 1).
+    final class Spatial {
+        let shapes, text, spark, image, emission, mesh, line: MTLRenderPipelineState
+        /// `lessEqual` + depth write (opaque meshes).
+        let opaque: MTLDepthStencilState
+        /// `lessEqual`, no depth write (surfaces, glyphs, VFX, 3D lines).
+        let translucent: MTLDepthStencilState
+        static let pipelineCount = 7
+
+        init(shapes: MTLRenderPipelineState, text: MTLRenderPipelineState, spark: MTLRenderPipelineState,
+             image: MTLRenderPipelineState, emission: MTLRenderPipelineState, mesh: MTLRenderPipelineState,
+             line: MTLRenderPipelineState, opaque: MTLDepthStencilState, translucent: MTLDepthStencilState) {
+            self.shapes = shapes
+            self.text = text
+            self.spark = spark
+            self.image = image
+            self.emission = emission
+            self.mesh = mesh
+            self.line = line
+            self.opaque = opaque
+            self.translucent = translucent
+        }
+    }
+
+    /// Mesh and line pipelines for viewports with `DepthBufferMode.off` (paint order, no depth attachment).
+    struct FlatSpatial {
+        let mesh, line: MTLRenderPipelineState
+        static let pipelineCount = 2
+    }
+
     let shapes, text, spark, emission: MTLRenderPipelineState
     let image: LazyPipeline
+    let spatial: Lazy<Spatial>
+    let flatSpatial: Lazy<FlatSpatial>
+
+    var spatialPipelineCount: Int {
+        (spatial.isLoaded ? Spatial.pipelineCount : 0) + (flatSpatial.isLoaded ? FlatSpatial.pipelineCount : 0)
+    }
 
     let library: MTLLibrary
     let crt: MTLRenderPipelineState
@@ -154,10 +246,12 @@ struct SwiftalShaders {
             throw CocoaError(.fileNoSuchFile)
         }
         self.library = library
-        func pipeline(_ vertex: String, _ fragment: String, blend: Bool = true) throws -> MTLRenderPipelineState {
+        func pipeline(_ vertex: String, _ fragment: String, blend: Bool = true,
+                      depth: Bool = false) throws -> MTLRenderPipelineState {
             let descriptor = MTLRenderPipelineDescriptor()
             descriptor.vertexFunction = library.makeFunction(name: vertex)
             descriptor.fragmentFunction = library.makeFunction(name: fragment)
+            if depth { descriptor.depthAttachmentPixelFormat = .depth32Float }
             let color = descriptor.colorAttachments[0]!
             color.pixelFormat = .bgra8Unorm
             color.isBlendingEnabled = blend
@@ -173,5 +267,28 @@ struct SwiftalShaders {
         emission = try pipeline("screenVertex", "emission")
         spark = try pipeline("shapeVertex", "wave")
         image = LazyPipeline { try pipeline("shapeVertex", "image") }
+        spatial = Lazy {
+            func depthState(write: Bool) throws -> MTLDepthStencilState {
+                let descriptor = MTLDepthStencilDescriptor()
+                descriptor.depthCompareFunction = .lessEqual
+                descriptor.isDepthWriteEnabled = write
+                guard let state = device.makeDepthStencilState(descriptor: descriptor) else {
+                    throw MetalRenderError.allocation
+                }
+                return state
+            }
+            return Spatial(shapes: try pipeline("shapeVertex", "shape", depth: true),
+                           text: try pipeline("glyphVertex", "ink", depth: true),
+                           spark: try pipeline("shapeVertex", "wave", depth: true),
+                           image: try pipeline("shapeVertex", "image", depth: true),
+                           emission: try pipeline("screenVertex", "emission", depth: true),
+                           mesh: try pipeline("mesh3DVertex", "mesh3DFragment", blend: false, depth: true),
+                           line: try pipeline("line3DVertex", "line3DFragment", depth: true),
+                           opaque: try depthState(write: true), translucent: try depthState(write: false))
+        }
+        flatSpatial = Lazy {
+            FlatSpatial(mesh: try pipeline("mesh3DVertex", "mesh3DFragment", blend: false),
+                        line: try pipeline("line3DVertex", "line3DFragment"))
+        }
     }
 }

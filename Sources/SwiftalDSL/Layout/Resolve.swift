@@ -92,4 +92,5 @@ enum NodeTag: UInt64 {
     case implicitGroup = 0x4947
     case transform = 0x5447, image = 0x494D, shadow = 0x5344, gradient = 0x4744
     case control = 0x4354, textInput = 0x5449
+    case viewport3D = 0x5633, surface3D = 0x5333, surfaceSummary = 0x5333_0001, scene3D = 0x4D33
 }

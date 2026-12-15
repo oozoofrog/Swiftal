@@ -59,6 +59,13 @@ final class Emitter {
     var scrollRegions: [ScrollRegionInfo] = []
     var transformRegions: [TransformRegionInfo] = []
     var textInputRegions: [TextInputRegion] = []
+    var viewports3D: [Viewport3DInfo] = []
+    var spatialLayers: [SpatialLayerInfo] = []
+    var meshes3D: [Mesh3DInstance] = []
+    /// Innermost enclosing `Viewport3D` (frame in the content space of its parent group).
+    var viewport3D: (id: String, frame: Rect2D)?
+    /// Innermost enclosing `Surface3D`; meshes emitted inside ride on it.
+    var layer3D: String?
     private(set) var streams: [GPURingStream] = []
     private var streamIDs: Set<UInt32> = []
 
@@ -96,6 +103,21 @@ final class Emitter {
         space = savedSpace
     }
 
+    /// Emits `body` inside a 3D viewport rooted at `frame` (its flat children live on the world's `z == 0` plane).
+    func within(viewport id: String, frame: Rect2D, camera: Camera3D?, depthBuffer: DepthBufferMode,
+                debugDepthBuffer: Bool, _ body: () -> Void) {
+        let groupId = allocateSpace()
+        viewports3D.append(Viewport3DInfo(id: id, groupId: groupId, frame: frame,
+                                          camera: camera ?? .standard2D(viewport: frame.size), depthBuffer: depthBuffer,
+                                          parentGroup: UInt16(truncatingIfNeeded: space), clipRect: clip,
+                                          debugDepthBuffer: debugDepthBuffer, zIndex: zIndex, order: viewports3D.count))
+        let saved = (viewport3D, layer3D)
+        viewport3D = (id, frame)
+        layer3D = nil
+        within(space: groupId, body)
+        (viewport3D, layer3D) = saved
+    }
+
     func addHitRegion(nodeID: UInt64, frame: Rect2D, handlers newHandlers: InteractionHandlers) {
         var actions = newHandlers
         if actions.accessibility != nil || actions.focusID != nil {
@@ -121,7 +143,24 @@ final class Emitter {
         handlers[nodeID] = actions
     }
 
+    /// (primitive count, text count) at every `Surface3D` boundary, in emission order.
+    private var paintBreaks: [(primitives: Int, runs: Int)] = []
+
+    /// Segment stamped on items emitted now (bumped by every `breakPaintSegment()`).
+    var paintSegment: UInt32 { UInt32(paintBreaks.count) }
+
+    /// Starts a new paint segment: items emitted after this call never band with text emitted before it.
+    func breakPaintSegment() {
+        paintBreaks.append((primitives.count, textRuns.count))
+    }
+
     func finalizeZOrder() {
+        for (k, mark) in paintBreaks.enumerated() {
+            let segment = UInt32(k + 1)
+            let next = k + 1 < paintBreaks.count ? paintBreaks[k + 1] : (primitives.count, textRuns.count)
+            for i in mark.primitives..<next.primitives { primitives[i].paintSegment = segment }
+            for i in mark.runs..<next.runs { textRuns[i].paintSegment = segment }
+        }
         guard needsZSort else { return }
         primitives = primitives.enumerated()
             .sorted { ($0.element.zIndex, $0.offset) < ($1.element.zIndex, $1.offset) }

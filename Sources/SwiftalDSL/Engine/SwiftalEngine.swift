@@ -53,6 +53,9 @@ public final class SwiftalEngine: @unchecked Sendable {
         /// Host-internal: scene, scroll offsets or transforms changed (repositions native overlays).
         var onGeometryChange: (@Sendable () -> Void)?
         var passCount = 0
+        /// Runtime cameras / 3D placements and their flights (mirrors the renderer for hit-testing).
+        var spatial = SpatialPresentation()
+        var spatialGenerations: [String: UInt64] = [:]
 
         func offset(of region: ScrollRegionInfo, primary: UInt16?, at time: Double) -> Point2D {
             var value = scrollOffsets[region.id] ?? .zero
@@ -63,8 +66,8 @@ public final class SwiftalEngine: @unchecked Sendable {
         func spaces(at time: Double = GPUMotionClock.now()) -> [SpaceTransform] {
             guard let scene else { return [.identity] }
             let primary = scene.primaryScrollRegion?.groupId
-            return scene.resolveSpaces(scrollOffset: { offset(of: $0, primary: primary, at: time) },
-                                       transform: { transforms[$0.id]?.current ?? $0.declared })
+            return spatial.spaces(for: scene, at: time, scrollOffset: { offset(of: $0, primary: primary, at: time) },
+                                  transform: { transforms[$0.id]?.current ?? $0.declared })
         }
 
         var currentOffset: Float {
@@ -322,6 +325,18 @@ public final class SwiftalEngine: @unchecked Sendable {
                     state.transforms[region.id] = TransformState(current: region.declared, declared: region.declared)
                 }
             }
+            let now = GPUMotionClock.now()
+            var cameras = [(String, Camera3D)](), placements = [(String, Transform3D)]()
+            if scene.has3D || !state.spatial.isEmpty {
+                state.spatial.reconcile(with: scene, at: now)
+                // Re-send settled overrides so a newly attached consumer starts from the same 3D state.
+                for (id, o) in state.spatial.cameras where state.spatial.cameraTransitions[id] == nil {
+                    cameras.append((id, o.value))
+                }
+                for (id, o) in state.spatial.transforms where state.spatial.transforms3DTransitions[id] == nil {
+                    placements.append((id, o.value))
+                }
+            }
             if let id = state.focusedID, !scene.accessibilityNodes.contains(where: { $0.focusID == id && $0.isEnabled }) {
                 state.focusedID = nil
             }
@@ -340,7 +355,8 @@ public final class SwiftalEngine: @unchecked Sendable {
             let newOffset = state.currentOffset
             return (consumer: state.consumer, callback: oldOffset == newOffset ? nil : state.onScrollChange,
                     offset: newOffset, offsets: offsets, transforms: transforms, transition: state.scroll,
-                    focus: state.focusedID, observer: state.onScenePublished, geometry: state.onGeometryChange)
+                    focus: state.focusedID, observer: state.onScenePublished, geometry: state.onGeometryChange,
+                    cameras: cameras, placements: placements)
         }
         if let consumer = publish.consumer {
             for stream in output.streams where registeredStreamIDs.insert(stream.id).inserted {
@@ -354,6 +370,8 @@ public final class SwiftalEngine: @unchecked Sendable {
                 if region.groupId == scene.primaryScrollRegion?.groupId { consumer.setScrollOffsetY(value.y) }
             }
             for (id, transform) in publish.transforms { consumer.setTransform(transform, forGroup: id) }
+            for (id, camera) in publish.cameras { consumer.setCamera3D(camera, forViewport: id) }
+            for (id, placement) in publish.placements { consumer.setSpatialTransform(placement, forLayer: id) }
         }
         publish.callback?(publish.offset)
         publish.observer?(scene)
@@ -413,7 +431,10 @@ public final class SwiftalEngine: @unchecked Sendable {
             scrollContentHeight: emitter.scrollContentHeight,
             scrollRegions: emitter.scrollRegions,
             transformRegions: emitter.transformRegions,
-            textInputRegions: emitter.textInputRegions
+            textInputRegions: emitter.textInputRegions,
+            viewports3D: emitter.viewports3D,
+            spatialLayers: emitter.spatialLayers,
+            meshes3D: emitter.meshes3D
         )
         return PassOutput(scene: scene, handlers: emitter.handlers, streams: emitter.streams, textInputs: textInputs)
     }
@@ -599,6 +620,113 @@ public final class SwiftalEngine: @unchecked Sendable {
             return t
         }
         if let next { setTransform(next, forGroup: spec.id) }
+    }
+
+    // MARK: - 3D cameras & surfaces
+    //
+    // Every call below updates the engine's hit-testing state and forwards to the consumer. None of them runs
+    // a layout pass or submits a scene: the renderer re-projects the retained geometry on the GPU.
+
+    /// Current camera of `Viewport3D(id:)` (runtime override, running flight, or the declared camera).
+    public func camera(forViewport id: String) -> Camera3D? {
+        let time = GPUMotionClock.now()
+        return shared.withLock { state in
+            if let vp = state.scene?.viewports3D.first(where: { $0.id == id }) {
+                return state.spatial.camera(id: id, declared: vp.camera, at: time)
+            }
+            return state.spatial.cameras[id]?.value
+        }
+    }
+
+    /// Current placement of `Surface3D(id:)` / `Scene3D(id:)`.
+    public func spatialTransform(forLayer id: String) -> Transform3D? {
+        let time = GPUMotionClock.now()
+        return shared.withLock { state in
+            guard let declared = state.scene?.declaredTransform3D(id: id) else { return state.spatial.transforms[id]?.value }
+            return state.spatial.transform(id: id, declared: declared, at: time)
+        }
+    }
+
+    /// Replaces the camera of `Viewport3D(id:)`. Zero layout passes.
+    public func setCamera3D(_ camera: Camera3D, forViewport id: String) {
+        let (consumer, geometry) = shared.withLock { state in
+            let declared = state.scene?.viewports3D.first { $0.id == id }?.camera
+            state.spatial.setCamera(camera, id: id, declared: declared)
+            state.spatialGenerations["camera:" + id, default: 0] &+= 1
+            return (state.consumer, state.onGeometryChange)
+        }
+        consumer?.setCamera3D(camera, forViewport: id)
+        geometry?()
+    }
+
+    /// Flies a viewport camera on the GPU timeline; `completion` runs on the main actor at the end unless a
+    /// newer camera request for the same viewport supersedes it. Zero layout passes.
+    public func playCameraTransition(_ transition: CameraTransition,
+                                     completion: (@MainActor @Sendable () -> Void)? = nil) {
+        let key = "camera:" + transition.viewportID
+        let (consumer, geometry, generation) = shared.withLock { state in
+            let declared = state.scene?.viewports3D.first { $0.id == transition.viewportID }?.camera
+            state.spatial.play(transition, declared: declared)
+            state.spatialGenerations[key, default: 0] &+= 1
+            return (state.consumer, state.onGeometryChange, state.spatialGenerations[key] ?? 0)
+        }
+        consumer?.playCameraTransition(transition, completion: nil)
+        geometry?()
+        scheduleSpatialCompletion(completion, end: transition.timeline.end) { [weak self] in
+            self?.shared.withLock { $0.spatialGenerations[key] == generation } == true
+        }
+    }
+
+    /// Places `Surface3D(id:)` / `Scene3D(id:)`. Zero layout passes.
+    public func setSpatialTransform(_ transform: Transform3D, forLayer id: String) {
+        let (consumer, geometry) = shared.withLock { state in
+            let declared = state.scene?.declaredTransform3D(id: id)
+            state.spatial.setTransform(transform, id: id, declared: declared)
+            state.spatialGenerations["layer:" + id, default: 0] &+= 1
+            return (state.consumer, state.onGeometryChange)
+        }
+        consumer?.setSpatialTransform(transform, forLayer: id)
+        geometry?()
+    }
+
+    /// Flies `Surface3D(id:)` / `Scene3D(id:)` on the GPU timeline. Zero layout passes.
+    public func playSpatialTransition(_ transition: SpatialTransition,
+                                      completion: (@MainActor @Sendable () -> Void)? = nil) {
+        let key = "layer:" + transition.id
+        let (consumer, geometry, generation) = shared.withLock { state in
+            let declared = state.scene?.declaredTransform3D(id: transition.id)
+            state.spatial.play(transition, declared: declared)
+            state.spatialGenerations[key, default: 0] &+= 1
+            return (state.consumer, state.onGeometryChange, state.spatialGenerations[key] ?? 0)
+        }
+        consumer?.playSpatialTransition(transition, completion: nil)
+        geometry?()
+        scheduleSpatialCompletion(completion, end: transition.timeline.end) { [weak self] in
+            self?.shared.withLock { $0.spatialGenerations[key] == generation } == true
+        }
+    }
+
+    /// Shades the meshes of `Viewport3D(id:)` by depth (rendering only).
+    public func setDebugDepthBuffer(_ enabled: Bool, forViewport id: String) {
+        let consumer = shared.withLock { state in
+            state.spatial.debugDepth[id] = enabled
+            return state.consumer
+        }
+        consumer?.setDebugDepthBuffer(enabled, forViewport: id)
+    }
+
+    /// World ray under a view point for `Viewport3D(id:)` (nil when the viewport is unknown).
+    public func ray(at point: Point2D, inViewport id: String) -> Ray3D? {
+        let time = GPUMotionClock.now()
+        return shared.withLock { state -> Ray3D? in
+            guard let scene = state.scene, let vp = scene.viewports3D.first(where: { $0.id == id }) else { return nil }
+            let spaces = state.spaces(at: time)
+            let base = Int(vp.parentGroup) < spaces.count ? spaces[Int(vp.parentGroup)] : .identity
+            let frame = base.toFlat(vp.frame)
+            let camera = state.spatial.camera(id: id, declared: vp.camera, at: time)
+            return camera.unprojectRay(screenPoint: Point2D(x: point.x - frame.x, y: point.y - frame.y),
+                                       viewport: frame.size)
+        }
     }
 
     // MARK: - Focus

@@ -98,6 +98,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         /// Offsets of every scroll region by `ScrollRegionInfo.id`. The primary region's y lives in `offset`.
         var offsets = [String: Point2D]()
         var transforms = [String: TransformOverride]()
+        /// Cameras, `Surface3D` / `Scene3D` placements, their flights and debug-depth flags.
+        var spatial = SpatialPresentation()
 
         func offset(of region: ScrollRegionInfo, primary: String?, at time: Double) -> Point2D {
             var point = offsets[region.id] ?? .zero
@@ -114,8 +116,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         func spaces(for scene: RenderScene, at time: Double) -> [SpaceTransform] {
             guard scene.hasCoordinateSpaces else { return [.identity] }
             let primary = scene.primaryScrollRegion?.id
-            return scene.resolveSpaces(scrollOffset: { offset(of: $0, primary: primary, at: time) },
-                                       transform: { transform(of: $0) })
+            return spatial.spaces(for: scene, at: time, scrollOffset: { offset(of: $0, primary: primary, at: time) },
+                                  transform: { transform(of: $0) })
         }
 
         func uniforms(at time: Double, clockDriven: Bool) -> PresentationUniforms {
@@ -158,6 +160,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var wake: (@Sendable () -> Void)?
         var scheduled = false
         var textureToken: UUID?
+        /// Bumped per camera / layer id so a newer request cancels an older flight's completion.
+        var spatialGenerations = [String: UInt64]()
     }
     private let input = OSAllocatedUnfairLock(initialState: Input())
     // Confined to renderQueue.
@@ -171,8 +175,104 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 || (state.presentation.scroll?.timeline.end ?? 0) > time
                 || (state.screenEffect.enabled && state.screenEffect.clockDriven && state.screenEffect.glitchIntensity > 0)
                 || (state.screenEffect.enabled && state.screenEffect.hasLivingRim)
+                || state.presentation.spatial.isAnimating(at: time)
         }
     }
+
+    // MARK: 3D runtime controls (zero layout passes, scene serial unchanged)
+
+    /// Current camera of `Viewport3D(id:)` (runtime override, running flight, or the declared camera).
+    public func camera(forViewport id: String) -> Camera3D? {
+        let time = GPUMotionClock.now()
+        return input.withLock { state in
+            if let vp = state.scene?.viewports3D.first(where: { $0.id == id }) {
+                return state.presentation.spatial.camera(id: id, declared: vp.camera, at: time)
+            }
+            return state.presentation.spatial.cameras[id]?.value
+        }
+    }
+
+    /// Current placement of `Surface3D(id:)` / `Scene3D(id:)`.
+    public func spatialTransform(forLayer id: String) -> Transform3D? {
+        let time = GPUMotionClock.now()
+        return input.withLock { state in
+            guard let declared = state.scene.flatMap({ $0.declaredTransform3D(id: id) }) else {
+                return state.presentation.spatial.transforms[id]?.value
+            }
+            return state.presentation.spatial.transform(id: id, declared: declared, at: time)
+        }
+    }
+
+    public func setCamera3D(_ camera: Camera3D, forViewport id: String) {
+        input.withLock { state in
+            let declared = state.scene?.viewports3D.first { $0.id == id }?.camera
+            state.presentation.spatial.setCamera(camera, id: id, declared: declared)
+            state.spatialGenerations["camera:" + id, default: 0] &+= 1
+            return state.wake
+        }?()
+    }
+
+    public func playCameraTransition(_ transition: CameraTransition,
+                                     completion: (@MainActor @Sendable () -> Void)? = nil) {
+        let key = "camera:" + transition.viewportID
+        let (generation, wake) = input.withLock { state in
+            let declared = state.scene?.viewports3D.first { $0.id == transition.viewportID }?.camera
+            state.presentation.spatial.play(transition, declared: declared)
+            state.spatialGenerations[key, default: 0] &+= 1
+            return (state.spatialGenerations[key] ?? 0, state.wake)
+        }
+        wake?()
+        scheduleSpatialCompletion(completion, end: transition.timeline.end) { [weak self] in
+            self?.input.withLock { $0.spatialGenerations[key] == generation } == true
+        }
+    }
+
+    public func setSpatialTransform(_ transform: Transform3D, forLayer id: String) {
+        input.withLock { state in
+            let declared = state.scene?.declaredTransform3D(id: id)
+            state.presentation.spatial.setTransform(transform, id: id, declared: declared)
+            state.spatialGenerations["layer:" + id, default: 0] &+= 1
+            return state.wake
+        }?()
+    }
+
+    public func playSpatialTransition(_ transition: SpatialTransition,
+                                      completion: (@MainActor @Sendable () -> Void)? = nil) {
+        let key = "layer:" + transition.id
+        let (generation, wake) = input.withLock { state in
+            let declared = state.scene?.declaredTransform3D(id: transition.id)
+            state.presentation.spatial.play(transition, declared: declared)
+            state.spatialGenerations[key, default: 0] &+= 1
+            return (state.spatialGenerations[key] ?? 0, state.wake)
+        }
+        wake?()
+        scheduleSpatialCompletion(completion, end: transition.timeline.end) { [weak self] in
+            self?.input.withLock { $0.spatialGenerations[key] == generation } == true
+        }
+    }
+
+    public func setDebugDepthBuffer(_ enabled: Bool, forViewport id: String) {
+        input.withLock { state in
+            state.presentation.spatial.debugDepth[id] = enabled
+            return state.wake
+        }?()
+    }
+
+    /// Scene serial of every flight slot (nil = not prepared). Camera and layer updates never change them.
+    func frameSerials() -> [UInt64?] {
+        let done = DispatchSemaphore(value: 0)
+        let result = OSAllocatedUnfairLock<[UInt64?]>(initialState: [])
+        renderQueue.async { [self] in
+            let serials = frames.map(\.serial)
+            result.withLock { $0 = serials }
+            done.signal()
+        }
+        done.wait()
+        return result.withLock { $0 }
+    }
+
+    /// Serial of the latest `submit(scene:)`.
+    var submittedSerial: UInt64 { input.withLock { $0.serial } }
 
     package var submittedScene: RenderScene? { input.withLock { $0.scene } }
 
@@ -302,9 +402,13 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         }
     }
 
+    /// Apple GPUs keep a memoryless depth attachment in tile memory (0 bytes of RAM).
+    private let supportsMemorylessDepth: Bool
+
     public init(context: SwiftalMetalContext) throws {
         self.context = context
         device = context.device
+        supportsMemorylessDepth = context.device.supportsFamily(.apple4)
         shaders = context.shaders
         context.update(ObjectIdentifier(self), resources: MetalResourceSnapshot())
         let token = context.textures.addObserver { [weak self] in
@@ -388,6 +492,9 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             if let id = state.presentation.focus?.focusID {
                 state.presentation.focus = scene.accessibilityNodes.first { $0.focusID == id && $0.isEnabled }
             }
+            if scene.has3D || !state.presentation.spatial.isEmpty {
+                state.presentation.spatial.reconcile(with: scene, at: GPUMotionClock.now())
+            }
             state.scene = scene
             state.serial &+= 1
             state.animatedPrimitiveCount = animated
@@ -417,9 +524,22 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         wake?()
     }
 
+    /// Drops the CRT intermediates and every depth attachment and 3D mesh / line buffer (0 bytes).
+    /// The next frame re-prepares its slot from the retained scene.
     private func dropIntermediates() {
+        guard frames.contains(where: { $0.intermediate != nil || $0.depth != nil || $0.meshVertices.storage != nil
+            || $0.meshIndices.storage != nil || $0.meshLines.storage != nil || $0.layers.storage != nil }) else { return }
+        // Metal command buffers retain their attachments and buffers through completion.
+        for frame in frames {
+            frame.dropIntermediate()
+            frame.dropSpatial()
+        }
+        publishResources()
+    }
+
+    /// Per-frame: releases CRT intermediates once the post-process is off (3D resources stay).
+    private func dropIntermediateTextures() {
         guard frames.contains(where: { $0.intermediate != nil }) else { return }
-        // Metal command buffers retain their attachments through completion.
         for frame in frames { frame.dropIntermediate() }
         publishResources()
     }
@@ -548,6 +668,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var beam = SIMD4<Float>.zero
         var raster = SIMD2<Float>.zero
         var clock: Float = 0
+        /// Depth of flat (non-3D) content: 0 without a depth pass, 1 (far plane) with one.
+        var flatDepth: Float = 0
     }
 
     private func encode(_ scene: RenderScene, streams: [UInt32: GPURingStream],
@@ -567,6 +689,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let isGPUOnly = serial != nil && serial == lastEncodedSerial
         let needsSlot = serial != nil && serial != frame.serial
         let movable = scene.scrollOverflow > 0 || !scene.scrollRegions.isEmpty || !scene.transformRegions.isEmpty
+            || scene.has3D
         let peer = needsSlot && movable ? frames.first { $0.serial == serial } : nil
         let (rebuilt, page) = try frame.prepare(scene, serial: serial, context: context,
                                                 owner: ObjectIdentifier(self), sharing: peer)
@@ -580,12 +703,32 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let impact = presentation.transition?.kind == .impact
         let power = presentation.transition != nil && !glitch && !impact
         let postProcess = screenEffect.enabled || glitch
-        if !postProcess { dropIntermediates() }
+        if !postProcess { dropIntermediateTextures() }
         let hadIntermediate = frame.intermediate
+        let hadDepth = frame.depth
         let pass = MTLRenderPassDescriptor()
         let attachment = pass.colorAttachments[0]!
         let intermediate = postProcess ? try frame.sceneTexture(for: target) : nil
         attachment.texture = intermediate ?? target
+        // 3D: one depth attachment for Pass 1 (opaque meshes, depth write) and Pass 2 (layers, glyphs, VFX and
+        // 3D lines, depth-tested without writes). 2D scenes keep the depth-free v0.7 pass and pipelines.
+        let spatialScene = scene.has3D
+        let spaces = scene.hasCoordinateSpaces ? presentation.spaces(for: scene, at: animationClock) : Self.identityTransforms
+        let meshes = spatialScene ? presentation.spatial.meshes(for: scene, spaces: spaces, at: animationClock) : []
+        let depthModes = spatialScene ? scene.viewports3D.map(\.depthBuffer).filter { $0 != .off } : []
+        let useDepth = !depthModes.isEmpty
+        let spatial = useDepth ? try shaders.spatial.get() : nil
+        let flatSpatial = spatialScene && !useDepth && !meshes.isEmpty ? try shaders.flatSpatial.get() : nil
+        if useDepth {
+            let memoryless = supportsMemorylessDepth && !depthModes.contains(.enabled)
+            let depth = pass.depthAttachment!
+            depth.texture = try frame.depthTexture(for: intermediate ?? target, memoryless: memoryless)
+            depth.loadAction = .clear
+            depth.clearDepth = 1
+            depth.storeAction = .dontCare
+        } else if frame.depth != nil {
+            frame.dropDepth()
+        }
         attachment.loadAction = .clear
         attachment.storeAction = .store
         let c = scene.clearColor
@@ -606,7 +749,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             pixel: 1 / scene.scale, flash: crtEnvelope.flash,
             scale: SIMD2(crtEnvelope.scaleX, crtEnvelope.scaleY),
             brightness: crtEnvelope.brightness, alpha: crtEnvelope.alpha,
-            clock: GPUMotionClock.wrapped(animationClock)
+            clock: GPUMotionClock.wrapped(animationClock),
+            flatDepth: useDepth ? 1 : 0
         )
         if let fx = crtEnvelope.phosphor {
             uniforms.beam = SIMD4(fx.beamWidthFraction, fx.beamHeight, fx.beamOpacity, fx.dotOpacity)
@@ -619,9 +763,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             encoder.setFragmentBytes(&animation, length: MemoryLayout<PresentationUniforms>.stride, index: 3)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
-            // Scroll offsets and transform groups are resolved on the CPU once per frame into a tiny table.
-            let spaceTable = scene.hasCoordinateSpaces
-                ? presentation.spaces(for: scene, at: animationClock).map(SpaceGPU.init) : Self.identitySpaces
+            // Scroll offsets, transform groups and 3D layers are resolved on the CPU once per frame into tiny tables.
+            let spaceTable = scene.hasCoordinateSpaces ? spaces.map(SpaceGPU.init) : Self.identitySpaces
             let spaceBytes = spaceTable.count * MemoryLayout<SpaceGPU>.stride
             // Vertices map content to view space; fragments of non-root spaces fold in the space clip.
             if spaceBytes <= 4096 {
@@ -634,9 +777,78 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 encoder.setVertexBuffer(table, offset: 0, index: 4)
                 encoder.setFragmentBuffer(table, offset: 0, index: 4)
             }
+            // Spatial layer table (buffer 5): inline for <= 51 layers, a per-frame buffer beyond.
+            let layerTable = spatialScene ? SpatialLayerGPU.table(spaces, depthTested: useDepth) : []
+            if layerTable.count > SpatialLayerGPU.inlineLimit {
+                let table = try frame.layers.upload(layerTable, device: device)
+                encoder.setVertexBuffer(table, offset: 0, index: 5)
+                encoder.setFragmentBuffer(table, offset: 0, index: 5)
+            } else if layerTable.isEmpty {
+                var zero = SpatialLayerGPU.zero
+                encoder.setVertexBytes(&zero, length: MemoryLayout<SpatialLayerGPU>.stride, index: 5)
+                encoder.setFragmentBytes(&zero, length: MemoryLayout<SpatialLayerGPU>.stride, index: 5)
+            } else {
+                if frame.layers.storage != nil { frame.layers.release() }
+                layerTable.withUnsafeBytes {
+                    encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 5)
+                    encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 5)
+                }
+            }
+            let shapeState = spatial?.shapes ?? shaders.shapes
+            if let spatial { encoder.setDepthStencilState(spatial.translucent) }
+            // Scissor of a viewport rect (view points) in device pixels, following the CRT envelope squash.
+            func scissor(_ rect: Rect2D) -> MTLScissorRect? {
+                let px = Float((intermediate ?? target).width) / max(scene.viewport.width, 1e-3)
+                let cx = scene.viewport.width * 0.5, cy = scene.viewport.height * 0.5
+                let sx = abs(uniforms.scale.x), sy = abs(uniforms.scale.y)
+                let lo = SIMD2(cx + (rect.minX - cx) * sx, cy + (rect.minY - cy) * sy) * px
+                let hi = SIMD2(cx + (rect.maxX - cx) * sx, cy + (rect.maxY - cy) * sy) * px
+                let w = Float((intermediate ?? target).width), h = Float((intermediate ?? target).height)
+                let x0 = max(0, min(w, lo.x.rounded(.down))), y0 = max(0, min(h, lo.y.rounded(.down)))
+                let x1 = max(0, min(w, hi.x.rounded(.up))), y1 = max(0, min(h, hi.y.rounded(.up)))
+                guard x1 > x0, y1 > y0 else { return nil }
+                return MTLScissorRect(x: Int(x0), y: Int(y0), width: Int(x1 - x0), height: Int(y1 - y0))
+            }
+            let fullScissor = MTLScissorRect(x: 0, y: 0, width: (intermediate ?? target).width,
+                                             height: (intermediate ?? target).height)
+            let draws = Dictionary(frame.meshDraws.map { ($0.instance, $0) }, uniquingKeysWith: { a, _ in a })
+            func drawMeshes(_ meshes: [ResolvedMesh3D], lines: Bool) {
+                guard !meshes.isEmpty, let state = lines ? (spatial?.line ?? flatSpatial?.line)
+                    : (spatial?.mesh ?? flatSpatial?.mesh),
+                      let geometry = (lines ? frame.meshLines : frame.meshVertices).storage else { return }
+                let indices = frame.meshIndices.storage
+                if !lines && indices == nil { return }
+                var bound = false
+                for mesh in meshes {
+                    guard let draw = draws[mesh.index], lines ? draw.segmentCount > 0 : draw.indexCount > 0,
+                          let rect = scissor(mesh.scissor) else { continue }
+                    if !bound {
+                        encoder.setRenderPipelineState(state)
+                        if let spatial, !lines { encoder.setDepthStencilState(spatial.opaque) }
+                        bound = true
+                    }
+                    encoder.setScissorRect(rect)
+                    var values = MeshUniforms(mesh)
+                    encoder.setVertexBytes(&values, length: MemoryLayout<MeshUniforms>.stride, index: 6)
+                    encoder.setFragmentBytes(&values, length: MemoryLayout<MeshUniforms>.stride, index: 6)
+                    if lines {
+                        encoder.setVertexBuffer(geometry, offset: draw.lineOffset, index: 0)
+                        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
+                                               instanceCount: draw.segmentCount)
+                    } else if let indices {
+                        encoder.setVertexBuffer(geometry, offset: draw.vertexOffset, index: 0)
+                        encoder.drawIndexedPrimitives(type: .triangle, indexCount: draw.indexCount, indexType: .uint32,
+                                                      indexBuffer: indices, indexBufferOffset: draw.indexOffset)
+                    }
+                    stats.drawCallCount += 1
+                }
+                guard bound else { return }
+                encoder.setScissorRect(fullScissor)
+                if let spatial { encoder.setDepthStencilState(spatial.translucent) }
+            }
             func drawOverlay(_ primitive: RenderPrimitive) {
                 var instance = Instance(primitive)
-                encoder.setRenderPipelineState(shaders.shapes)
+                encoder.setRenderPipelineState(shapeState)
                 encoder.setVertexBytes(&instance, length: MemoryLayout<Instance>.stride, index: 0)
                 encoder.setFragmentBytes(&instance, length: MemoryLayout<Instance>.stride, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
@@ -645,6 +857,17 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             if power && c.a > 0 {
                 drawOverlay(RenderPrimitive(frame: Rect2D(origin: .zero, size: scene.viewport), kind: .roundedRect, fill: c))
             }
+            // Pass 1: opaque meshes write depth before any translucent content.
+            drawMeshes(meshes, lines: false)
+            // Pass 2 links: glowing 3D lines, depth-tested against the meshes without writing depth, painted at
+            // their declaration position among the bands (a link declared between two strata sits between them).
+            let resolvedByIndex = Dictionary(meshes.map { ($0.index, $0) }, uniquingKeysWith: { a, _ in a })
+            var linesDrawn = 0
+            func drawLines(upTo end: Int) {
+                guard end > linesDrawn else { return }
+                drawMeshes(frame.lineOrder[linesDrawn..<end].compactMap { resolvedByIndex[$0] }, lines: true)
+                linesDrawn = end
+            }
             if !frame.sparkSlots.isEmpty {
                 try frame.spark.update(frame.sparkSlots, streams: streams, device: device)
             }
@@ -652,13 +875,14 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 ? context.textures.textures(for: Set(frame.imageTextures)) : [:]
             stats.glyphCount = frame.glyphCount
             // Z bands: each band paints shapes, images, sparklines, then glyphs. One band = v0.6 draw calls.
-            for band in frame.bands {
+            for (b, band) in frame.bands.enumerated() {
+                if !meshes.isEmpty, b < frame.linesBefore.count { drawLines(upTo: frame.linesBefore[b]) }
                 if !band.shapes.isEmpty, let shapes = frame.shapes.storage {
-                    encoder.drawBatch(shaders.shapes, shapes, from: band.shapes.lowerBound, count: band.shapes.count)
+                    encoder.drawBatch(shapeState, shapes, from: band.shapes.lowerBound, count: band.shapes.count)
                     stats.drawCallCount += 1
                 }
                 if !band.images.isEmpty, let images = frame.images.storage {
-                    let pipeline = try shaders.image.get()
+                    let pipeline = try spatial?.image ?? shaders.image.get()
                     var k = band.images.lowerBound
                     while k < band.images.upperBound {
                         let id = frame.imageTextures[k]
@@ -673,22 +897,23 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                     }
                 }
                 if !band.sparks.isEmpty {
-                    stats.drawCallCount += frame.spark.draw(band.sparks, encoder: encoder, state: shaders.spark)
+                    stats.drawCallCount += frame.spark.draw(band.sparks, encoder: encoder, state: spatial?.spark ?? shaders.spark)
                 }
                 let glyphRange = frame.glyphRange(band.runs)
                 if !glyphRange.isEmpty, let glyphs = frame.glyphs.storage {
                     encoder.setFragmentTexture(page?.texture, index: 0)
-                    encoder.drawBatch(shaders.text, glyphs, from: glyphRange.lowerBound, count: glyphRange.count,
+                    encoder.drawBatch(spatial?.text ?? shaders.text, glyphs, from: glyphRange.lowerBound, count: glyphRange.count,
                                       stride: MemoryLayout<GlyphQuad>.stride)
                     stats.drawCallCount += 1
                 }
             }
+            if !meshes.isEmpty { drawLines(upTo: frame.lineOrder.count) }
             if let focus = presentation.focus {
                 drawOverlay(RenderPrimitive(frame: focus.frame, kind: .roundedRect, borderColor: .cyan,
                     borderWidth: 2, cornerRadius: 4, clipRect: focus.clipRect, scrollGroup: focus.scrollGroup))
             }
             if power || crtEnvelope.phosphor != nil {
-                encoder.setRenderPipelineState(shaders.emission)
+                encoder.setRenderPipelineState(spatial?.emission ?? shaders.emission)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 stats.drawCallCount += 1
             }
@@ -718,7 +943,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             command.present(drawable)
         }
         let uploaded = frame.sparkSlots.isEmpty ? 0 : frame.spark.uploadBytes
-        if rebuilt || needsSlot || intermediate !== hadIntermediate || uploaded > 0 { publishResources() }
+        if rebuilt || needsSlot || intermediate !== hadIntermediate || frame.depth !== hadDepth || uploaded > 0
+            || frame.layers.storage != nil {
+            publishResources()
+        }
         stats.textBatchReuses = frames.reduce(0) { $0 &+ $1.batchReuseCount }
         stats.shapedLineHits = frames.reduce(0) { $0 &+ $1.shapedHitCount }
         stats.shapedLineMisses = frames.reduce(0) { $0 &+ $1.shapeMissCount }
@@ -776,6 +1004,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     }
 
     private static let identitySpaces = [SpaceGPU(.identity)]
+    private static let identityTransforms = [SpaceTransform.identity]
 
     private func presented(at time: Double) {
         timing.withLock { state in
@@ -832,7 +1061,12 @@ extension MetalBackgroundRenderer {
                                 focusedID: String? = nil,
                                 animationClock: Double = 0,
                                 scrollOffsets: [String: Point2D] = [:],
-                                transforms: [String: GroupTransform] = [:]) throws -> CGImage {
+                                transforms: [String: GroupTransform] = [:],
+                                cameras: [String: Camera3D] = [:],
+                                spatialTransforms: [String: Transform3D] = [:],
+                                cameraTransitions: [CameraTransition] = [],
+                                spatialTransitions: [SpatialTransition] = [],
+                                debugDepthViewports: Set<String> = []) throws -> CGImage {
         try offscreen { [self] in
             var sources = input.withLock { $0.streams }
             for stream in streams { sources[stream.id] = stream }
@@ -843,6 +1077,11 @@ extension MetalBackgroundRenderer {
             var presentation = Presentation(offset: min(limit, max(0, scrollOffsetY)), scroll: scroll,
                                             transition: transition, focus: focus)
             presentation.transforms = transforms.mapValues { TransformOverride(value: $0, declared: nil) }
+            for (id, camera) in cameras { presentation.spatial.setCamera(camera, id: id, declared: nil) }
+            for (id, value) in spatialTransforms { presentation.spatial.setTransform(value, id: id, declared: nil) }
+            for flight in cameraTransitions { presentation.spatial.play(flight, declared: nil) }
+            for flight in spatialTransitions { presentation.spatial.play(flight, declared: nil) }
+            for id in debugDepthViewports { presentation.spatial.debugDepth[id] = true }
             for region in scene.effectiveScrollRegions {
                 guard let offset = scrollOffsets[region.id] else { continue }
                 let clamped = region.clamp(offset)
@@ -926,6 +1165,7 @@ private extension RenderScene {
     /// False for flat scenes: every primitive maps 1:1 to the view (the v0.6 fast path).
     var hasCoordinateSpaces: Bool {
         !scrollRegions.isEmpty || !transformRegions.isEmpty || scrollViewport.height > 0 || scrollContentHeight > 0
+            || has3D
     }
 
     var animatedPrimitiveCount: Int {

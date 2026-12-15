@@ -69,7 +69,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SwiftalMetalTests",
-            dependencies: ["SwiftalCore", "SwiftalMetal"]
+            dependencies: ["SwiftalCore", "SwiftalMetal", "SwiftalDSL"]
         ),
         .testTarget(
             name: "SwiftalTests",

@@ -108,6 +108,23 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     public nonisolated func setTransform(_ transform: GroupTransform, forGroup id: String) {
         renderer.setTransform(transform, forGroup: id)
     }
+    public nonisolated func setCamera3D(_ camera: Camera3D, forViewport id: String) {
+        renderer.setCamera3D(camera, forViewport: id)
+    }
+    public nonisolated func playCameraTransition(_ transition: CameraTransition,
+                                                 completion: (@MainActor @Sendable () -> Void)?) {
+        renderer.playCameraTransition(transition, completion: completion)
+    }
+    public nonisolated func setSpatialTransform(_ transform: Transform3D, forLayer id: String) {
+        renderer.setSpatialTransform(transform, forLayer: id)
+    }
+    public nonisolated func playSpatialTransition(_ transition: SpatialTransition,
+                                                  completion: (@MainActor @Sendable () -> Void)?) {
+        renderer.playSpatialTransition(transition, completion: completion)
+    }
+    public nonisolated func setDebugDepthBuffer(_ enabled: Bool, forViewport id: String) {
+        renderer.setDebugDepthBuffer(enabled, forViewport: id)
+    }
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         if let window {
@@ -333,7 +350,9 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
         guard let scene = renderer.submittedScene else { return [] }
         let viewFrame = convert(bounds, to: nil)
         let screenFrame = window?.convertToScreen(viewFrame) ?? viewFrame
-        return scene.accessibilityNodes.map { node in
+        // Recessed `Surface3D` layers with an accessibility summary collapse to that single element.
+        let nodes = scene.has3D ? scene.accessibleNodes(spaces: renderer.currentSpaces()) : scene.accessibilityNodes
+        return nodes.map { node in
             let element = PanelElement(node: node, renderer: renderer, screenFrame: screenFrame)
             element.setAccessibilityElement(true)
             element.setAccessibilityParent(self)

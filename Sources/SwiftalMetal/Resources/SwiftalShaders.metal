@@ -11,12 +11,20 @@ static_assert(sizeof(Instance) == 128, "Instance stride must stay 128 bytes");
 uint kindOf(Instance s) { return s.info.x & 0xFFu; }
 uint spaceOf(Instance s) { return s.info.x >> 16; }
 // Per-frame content -> view mapping of every scroll / transform group (index 0 = the view).
+// `layer` 0 is the flat 2D projection; k > 0 projects the flat point through SpatialLayer k - 1.
 struct Space {
-    float4 clip;      // visible region in view points
+    float4 clip;      // visible region in view points (flat, pre-projection, on 3D layers)
     float2 translate;
-    float scale, pad;
+    float scale;
+    uint layer;
 };
 static_assert(sizeof(Space) == 32, "Space stride must match SpaceGPU");
+// One Surface3D / Viewport3D plane: flat view point (x, y, 0, 1) -> clip space of the whole view.
+struct SpatialLayer {
+    float4x4 mvp;
+    float4 params; // opacity, projected points per flat point, depth brightness, flags (bit 0: depth tested)
+};
+static_assert(sizeof(SpatialLayer) == 80, "SpatialLayer stride must match SpatialLayerGPU");
 struct Uniforms {
     float2 viewport;
     float pixel, flash;
@@ -25,6 +33,7 @@ struct Uniforms {
     float4 beam;
     float2 raster;
     float clock;
+    float flatDepth; // 0 in 2D scenes; 1 (far plane, behind opaque meshes) when a depth pass is active
 };
 static_assert(sizeof(Uniforms) == 64, "Uniforms stride must stay 64 bytes");
 struct Presentation {
@@ -85,6 +94,36 @@ float4 project(float2 p, Uniforms u) {
     float2 ndc = p / u.viewport * float2(2,-2) + float2(-1,1);
     return float4(ndc * u.scale, 0, 1);
 }
+// Flat spaces keep the exact 2D projection (z = 0 without a depth pass). Spaces on a 3D layer project
+// their flat point through the layer; an invisible layer collapses every vertex outside the clip volume.
+float4 place(float2 view, Space sp, Uniforms u, constant SpatialLayer *layers) {
+    if (sp.layer == 0) {
+        float4 p = project(view, u);
+        p.z = u.flatDepth;
+        return p;
+    }
+    SpatialLayer layer = layers[sp.layer - 1];
+    if (layer.params.x <= .001f) return float4(0, 0, -2, 1);
+    float4 clip = layer.mvp * float4(view, 0, 1);
+    clip.xy *= u.scale;
+    return clip;
+}
+// One device pixel in content units for anti-aliasing, the layer opacity (`fade`, scales the premultiplied
+// color) and its depth brightness (`shade`, RGB only). 3D layers use screen-space derivatives
+// (perspective-correct); flat spaces keep the exact per-instance value and `fade == shade == 1`.
+float spatialPixel(float px, float2 dx, float2 dy, uint space, constant Space *spaces,
+                   constant SpatialLayer *layers, thread float &fade, thread float &shade) {
+    fade = 1;
+    shade = 1;
+    if (space == 0) return px;
+    uint layer = spaces[space].layer;
+    if (layer == 0) return px;
+    fade = saturate(layers[layer - 1].params.x);
+    shade = saturate(layers[layer - 1].params.z);
+    return max(max(length(dx), length(dy)), 1e-6f);
+}
+// Depth dimming darkens RGB only, so a recessed stratum never washes out its coverage.
+float4 dim(float4 c, float shade) { return float4(c.rgb * shade, c.a); }
 float4 phosphor(float4 color, Uniforms u) {
     color.rgb = min(color.rgb * u.brightness + u.flash * color.a, float3(color.a));
     return color * u.alpha;
@@ -102,12 +141,14 @@ float4 contentClip(float4 clip, Space sp) {
 }
 vertex Vertex shapeVertex(uint v [[vertex_id]], uint i [[instance_id]],
                    device const Instance *items [[buffer(0)]], constant Uniforms &base [[buffer(1)]],
-                   constant Presentation &a [[buffer(3)]], constant Space *spaces [[buffer(4)]]) {
+                   constant Presentation &a [[buffer(3)]], constant Space *spaces [[buffer(4)]],
+                   constant SpatialLayer *layers [[buffer(5)]]) {
     Uniforms u = envelope(base,a);
     Instance s = items[i];
     Space sp = spaces[spaceOf(s)];
     uint kind = kindOf(s);
     float px = u.pixel / sp.scale;
+    if (sp.layer != 0) px /= max(layers[sp.layer - 1].params.y, 1e-3f);
     float2 lo = s.frame.xy, hi = lo + s.frame.zw;
     float4 seg = s.params;
     float pad = px + 3 * max(0.f,s.style.z);
@@ -123,7 +164,7 @@ vertex Vertex shapeVertex(uint v [[vertex_id]], uint i [[instance_id]],
     if (kind == 6 || kind == 7) pad = 0;
     else if (s.info.y >= 7) pad += 2; // Jittered outlines and bloom tails reach past the frame.
     float2 p = mix(lo-pad,hi+pad,corner(v));
-    return {project(p * sp.scale + sp.translate,u),p,seg,i,px};
+    return {place(p * sp.scale + sp.translate,sp,u,layers),p,seg,i,px};
 }
 float segment(float2 p, float2 a, float2 b) {
     float2 ab = b-a;
@@ -503,19 +544,13 @@ float4 shade(Instance s, float2 p, float2 size) {
     float extent = max(dot(abs(dir), size), 1e-4f);
     return mix(s.fill, s.motion, saturate(dot(p, dir) / extent * .5f + .5f));
 }
-fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
-                      constant Uniforms &base [[buffer(2)]],
-                      constant Presentation &anim [[buffer(3)]], constant Space *spaces [[buffer(4)]]) {
-    Uniforms u = envelope(base,anim);
-    Instance s = items[in.index];
-    if (clipped(in,s,spaces)) discard_fragment();
+float4 shapeColor(Vertex in, Instance s, float px, Uniforms u, constant Presentation &anim) {
     float2 size = s.frame.zw*.5f, p = in.point-s.frame.xy-size;
     float2 q = abs(p)-size;
     float radius = min(size.x,size.y);
     float r = clamp(s.style.x,0.f,max(radius,0.f)), stroke = max(0.f,s.style.y);
     float d = box(q+r)-r;
     float4 color = shade(s,p,size), b = s.border, a = s.params;
-    float px = in.pixel;
     if (s.info.y >= 7) return vfx(s, p, size, u, anim.state.x, px);
     uint kind = kindOf(s);
     if (kind == 8) {
@@ -574,6 +609,19 @@ fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buf
     float4 light = stroke > 0 && b.a > 0 ? b : color;
     return phosphor((body + premul(light)*halo(d,s.style.z)*(1-outer))*saturate(s.style.w), u);
 }
+fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
+                      constant Uniforms &base [[buffer(2)]],
+                      constant Presentation &anim [[buffer(3)]], constant Space *spaces [[buffer(4)]],
+                      constant SpatialLayer *layers [[buffer(5)]]) {
+    // Derivatives before any discard: helper lanes of a quad must still be alive.
+    float2 dx = dfdx(in.point), dy = dfdy(in.point);
+    Uniforms u = envelope(base,anim);
+    Instance s = items[in.index];
+    float fade, shade;
+    float px = spatialPixel(in.pixel, dx, dy, spaceOf(s), spaces, layers, fade, shade);
+    if (clipped(in,s,spaces)) discard_fragment();
+    return dim(shapeColor(in, s, px, u, anim) * fade, shade);
+}
 
 struct Glyph { float4 frame, clip, color, uv; uint scrollGroup; };
 static_assert(sizeof(Glyph) == 80, "Glyph stride must match GlyphQuad");
@@ -584,12 +632,18 @@ struct GlyphVertex {
 };
 vertex GlyphVertex glyphVertex(uint v [[vertex_id]], uint i [[instance_id]],
                                device const Glyph *items [[buffer(0)]], constant Uniforms &base [[buffer(1)]],
-                   constant Presentation &a [[buffer(3)]], constant Space *spaces [[buffer(4)]]) {
+                   constant Presentation &a [[buffer(3)]], constant Space *spaces [[buffer(4)]],
+                   constant SpatialLayer *layers [[buffer(5)]]) {
     Uniforms u = envelope(base,a);
     Glyph g = items[i];
     Space sp = spaces[g.scrollGroup];
     float2 point = g.frame.xy+corner(v)*g.frame.zw;
-    return {project(point * sp.scale + sp.translate,u),point,g.uv.xy+corner(v)*g.uv.zw,contentClip(g.clip,sp),g.color};
+    float4 color = g.color;
+    if (sp.layer != 0) {
+        color.a *= saturate(layers[sp.layer - 1].params.x);
+        color.rgb *= saturate(layers[sp.layer - 1].params.z);
+    }
+    return {place(point * sp.scale + sp.translate,sp,u,layers),point,g.uv.xy+corner(v)*g.uv.zw,contentClip(g.clip,sp),color};
 }
 fragment float4 ink(GlyphVertex in [[stage_in]], texture2d<float> atlas [[texture(0)]],
                     constant Uniforms &base [[buffer(2)]],
@@ -603,9 +657,13 @@ fragment float4 ink(GlyphVertex in [[stage_in]], texture2d<float> atlas [[textur
 fragment float4 wave(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
                      device const float *values [[buffer(1)]],
                      constant Uniforms &base [[buffer(2)]],
-                      constant Presentation &anim [[buffer(3)]], constant Space *spaces [[buffer(4)]]) {
+                      constant Presentation &anim [[buffer(3)]], constant Space *spaces [[buffer(4)]],
+                      constant SpatialLayer *layers [[buffer(5)]]) {
+    float2 gx = dfdx(in.point), gy = dfdy(in.point);
     Uniforms u = envelope(base,anim);
     Instance s = items[in.index];
+    float fade, shade;
+    float px = spatialPixel(in.pixel, gx, gy, spaceOf(s), spaces, layers, fade, shade);
     if (clipped(in,s,spaces)) discard_fragment();
     float2 p = in.point-s.frame.xy;
     int last = int(s.info.z)-1;
@@ -615,7 +673,7 @@ fragment float4 wave(Vertex in [[stage_in]], device const Instance *items [[buff
     int i = min(int(x),last-1);
     float y = height*(1-mix(samples[i],samples[i+1],x-i));
     float width = max(0.f,s.params.x)*.5f;
-    float reach = width+3*s.style.z+in.pixel;
+    float reach = width+3*s.style.z+px;
     float d = INFINITY;
     // Adjacent steep segments can be closer than the one directly under this pixel.
     int stop = min(last-1,int((p.x+reach)/dx));
@@ -625,25 +683,28 @@ fragment float4 wave(Vertex in [[stage_in]], device const Instance *items [[buff
         d = min(d,segment(p,a,b));
     }
     d -= width;
-    float area = coverage(y-p.y,in.pixel)*saturate(s.params.y)*(1-p.y/height);
-    float stroke = coverage(d,in.pixel);
+    float area = coverage(y-p.y,px)*saturate(s.params.y)*(1-p.y/height);
+    float stroke = coverage(d,px);
     float alpha = mix(max(area,halo(d,s.style.z)),1.f,stroke);
-    return phosphor(premul(s.fill)*alpha*saturate(s.style.w), u);
+    return dim(phosphor(premul(s.fill)*alpha*saturate(s.style.w), u) * fade, shade);
 }
 
 // RGBA (premultiplied) texture quad with rounded corners, optional border, tint and fit / fill modes.
 fragment float4 image(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
                       texture2d<float> tex [[texture(0)]],
                       constant Uniforms &base [[buffer(2)]],
-                      constant Presentation &anim [[buffer(3)]], constant Space *spaces [[buffer(4)]]) {
+                      constant Presentation &anim [[buffer(3)]], constant Space *spaces [[buffer(4)]],
+                      constant SpatialLayer *layers [[buffer(5)]]) {
+    float2 dx = dfdx(in.point), dy = dfdy(in.point);
     Uniforms u = envelope(base,anim);
     Instance s = items[in.index];
+    float fade, shade;
+    float px = spatialPixel(in.pixel, dx, dy, spaceOf(s), spaces, layers, fade, shade);
     if (clipped(in,s,spaces)) discard_fragment();
     float2 size = s.frame.zw*.5f, p = in.point-s.frame.xy-size;
     float2 q = abs(p)-size;
     float r = clamp(s.style.x,0.f,max(min(size.x,size.y),0.f));
     float d = box(q+r)-r;
-    float px = in.pixel;
     float outer = coverage(d,px);
     if (outer <= 0) discard_fragment();
     float2 local = (in.point-s.frame.xy)/max(s.frame.zw,float2(1e-4f));
@@ -666,5 +727,124 @@ fragment float4 image(Vertex in [[stage_in]], device const Instance *items [[buf
     float stroke = max(0.f,s.style.y);
     float inner = coverage(d+stroke,px);
     float4 body = texel*premul(s.fill)*inner + premul(s.border)*(outer-inner);
-    return phosphor(body*saturate(s.style.w), u);
+    return dim(phosphor(body*saturate(s.style.w), u) * fade, shade);
+}
+
+// MARK: - 3D meshes (Pass 1: opaque, depth write) and 3D lines (Pass 2: depth-tested, no write)
+
+struct Vertex3D {
+    float4 positionEmissive; // xyz position, w emissive
+    float4 normal;           // xyz normal
+    float4 color;
+};
+static_assert(sizeof(Vertex3D) == 48, "Vertex3D stride must match the Swift Vertex3D");
+struct Line3DVertex {
+    float4 position; // xyz position, w stroke width in points (0 = 1.5)
+    float4 color;
+};
+static_assert(sizeof(Line3DVertex) == 32, "Line3DVertex stride must match the Swift Line3DVertex");
+struct MeshUniforms {
+    float4x4 mvp;   // mesh vertex -> clip space of the whole view
+    float4x4 model; // mesh vertex -> viewport world (lighting)
+    float4 eye;     // xyz: (parallax-shifted) camera position in the viewport world, w: depth brightness
+    float4 params;  // debug depth, near, far, opacity
+};
+static_assert(sizeof(MeshUniforms) == 160, "MeshUniforms stride must match the Swift MeshUniforms");
+struct MeshVertex {
+    float4 position [[position]];
+    float3 world;
+    float3 normal;
+    float4 color;
+    float emissive;
+    float depth;
+};
+vertex MeshVertex mesh3DVertex(uint v [[vertex_id]], device const Vertex3D *vertices [[buffer(0)]],
+                               constant Uniforms &base [[buffer(1)]], constant Presentation &a [[buffer(3)]],
+                               constant MeshUniforms &m [[buffer(6)]]) {
+    Uniforms u = envelope(base, a);
+    Vertex3D vx = vertices[v];
+    float4 local = float4(vx.positionEmissive.xyz, 1);
+    float4 clip = m.mvp * local;
+    float depth = clip.w;
+    clip.xy *= u.scale;
+    return {clip, (m.model * local).xyz, (m.model * float4(vx.normal.xyz, 0)).xyz, vx.color,
+            vx.positionEmissive.w, depth};
+}
+fragment float4 mesh3DFragment(MeshVertex in [[stage_in]], constant Uniforms &base [[buffer(2)]],
+                               constant Presentation &a [[buffer(3)]], constant MeshUniforms &m [[buffer(6)]]) {
+    Uniforms u = envelope(base, a);
+    float3 n = length_squared(in.normal) > 1e-12f ? normalize(in.normal) : float3(0, 0, 1);
+    float3 view = normalize(m.eye.xyz - in.world);
+    if (dot(n, view) < 0) n = -n; // Two-sided: no winding convention required.
+    float3 rgb;
+    if (m.params.x > 0) {
+        // Debug depth: near = bright cyan, far = deep violet.
+        float t = saturate((in.depth - m.params.y) / max(m.params.z - m.params.y, 1e-3f));
+        t = pow(t, .35f);
+        rgb = mix(float3(.21f, .96f, 1), float3(.08f, .02f, .2f), t);
+    } else {
+        // World is Y-down / Z-toward-viewer: the key light comes from the upper left, in front.
+        float3 key = normalize(float3(-.45f, -.75f, .55f));
+        float3 fill = normalize(float3(.65f, .3f, .4f));
+        float3 albedo = in.color.rgb;
+        float diffuse = .2f + .66f * max(dot(n, key), 0.f) + .24f * max(dot(n, fill), 0.f);
+        float specular = pow(max(dot(n, normalize(key + view)), 0.f), 48.f) * .5f;
+        float fresnel = pow(1 - saturate(dot(n, view)), 3.f);
+        rgb = albedo * diffuse + specular + float3(.21f, .96f, 1) * fresnel * .55f;
+        rgb = mix(rgb, albedo * 1.35f + .12f, saturate(in.emissive));
+    }
+    rgb = rgb * saturate(m.eye.w) * u.brightness + u.flash;
+    return float4(saturate(rgb), 1) * u.alpha;
+}
+
+struct LineVertex {
+    float4 position [[position]];
+    float4 color;
+    // Screen-space offsets interpolate linearly on screen (the quad is built in screen space).
+    float across [[center_no_perspective]]; // signed distance from the centerline in points
+    float along [[center_no_perspective]];  // distance from the start point along the segment in points
+    float halfWidth [[flat]];
+    float length [[flat]];                  // projected segment length in points
+};
+vertex LineVertex line3DVertex(uint v [[vertex_id]], uint i [[instance_id]],
+                               device const Line3DVertex *points [[buffer(0)]],
+                               constant Uniforms &base [[buffer(1)]], constant Presentation &a [[buffer(3)]],
+                               constant MeshUniforms &m [[buffer(6)]]) {
+    Uniforms u = envelope(base, a);
+    Line3DVertex pa = points[2 * i], pb = points[2 * i + 1];
+    float4 ca = m.mvp * float4(pa.position.xyz, 1), cb = m.mvp * float4(pb.position.xyz, 1);
+    const float nearW = 1e-3f;
+    if (ca.w < nearW && cb.w < nearW) return {float4(0, 0, -2, 1), 0, 0, 0, 0, 0};
+    // Clip the segment against the camera plane before the perspective divide.
+    if (ca.w < nearW) ca = mix(ca, cb, (nearW - ca.w) / (cb.w - ca.w));
+    if (cb.w < nearW) cb = mix(cb, ca, (nearW - cb.w) / (ca.w - cb.w));
+    ca.xy *= u.scale;
+    cb.xy *= u.scale;
+    float2 halfView = u.viewport * .5f;
+    float2 sa = ca.xy / ca.w * halfView, sb = cb.xy / cb.w * halfView;
+    float2 dir = sb - sa;
+    float span = length(dir);
+    dir = span > 1e-6f ? dir / span : float2(1, 0);
+    float2 normal = float2(-dir.y, dir.x);
+    float width = pa.position.w > 0 ? pa.position.w : 1.5f;
+    float reach = width * .5f + 4.f + u.pixel; // core + glow tail
+    float2 c = corner(v);
+    float side = c.y * 2 - 1;
+    float4 clip = c.x > 0 ? cb : ca;
+    float2 offset = normal * side * reach + dir * (c.x > 0 ? reach : -reach);
+    clip.xy += offset / halfView * clip.w;
+    return {clip, c.x > 0 ? pb.color : pa.color, side * reach, c.x > 0 ? span + reach : -reach, width * .5f, span};
+}
+fragment float4 line3DFragment(LineVertex in [[stage_in]], constant Uniforms &base [[buffer(2)]],
+                               constant Presentation &a [[buffer(3)]], constant MeshUniforms &m [[buffer(6)]]) {
+    Uniforms u = envelope(base, a);
+    // Capsule distance: round caps end the core and glow at the endpoints (no overshoot at polyline corners).
+    float beyond = max(max(-in.along, in.along - in.length), 0.f);
+    float d = length(float2(beyond, in.across)) - in.halfWidth;
+    float core = coverage(d, u.pixel);
+    float glow = exp(-max(d, 0.f) / 1.8f) * .55f;
+    float4 c = in.color;
+    float3 light = (c.rgb * c.a * (core + glow * (1 - core)) + float3(.35f) * core * c.a) * saturate(m.eye.w);
+    float alpha = c.a * max(core, glow * .5f);
+    return float4(light * u.brightness + u.flash * alpha, alpha) * (u.alpha * saturate(m.params.w));
 }

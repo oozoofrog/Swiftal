@@ -127,11 +127,13 @@ public final class SwiftalMetalContext: @unchecked Sendable {
                 total.glyphBufferBytes += local.glyphBufferBytes
                 total.streamBufferBytes += local.streamBufferBytes
                 total.intermediateTextureBytes += local.intermediateTextureBytes
+                total.depthTextureBytes += local.depthTextureBytes
+                total.meshBufferBytes += local.meshBufferBytes
             }
             return total
         }
-        // The image pipeline compiles on first use.
-        total.pipelineCount = 5 + (shaders.image.isLoaded ? 1 : 0)
+        // The image and 3D pipelines compile on first use.
+        total.pipelineCount = 5 + (shaders.image.isLoaded ? 1 : 0) + shaders.spatialPipelineCount
         total.usedPrecompiledLibrary = shaders.usedPrecompiledLibrary
         text.withLockUnchecked { storage in
             func count(_ page: GlyphPage?) {

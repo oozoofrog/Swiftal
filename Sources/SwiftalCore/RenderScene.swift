@@ -27,7 +27,7 @@ public enum PrimitiveKind: UInt32, Equatable, Hashable, Sendable {
 /// Flat POD-friendly render primitive emitted by SwiftalDSL's background layout pass
 /// and uploaded directly to a triple-buffered Metal instance buffer.
 public struct RenderPrimitive: Equatable, Sendable {
-    // v0.7 fields sit in former padding (after `kind` and `streamID`), so the struct stays 208 bytes:
+    // v0.7 fields sit in former padding (after `kind` and `streamID`), so the struct stays 240 bytes:
     // 10k-node scenes copy every primitive through layout, emit and upload.
     public var frame: Rect2D
     public var kind: PrimitiveKind
@@ -52,6 +52,10 @@ public struct RenderPrimitive: Equatable, Sendable {
     package var gradientEndRGBA: UInt32
     public var nodeID: UInt64
     public var scrollGroup: UInt32
+    /// Paint segment (sits in the padding before `effect`): bumped around every `Surface3D`, so a surface's
+    /// shapes and text composite together instead of all text of one z index painting over later surfaces.
+    /// Always 0 in 2D scenes.
+    package var paintSegment: UInt32 = 0
     public var effect: GPUEffectDescriptor?
     public var motion: PrimitiveMotion
     package static let gradientBit: UInt8 = 0x80
@@ -134,6 +138,8 @@ public struct RenderPrimitive: Equatable, Sendable {
 
 public struct TextRun: Equatable, Sendable {
     public var scrollGroup: UInt32
+    /// See `RenderPrimitive.paintSegment`.
+    package var paintSegment: UInt32 = 0
     public var lineLimit: Int?
     public var truncationMode: TextTruncationMode
     public var text: String
@@ -215,6 +221,12 @@ public struct RenderScene: Equatable, Sendable {
     public var transformRegions: [TransformRegionInfo]
     /// Editable `TextField` / `TextArea` regions.
     public var textInputRegions: [TextInputRegion]
+    /// Every `Viewport3D` (and implicit viewport of a standalone `Surface3D` / `Scene3D`) in emission order.
+    public var viewports3D: [Viewport3DInfo]
+    /// Every `Surface3D` in emission order (group ids ascending).
+    public var spatialLayers: [SpatialLayerInfo]
+    /// Opaque meshes and 3D lines of every `Scene3D`.
+    public var meshes3D: [Mesh3DInstance]
 
     public init(
         viewport: Size2D = .zero,
@@ -230,8 +242,14 @@ public struct RenderScene: Equatable, Sendable {
         scrollContentHeight: Float = 0,
         scrollRegions: [ScrollRegionInfo] = [],
         transformRegions: [TransformRegionInfo] = [],
-        textInputRegions: [TextInputRegion] = []
+        textInputRegions: [TextInputRegion] = [],
+        viewports3D: [Viewport3DInfo] = [],
+        spatialLayers: [SpatialLayerInfo] = [],
+        meshes3D: [Mesh3DInstance] = []
     ) {
+        self.viewports3D = viewports3D
+        self.spatialLayers = spatialLayers
+        self.meshes3D = meshes3D
         self.scrollRegions = scrollRegions
         self.transformRegions = transformRegions
         self.textInputRegions = textInputRegions
@@ -247,6 +265,9 @@ public struct RenderScene: Equatable, Sendable {
         self.revision = revision
         self.layoutDurationUs = layoutDurationUs
     }
+
+    /// True when the scene contains a `Viewport3D` (depth pass, mesh pass and projected layers).
+    public var has3D: Bool { !viewports3D.isEmpty }
 
     /// Vertical overflow of the primary scroll region (legacy single-ScrollView API).
     public var scrollOverflow: Float { max(0, scrollContentHeight - scrollViewport.height) }
@@ -273,6 +294,16 @@ public protocol SwiftalSceneConsumer: AnyObject, Sendable {
     func setScrollOffset(_ offset: Point2D, forRegion id: String)
     /// Pan / zoom of the transform group with `TransformRegionInfo.id == id` (zero layout passes).
     func setTransform(_ transform: GroupTransform, forGroup id: String)
+    /// Replaces the camera of `Viewport3D(id:)` (zero layout passes, no scene rebuild).
+    func setCamera3D(_ camera: Camera3D, forViewport id: String)
+    /// Flies the camera of `transition.viewportID` on the GPU timeline (zero layout passes).
+    func playCameraTransition(_ transition: CameraTransition, completion: (@MainActor @Sendable () -> Void)?)
+    /// Places `Surface3D(id:)` / `Scene3D(id:)` (zero layout passes, no scene rebuild).
+    func setSpatialTransform(_ transform: Transform3D, forLayer id: String)
+    /// Flies `Surface3D(id:)` / `Scene3D(id:)` on the GPU timeline (zero layout passes).
+    func playSpatialTransition(_ transition: SpatialTransition, completion: (@MainActor @Sendable () -> Void)?)
+    /// Shades the meshes of `Viewport3D(id:)` by depth.
+    func setDebugDepthBuffer(_ enabled: Bool, forViewport id: String)
 }
 
 /// Per-frame transform and phosphor intensity for the rendered content.
@@ -388,4 +419,38 @@ extension SwiftalSceneConsumer {
     public func setFocus(id: String?) {}
     public func setScrollOffset(_ offset: Point2D, forRegion id: String) {}
     public func setTransform(_ transform: GroupTransform, forGroup id: String) {}
+    public func setCamera3D(_ camera: Camera3D, forViewport id: String) {}
+    public func setSpatialTransform(_ transform: Transform3D, forLayer id: String) {}
+    public func setDebugDepthBuffer(_ enabled: Bool, forViewport id: String) {}
+
+    public func playCameraTransition(_ transition: CameraTransition,
+                                     completion: (@MainActor @Sendable () -> Void)?) {
+        setCamera3D(transition.to, forViewport: transition.viewportID)
+        scheduleSpatialCompletion(completion, end: transition.timeline.end)
+    }
+
+    public func playSpatialTransition(_ transition: SpatialTransition,
+                                      completion: (@MainActor @Sendable () -> Void)?) {
+        setSpatialTransform(transition.to, forLayer: transition.id)
+        scheduleSpatialCompletion(completion, end: transition.timeline.end)
+    }
+
+    public func playCameraTransition(_ transition: CameraTransition) {
+        playCameraTransition(transition, completion: nil)
+    }
+
+    public func playSpatialTransition(_ transition: SpatialTransition) {
+        playSpatialTransition(transition, completion: nil)
+    }
+}
+
+/// Runs `completion` on the main queue once `end` (`GPUMotionClock` time) has passed.
+package func scheduleSpatialCompletion(_ completion: (@MainActor @Sendable () -> Void)?, end: Double,
+                                       isCurrent: (@Sendable () -> Bool)? = nil) {
+    guard let completion, end.isFinite else { return }
+    let delay = max(0, end - GPUMotionClock.now())
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+        guard isCurrent?() ?? true else { return }
+        completion()
+    }
 }

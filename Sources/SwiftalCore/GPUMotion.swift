@@ -297,3 +297,147 @@ public struct ScrollTransition: Sendable, Hashable {
         from + (to - from) * timeline.progress(at: time)
     }
 }
+
+/// GPU-interpolated flight of one `Surface3D` (or `Scene3D`) between two placements. The renderer and
+/// the engine's hit-testing evaluate the same CPU timeline, so neither needs a layout pass.
+/// A zero-duration timeline snaps to `to` immediately (Reduce Motion).
+public struct SpatialTransition: Sendable, Hashable, Codable {
+    public var id: String
+    public var from, to: Transform3D
+    public var timeline: GPUTimeline
+
+    public init(id: String, from: Transform3D, to: Transform3D, timeline: GPUTimeline) {
+        self.id = id
+        self.from = from
+        self.to = to
+        self.timeline = timeline
+    }
+
+    public func transform(at time: Double) -> Transform3D {
+        from.interpolated(to: to, t: timeline.progress(at: time))
+    }
+
+    package func isRunning(at time: Double) -> Bool { timeline.end > time }
+}
+
+/// Camera flight of one `Viewport3D`. A zero-duration timeline snaps to `to` immediately (Reduce Motion).
+public struct CameraTransition: Sendable, Hashable, Codable {
+    public var viewportID: String
+    public var from, to: Camera3D
+    public var timeline: GPUTimeline
+
+    public init(viewportID: String, from: Camera3D, to: Camera3D, timeline: GPUTimeline) {
+        self.viewportID = viewportID
+        self.from = from
+        self.to = to
+        self.timeline = timeline
+    }
+
+    public func camera(at time: Double) -> Camera3D {
+        from.interpolated(to: to, t: timeline.progress(at: time))
+    }
+
+    package func isRunning(at time: Double) -> Bool { timeline.end > time }
+}
+
+/// Runtime 3D state (camera / layer overrides and their transitions) shared by the engine and the renderer.
+/// An override set against a declared value is dropped when a relayout changes that declared value.
+package struct SpatialPresentation: Sendable, Equatable {
+    package struct Override<Value: Sendable & Equatable>: Sendable, Equatable {
+        package var value: Value
+        package var declared: Value?
+    }
+
+    package var cameras = [String: Override<Camera3D>]()
+    package var cameraTransitions = [String: CameraTransition]()
+    package var transforms = [String: Override<Transform3D>]()
+    package var transforms3DTransitions = [String: SpatialTransition]()
+    package var debugDepth = [String: Bool]()
+
+    package init() {}
+
+    package var isEmpty: Bool {
+        cameras.isEmpty && cameraTransitions.isEmpty && transforms.isEmpty && transforms3DTransitions.isEmpty
+            && debugDepth.isEmpty
+    }
+
+    package func camera(id: String, declared: Camera3D, at time: Double) -> Camera3D {
+        if let flight = cameraTransitions[id], flight.isRunning(at: time) { return flight.camera(at: time) }
+        if let o = cameras[id], o.declared == nil || o.declared == declared { return o.value }
+        return declared
+    }
+
+    package func transform(id: String, declared: Transform3D, at time: Double) -> Transform3D {
+        if let flight = transforms3DTransitions[id], flight.isRunning(at: time) { return flight.transform(at: time) }
+        if let o = transforms[id], o.declared == nil || o.declared == declared { return o.value }
+        return declared
+    }
+
+    package func isAnimating(at time: Double) -> Bool {
+        cameraTransitions.values.contains { $0.isRunning(at: time) }
+            || transforms3DTransitions.values.contains { $0.isRunning(at: time) }
+    }
+
+    package mutating func setCamera(_ camera: Camera3D, id: String, declared: Camera3D?) {
+        cameraTransitions[id] = nil
+        cameras[id] = Override(value: camera, declared: declared)
+    }
+
+    package mutating func play(_ flight: CameraTransition, declared: Camera3D?) {
+        cameraTransitions[flight.viewportID] = flight
+        cameras[flight.viewportID] = Override(value: flight.to, declared: declared)
+    }
+
+    package mutating func setTransform(_ transform: Transform3D, id: String, declared: Transform3D?) {
+        transforms3DTransitions[id] = nil
+        transforms[id] = Override(value: transform, declared: declared)
+    }
+
+    package mutating func play(_ flight: SpatialTransition, declared: Transform3D?) {
+        transforms3DTransitions[flight.id] = flight
+        transforms[flight.id] = Override(value: flight.to, declared: declared)
+    }
+
+    /// Adopts / invalidates overrides against a freshly laid-out scene and drops finished flights.
+    package mutating func reconcile(with scene: RenderScene, at time: Double) {
+        for vp in scene.viewports3D {
+            guard var o = cameras[vp.id] else { continue }
+            if o.declared == nil {
+                o.declared = vp.camera
+                cameras[vp.id] = o
+            } else if o.declared != vp.camera {
+                cameras[vp.id] = nil
+                cameraTransitions[vp.id] = nil
+            }
+        }
+        func adopt(_ id: String, _ declared: Transform3D) {
+            guard var o = transforms[id] else { return }
+            if o.declared == nil {
+                o.declared = declared
+                transforms[id] = o
+            } else if o.declared != declared {
+                transforms[id] = nil
+                transforms3DTransitions[id] = nil
+            }
+        }
+        for layer in scene.spatialLayers { adopt(layer.id, layer.declared) }
+        for mesh in scene.meshes3D { adopt(mesh.id, mesh.transform) }
+        cameraTransitions = cameraTransitions.filter { $0.value.isRunning(at: time) }
+        transforms3DTransitions = transforms3DTransitions.filter { $0.value.isRunning(at: time) }
+    }
+
+    /// Resolves every coordinate space of `scene` at `time` with these overrides applied.
+    package func spaces(for scene: RenderScene, at time: Double, scrollOffset: (ScrollRegionInfo) -> Point2D,
+                        transform: (TransformRegionInfo) -> GroupTransform) -> [SpaceTransform] {
+        scene.resolveSpaces(scrollOffset: scrollOffset, transform: transform,
+                            spatial: { id, declared in self.transform(id: id, declared: declared, at: time) },
+                            camera: { self.camera(id: $0.id, declared: $0.camera, at: time) })
+    }
+
+    package func meshes(for scene: RenderScene, spaces: [SpaceTransform], at time: Double) -> [ResolvedMesh3D] {
+        scene.resolveMeshes(spaces: spaces,
+                            spatial: { id, declared in self.transform(id: id, declared: declared, at: time) },
+                            camera: { self.camera(id: $0.id, declared: $0.camera, at: time) },
+                            debugDepth: { debugDepth[$0] })
+    }
+}

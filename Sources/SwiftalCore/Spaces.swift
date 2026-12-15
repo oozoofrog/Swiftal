@@ -1,5 +1,6 @@
 import Foundation
 import os
+import simd
 
 /// Scrollable axes of a `ScrollView`.
 public struct ScrollAxis: OptionSet, Sendable, Hashable {
@@ -92,41 +93,173 @@ public struct TransformRegionInfo: Equatable, Sendable {
     }
 }
 
+/// Projective placement of a coordinate space that lives on a `Surface3D` / `Viewport3D` plane.
+///
+/// "Flat" points are the space's 2D view coordinates before projection (`content * scale + translation`).
+/// `mvp` maps a flat point `(x, y, 0, 1)` to the clip space of the whole view; `invHomography` maps a view
+/// point `(x, y, 1)` back to the flat plane, with a third component of `1 / w` (`<= 0` behind the camera).
+public struct SpaceProjection: Equatable, Sendable {
+    public var mvp: simd_float4x4
+    public var invHomography: simd_float3x3
+    /// Size of the whole view the clip space covers.
+    public var viewport: Size2D
+    /// Accumulated layer opacity.
+    public var opacity: Float
+    /// Accumulated `Transform3D.depthBrightness` (RGB multiplier; `1` = undimmed).
+    public var brightness: Float
+    /// False when this layer or an enclosing one is non-interactive.
+    public var interactive: Bool
+    /// Clip-space `w` (view depth) of the layer center; smaller is closer.
+    public var depthOrder: Float
+    /// Projected screen points per flat point at the layer center (shrinks as a layer recedes).
+    public var minScale: Float
+    /// 1-based GPU layer slot shared by the layer and the scroll / transform spaces nested in it.
+    public var layerSlot: UInt32
+    /// Full-view NDC placement × projection × view of the owning viewport.
+    public var viewProjection: simd_float4x4
+    /// Accumulated layer model matrix in the viewport world.
+    public var model: simd_float4x4
+    /// Viewport origin in flat coordinates (world = flat − origin).
+    public var origin: SIMD2<Float>
+
+    /// Projects a flat point into view coordinates; nil when it is behind the camera.
+    public func project(flat p: Point2D) -> (point: Point2D, w: Float)? {
+        let c = mvp * SIMD4(p.x, p.y, 0, 1)
+        guard c.w > 1e-6 else { return nil }
+        return (Point2D(x: (c.x / c.w + 1) * 0.5 * viewport.width, y: (1 - c.y / c.w) * 0.5 * viewport.height), c.w)
+    }
+
+    /// Inverse homography: view point → flat point and its depth (`w`); nil behind the camera.
+    public func unproject(view p: Point2D) -> (flat: Point2D, w: Float)? {
+        let q = invHomography * SIMD3(p.x, p.y, 1)
+        guard q.z > 1e-5 else { return nil }
+        return (Point2D(x: q.x / q.z, y: q.y / q.z), 1 / q.z)
+    }
+
+    /// Bounding box of the projected corners of a flat rect; `.zero` when any corner is behind the camera.
+    public func bounds(flat r: Rect2D) -> Rect2D {
+        guard r.width > 0 || r.height > 0 else { return .zero }
+        var lo = SIMD2<Float>(repeating: .greatestFiniteMagnitude), hi = -lo
+        for corner in [Point2D(x: r.minX, y: r.minY), Point2D(x: r.maxX, y: r.minY),
+                       Point2D(x: r.minX, y: r.maxY), Point2D(x: r.maxX, y: r.maxY)] {
+            guard let p = project(flat: corner)?.point else { return .zero }
+            lo = simd_min(lo, SIMD2(p.x, p.y))
+            hi = simd_max(hi, SIMD2(p.x, p.y))
+        }
+        return Rect2D(x: lo.x, y: lo.y, width: hi.x - lo.x, height: hi.y - lo.y)
+    }
+
+    /// Builds the projection of `model` (viewport world) seen through `viewProjection`.
+    package init(viewProjection: simd_float4x4, model: simd_float4x4, origin: SIMD2<Float>, viewport: Size2D,
+                 opacity: Float, brightness: Float = 1, interactive: Bool, layerSlot: UInt32, center: Point2D) {
+        self.viewProjection = viewProjection
+        self.model = model
+        self.origin = origin
+        self.viewport = viewport
+        self.opacity = opacity
+        self.brightness = brightness
+        self.interactive = interactive
+        self.layerSlot = layerSlot
+        mvp = viewProjection * model * .translation(SIMD3(-origin.x, -origin.y, 0))
+        // Screen homogeneous = S * (clip.x, clip.y, clip.w) with clip taken from the z = 0 plane.
+        let m = mvp
+        let rows = simd_float3x3(columns: (SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.w),
+                                           SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.w),
+                                           SIMD3(m.columns.3.x, m.columns.3.y, m.columns.3.w)))
+        let w = viewport.width * 0.5, h = viewport.height * 0.5
+        let screen = simd_float3x3(columns: (SIMD3(w, 0, 0), SIMD3(0, -h, 0), SIMD3(w, h, 1)))
+        let homography = screen * rows
+        invHomography = abs(homography.determinant) > 1e-20 ? homography.inverse : simd_float3x3()
+        depthOrder = .greatestFiniteMagnitude
+        minScale = 0
+        let c = mvp * SIMD4(center.x, center.y, 0, 1)
+        guard c.w > 1e-6, let p = project(flat: center)?.point,
+              let px = project(flat: Point2D(x: center.x + 1, y: center.y))?.point,
+              let py = project(flat: Point2D(x: center.x, y: center.y + 1))?.point else { return }
+        depthOrder = c.w
+        minScale = min(hypot(px.x - p.x, px.y - p.y), hypot(py.x - p.x, py.y - p.y))
+    }
+}
+
 /// Resolved content → view mapping of one coordinate space: `view = content * scale + translation`,
-/// visible only inside `clip` (view coordinates).
+/// visible only inside `clip` (view coordinates). Spaces on a 3D plane additionally carry `projection`:
+/// `clip` then bounds the flat (pre-projection) coordinates and every view query goes through the plane.
 public struct SpaceTransform: Equatable, Sendable {
     public var scale: Float
     public var translation: Point2D
     public var clip: Rect2D
+    public var projection: SpaceProjection?
 
-    public init(scale: Float = 1, translation: Point2D = .zero, clip: Rect2D = .infinite) {
+    public init(scale: Float = 1, translation: Point2D = .zero, clip: Rect2D = .infinite,
+                projection: SpaceProjection? = nil) {
         self.scale = scale
         self.translation = translation
         self.clip = clip
+        self.projection = projection
     }
 
     public static let identity = SpaceTransform()
 
-    public func toView(_ p: Point2D) -> Point2D {
+    /// Content point → flat (pre-projection) point.
+    @inline(__always)
+    public func toFlat(_ p: Point2D) -> Point2D {
         Point2D(x: p.x * scale + translation.x, y: p.y * scale + translation.y)
     }
 
-    public func toContent(_ p: Point2D) -> Point2D {
-        Point2D(x: (p.x - translation.x) / scale, y: (p.y - translation.y) / scale)
-    }
-
-    public func toView(_ r: Rect2D) -> Rect2D {
-        let o = toView(r.origin)
+    public func toFlat(_ r: Rect2D) -> Rect2D {
+        let o = toFlat(r.origin)
         return Rect2D(x: o.x, y: o.y, width: r.width * scale, height: r.height * scale)
     }
 
+    /// Flat rect clipped to the space (the visible part before projection).
+    public func flatVisible(_ r: Rect2D) -> Rect2D { toFlat(r).intersected(with: clip) }
+
+    public func toView(_ p: Point2D) -> Point2D {
+        let flat = toFlat(p)
+        guard let projection else { return flat }
+        return projection.project(flat: flat)?.point ?? Point2D(x: .infinity, y: .infinity)
+    }
+
+    /// View point → content point. On a 3D plane this inverts the homography; points behind the camera
+    /// map to infinity (outside every rect).
+    public func toContent(_ p: Point2D) -> Point2D {
+        var flat = p
+        if let projection {
+            guard let hit = projection.unproject(view: p) else { return Point2D(x: .infinity, y: .infinity) }
+            flat = hit.flat
+        }
+        return Point2D(x: (flat.x - translation.x) / scale, y: (flat.y - translation.y) / scale)
+    }
+
+    /// View-space bounds of a content rect (projected corners on a 3D plane; `.zero` behind the camera).
+    public func toView(_ r: Rect2D) -> Rect2D {
+        guard let projection else { return toFlat(r) }
+        return projection.bounds(flat: toFlat(r))
+    }
+
     /// Rect in view coordinates, clipped to the space's visible region.
-    public func visible(_ r: Rect2D) -> Rect2D { toView(r).intersected(with: clip) }
+    public func visible(_ r: Rect2D) -> Rect2D {
+        guard let projection else { return flatVisible(r) }
+        if projection.opacity <= 0.001 { return .zero }
+        return projection.bounds(flat: flatVisible(r))
+    }
+
+    /// Content point under view point `p` and its depth (clip `w`, 0 for flat spaces), or nil when the point
+    /// misses the space's clip, the plane is behind the camera, invisible or non-interactive.
+    public func hit(_ p: Point2D) -> (content: Point2D, depth: Float)? {
+        guard let projection else {
+            guard clip.contains(p) else { return nil }
+            return (toContent(p), 0)
+        }
+        guard projection.interactive, projection.opacity > 0.001,
+              let hit = projection.unproject(view: p), clip.contains(hit.flat) else { return nil }
+        return (Point2D(x: (hit.flat.x - translation.x) / scale, y: (hit.flat.y - translation.y) / scale), hit.w)
+    }
 
     func composed(scale k: Float, translation b: Point2D, clip rect: Rect2D) -> SpaceTransform {
         SpaceTransform(scale: scale * k,
                        translation: Point2D(x: scale * b.x + translation.x, y: scale * b.y + translation.y),
-                       clip: visible(rect))
+                       clip: flatVisible(rect), projection: projection)
     }
 }
 
@@ -272,35 +405,153 @@ extension RenderScene {
     /// Parents always have smaller ids than their children, so one ordered pass suffices.
     public func resolveSpaces(scrollOffset: (ScrollRegionInfo) -> Point2D,
                               transform: (TransformRegionInfo) -> GroupTransform) -> [SpaceTransform] {
+        resolveSpaces(scrollOffset: scrollOffset, transform: transform,
+                      spatial: { _, declared in declared }, camera: { $0.camera })
+    }
+
+    /// Resolves every coordinate space including 3D viewports and `Surface3D` planes.
+    /// `spatial(id, declared)` returns the current placement of a layer; `camera` the viewport's camera.
+    public func resolveSpaces(scrollOffset: (ScrollRegionInfo) -> Point2D,
+                              transform: (TransformRegionInfo) -> GroupTransform,
+                              spatial: (String, Transform3D) -> Transform3D,
+                              camera: (Viewport3DInfo) -> Camera3D) -> [SpaceTransform] {
         let scrolls = effectiveScrollRegions
-        guard !scrolls.isEmpty || !transformRegions.isEmpty else { return [.identity] }
+        guard !scrolls.isEmpty || !transformRegions.isEmpty || has3D else { return [.identity] }
         var count = 1
         for region in scrolls { count = max(count, Int(region.groupId) + 1) }
         for region in transformRegions { count = max(count, Int(region.groupId) + 1) }
+        for region in viewports3D { count = max(count, Int(region.groupId) + 1) }
+        for region in spatialLayers { count = max(count, Int(region.groupId) + 1) }
         var table = [SpaceTransform](repeating: .identity, count: count)
-        var i = 0, j = 0
-        let transforms = transformRegions
-        while i < scrolls.count || j < transforms.count {
-            if j >= transforms.count || (i < scrolls.count && scrolls[i].groupId < transforms[j].groupId) {
-                let region = scrolls[i]
-                i += 1
-                let parent = Int(region.parentGroup) < table.count ? table[Int(region.parentGroup)] : .identity
-                let offset = region.clamp(scrollOffset(region))
-                table[Int(region.groupId)] = parent.composed(
-                    scale: 1, translation: Point2D(x: -offset.x, y: -offset.y),
-                    clip: region.viewport.intersected(with: region.clipRect))
-            } else {
-                let region = transforms[j]
-                j += 1
-                let parent = Int(region.parentGroup) < table.count ? table[Int(region.parentGroup)] : .identity
-                let t = transform(region)
-                let o = region.frame.origin
-                let b = Point2D(x: o.x * (1 - t.scale) + t.offset.x, y: o.y * (1 - t.scale) + t.offset.y)
-                let bounds = region.clips ? region.frame.intersected(with: region.clipRect) : region.clipRect
-                table[Int(region.groupId)] = parent.composed(scale: t.scale, translation: b, clip: bounds)
+        func parent(_ group: UInt16) -> SpaceTransform { Int(group) < table.count ? table[Int(group)] : .identity }
+        func scroll(_ region: ScrollRegionInfo) {
+            let offset = region.clamp(scrollOffset(region))
+            table[Int(region.groupId)] = parent(region.parentGroup).composed(
+                scale: 1, translation: Point2D(x: -offset.x, y: -offset.y),
+                clip: region.viewport.intersected(with: region.clipRect))
+        }
+        func group(_ region: TransformRegionInfo) {
+            let t = transform(region)
+            let o = region.frame.origin
+            let b = Point2D(x: o.x * (1 - t.scale) + t.offset.x, y: o.y * (1 - t.scale) + t.offset.y)
+            let bounds = region.clips ? region.frame.intersected(with: region.clipRect) : region.clipRect
+            table[Int(region.groupId)] = parent(region.parentGroup).composed(scale: t.scale, translation: b, clip: bounds)
+        }
+        guard has3D else {
+            // 2D fast path: merge the two id-ordered lists (unchanged from v0.7).
+            var i = 0, j = 0
+            let transforms = transformRegions
+            while i < scrolls.count || j < transforms.count {
+                if j >= transforms.count || (i < scrolls.count && scrolls[i].groupId < transforms[j].groupId) {
+                    scroll(scrolls[i])
+                    i += 1
+                } else {
+                    group(transforms[j])
+                    j += 1
+                }
+            }
+            return table
+        }
+        enum Entry { case scroll(Int), transform(Int), viewport(Int), layer(Int) }
+        var entries = [(UInt16, Entry)]()
+        entries.reserveCapacity(scrolls.count + transformRegions.count + viewports3D.count + spatialLayers.count)
+        for (k, r) in scrolls.enumerated() { entries.append((r.groupId, .scroll(k))) }
+        for (k, r) in transformRegions.enumerated() { entries.append((r.groupId, .transform(k))) }
+        for (k, r) in viewports3D.enumerated() { entries.append((r.groupId, .viewport(k))) }
+        for (k, r) in spatialLayers.enumerated() { entries.append((r.groupId, .layer(k))) }
+        entries.sort { $0.0 < $1.0 }
+        var slots: UInt32 = 0
+        let view = Size2D(width: max(viewport.width, 1), height: max(viewport.height, 1))
+        for (_, entry) in entries {
+            switch entry {
+            case .scroll(let k): scroll(scrolls[k])
+            case .transform(let k): group(transformRegions[k])
+            case .viewport(let k):
+                let vp = viewports3D[k]
+                var base = parent(vp.parentGroup)
+                base.projection = nil  // Nested viewports re-project from their flat frame.
+                let frame = base.toFlat(vp.frame)
+                let cam = camera(vp)
+                // Map the camera's NDC (-1...1 over `frame`) into the whole view's clip space.
+                let sx = frame.width / view.width, sy = frame.height / view.height
+                let bx = (2 * frame.x + frame.width) / view.width - 1
+                let by = 1 - (2 * frame.y + frame.height) / view.height
+                let place = simd_float4x4(columns: (SIMD4(sx, 0, 0, 0), SIMD4(0, sy, 0, 0), SIMD4(0, 0, 1, 0),
+                                                    SIMD4(bx, by, 0, 1)))
+                slots += 1
+                let projection = SpaceProjection(
+                    viewProjection: place * cam.viewProjection(viewport: frame.size), model: matrix_identity_float4x4,
+                    origin: SIMD2(frame.x, frame.y), viewport: view, opacity: 1, interactive: true, layerSlot: slots,
+                    center: Point2D(x: frame.midX, y: frame.midY))
+                table[Int(vp.groupId)] = SpaceTransform(scale: base.scale, translation: base.translation,
+                                                        clip: base.flatVisible(vp.frame.intersected(with: vp.clipRect)),
+                                                        projection: projection)
+            case .layer(let k):
+                let layer = spatialLayers[k]
+                let host = parent(layer.parentGroup)
+                guard let outer = host.projection else {
+                    table[Int(layer.groupId)] = host
+                    continue
+                }
+                let t = spatial(layer.id, layer.declared)
+                let flat = host.toFlat(layer.frame)
+                let local = Rect2D(x: flat.x - outer.origin.x, y: flat.y - outer.origin.y,
+                                   width: flat.width, height: flat.height)
+                slots += 1
+                let projection = SpaceProjection(
+                    viewProjection: outer.viewProjection, model: outer.model * t.modelMatrix(frame: local),
+                    origin: outer.origin, viewport: view, opacity: outer.opacity * max(0, min(1, t.opacity)),
+                    brightness: outer.brightness * max(0, min(1, t.depthBrightness)),
+                    interactive: outer.interactive && t.interactive, layerSlot: slots,
+                    center: Point2D(x: flat.midX, y: flat.midY))
+                table[Int(layer.groupId)] = SpaceTransform(scale: host.scale, translation: host.translation,
+                                                           clip: layer.clipRect == .infinite ? .infinite
+                                                               : host.toFlat(layer.clipRect),
+                                                           projection: projection)
             }
         }
         return table
+    }
+
+    /// Per-frame placement of every mesh: its viewport's camera × its parent layer × its own transform.
+    /// Meshes of invisible (opacity <= 0.001) placements are omitted.
+    public func resolveMeshes(spaces: [SpaceTransform], spatial: (String, Transform3D) -> Transform3D,
+                              camera: (Viewport3DInfo) -> Camera3D,
+                              debugDepth: (String) -> Bool? = { _ in nil }) -> [ResolvedMesh3D] {
+        guard !meshes3D.isEmpty else { return [] }
+        var result = [ResolvedMesh3D]()
+        result.reserveCapacity(meshes3D.count)
+        for (index, instance) in meshes3D.enumerated() where !instance.mesh.isEmpty {
+            guard let vp = viewports3D.first(where: { $0.id == instance.viewportID }),
+                  Int(vp.groupId) < spaces.count, let root = spaces[Int(vp.groupId)].projection else { continue }
+            var model = matrix_identity_float4x4
+            var opacity: Float = 1
+            var brightness: Float = 1
+            if let id = instance.layerID, let layer = spatialLayers.first(where: { $0.id == id }),
+               Int(layer.groupId) < spaces.count, let host = spaces[Int(layer.groupId)].projection {
+                model = host.model
+                opacity = host.opacity
+                brightness = host.brightness
+            }
+            let t = spatial(instance.id, instance.transform)
+            opacity *= max(0, min(1, t.opacity))
+            brightness *= max(0, min(1, t.depthBrightness))
+            guard opacity > 0.001 else { continue }
+            model = model * instance.modelMatrix(t)
+            let cam = camera(vp)
+            let scissor = spaces[Int(vp.groupId)].clip
+            result.append(ResolvedMesh3D(index: index, mvp: root.viewProjection * model, model: model,
+                                         eye: cam.eyePosition, near: cam.near, far: cam.far, opacity: opacity,
+                                         brightness: brightness,
+                                         debugDepth: instance.debugDepth || (debugDepth(vp.id) ?? vp.debugDepthBuffer),
+                                         scissor: scissor, depthBuffer: vp.depthBuffer))
+        }
+        return result
+    }
+
+    /// Declared placement of `Surface3D(id:)` or `Scene3D(id:)` in this scene.
+    public func declaredTransform3D(id: String) -> Transform3D? {
+        spatialLayers.first { $0.id == id }?.declared ?? meshes3D.first { $0.id == id }?.transform
     }
 
     /// Spaces with only the legacy primary vertical offset applied.
@@ -312,30 +563,73 @@ extension RenderScene {
 
     /// Topmost hit region containing `point` (view coordinates), honouring every space's mapping and clip,
     /// the region's own content clip, zIndex and paint order. `filter` restricts the candidates.
+    ///
+    /// Regions on 3D planes are ray-cast through the plane's inverse homography. Non-interactive or invisible
+    /// layers are skipped, and when two hits lie on different layers the one closest to the camera wins.
     public func hitRegion(at point: Point2D, spaces: [SpaceTransform],
                           where filter: ((HitRegion) -> Bool)? = nil) -> HitRegion? {
         var best: HitRegion?
+        var bestDepth: Float = 0
+        var bestSlot: UInt32 = 0
         for region in hitRegions {
             let space = Int(region.scrollGroup) < spaces.count ? spaces[Int(region.scrollGroup)] : .identity
-            guard space.clip.contains(point) else { continue }
-            let local = space.toContent(point)
+            guard let (local, depth) = space.hit(point) else { continue }
             guard region.frame.contains(local), region.clipRect.contains(local) else { continue }
             if let filter, !filter(region) { continue }
+            let slot = space.projection?.layerSlot ?? 0
             if let current = best {
-                if region.zIndex > current.zIndex || (region.zIndex == current.zIndex && region.order >= current.order) {
+                let wins: Bool
+                if slot != 0 && bestSlot != 0 && slot != bestSlot
+                    && abs(depth - bestDepth) > 1e-3 * max(1, min(depth, bestDepth)) {
+                    wins = depth < bestDepth
+                } else {
+                    wins = region.zIndex > current.zIndex || (region.zIndex == current.zIndex && region.order >= current.order)
+                }
+                if wins {
                     best = region
+                    bestDepth = depth
+                    bestSlot = slot
                 }
             } else {
                 best = region
+                bestDepth = depth
+                bestSlot = slot
             }
         }
         return best
     }
 
     /// View-space rect of `frame` inside `group`, clipped by the space and by `clipRect` (content space).
+    /// On a 3D plane this is the bounding box of the projected corners (`.zero` when behind the camera).
     public func visibleRect(_ frame: Rect2D, clipRect: Rect2D, group: UInt32, spaces: [SpaceTransform]) -> Rect2D {
         let space = Int(group) < spaces.count ? spaces[Int(group)] : .identity
         return space.visible(frame.intersected(with: clipRect))
+    }
+
+    /// Accessibility nodes to expose for the given spaces. A `Surface3D` with an `accessibilitySummary`
+    /// collapses to its single summary element while it is recessed (projected scale below
+    /// `SpatialLayerInfo.summaryCollapseScale`), non-interactive or invisible; otherwise the summary is hidden.
+    /// Nodes on invisible layers are omitted.
+    public func accessibleNodes(spaces: [SpaceTransform]) -> [AccessibilityNode] {
+        guard has3D else { return accessibilityNodes }
+        var collapsed = [UInt16]()
+        var hiddenSummaries = Set<UInt64>()
+        for layer in spatialLayers where layer.summaryNodeID != 0 {
+            let projection = Int(layer.groupId) < spaces.count ? spaces[Int(layer.groupId)].projection : nil
+            let recessed = projection.map {
+                $0.minScale < SpatialLayerInfo.summaryCollapseScale || !$0.interactive || $0.opacity <= 0.001
+            } ?? false
+            if recessed { collapsed.append(layer.groupId) } else { hiddenSummaries.insert(layer.summaryNodeID) }
+        }
+        return accessibilityNodes.filter { node in
+            if hiddenSummaries.contains(node.id) { return false }
+            let space = Int(node.scrollGroup) < spaces.count ? spaces[Int(node.scrollGroup)] : .identity
+            if let projection = space.projection, projection.opacity <= 0.001 { return false }
+            guard !collapsed.isEmpty, node.scrollGroup != 0 else { return true }
+            if spatialLayers.contains(where: { $0.summaryNodeID == node.id }) { return true }
+            let chain = spaceChain(node.scrollGroup)
+            return !collapsed.contains { chain.contains($0) }
+        }
     }
 
     /// Ancestor chain of `group` (innermost first), excluding 0.
@@ -350,6 +644,10 @@ extension RenderScene {
                 current = s.parentGroup
             } else if let t = transformRegions.first(where: { $0.groupId == current }) {
                 current = t.parentGroup
+            } else if let l = spatialLayers.first(where: { $0.groupId == current }) {
+                current = l.parentGroup
+            } else if let v = viewports3D.first(where: { $0.groupId == current }) {
+                current = v.parentGroup
             } else {
                 break
             }

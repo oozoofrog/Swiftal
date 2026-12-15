@@ -38,6 +38,12 @@ public struct GlassPanel<Content: SwiftalView>: SwiftalView {
     public let cornerRadius: Float
     public let tint: ColorRGBA
     public let specular: Float
+    /// Background sampling radius and maximum edge displacement, in points.
+    public let blurRadius: Float
+    public let refraction: Float
+    /// Nonzero IDs join nearby panels in the same coordinate space, clip and z layer.
+    /// The first panel paints the shared material behind all members.
+    public let glassGroup: UInt32
     public let border: ColorRGBA
     public let content: Content
 
@@ -45,12 +51,18 @@ public struct GlassPanel<Content: SwiftalView>: SwiftalView {
         cornerRadius: Float = 14,
         tint: ColorRGBA = ColorRGBA.ground.opacity(0.6),
         specular: Float = 0.7,
+        blurRadius: Float = 8,
+        refraction: Float = 4,
+        glassGroup: UInt32 = 0,
         border: ColorRGBA = ColorRGBA.cyan.opacity(0.45),
         @ViewBuilder content: () -> Content
     ) {
         self.cornerRadius = cornerRadius
         self.tint = tint
         self.specular = specular
+        self.blurRadius = blurRadius.isFinite ? max(0, blurRadius) : 0
+        self.glassGroup = glassGroup
+        self.refraction = refraction.isFinite ? max(0, refraction) : 0
         self.border = border
         self.content = content()
     }
@@ -88,7 +100,10 @@ extension GlassPanel: ResolvableView {
                 borderWidth: border.a > 0 ? 1 : 0,
                 cornerRadius: cornerRadius,
                 param0: specular,
-                param1: tint.a
+                param1: tint.a,
+                param2: blurRadius,
+                param3: refraction,
+                streamID: glassGroup
             ),
             into: &nodes
         )

@@ -27,6 +27,7 @@ final class DynamicBuffer {
 /// A new band starts only when an item must paint *under* a pipeline already used by the current band
 /// (e.g. a shape with a higher zIndex than a text run), so single-band scenes keep their v0.6 draw calls.
 struct DrawBand: Equatable {
+    var glass = false
     var shapes: Range<Int>
     var images: Range<Int>
     /// Indices into `FrameBuffers.sparkSlots`.
@@ -37,6 +38,57 @@ struct DrawBand: Equatable {
 
 final class FrameBuffers {
     private(set) var intermediate: MTLTexture?
+
+    private(set) var backdrop: MTLTexture?
+    private(set) var hasGlass = false
+    // Shape index -> pairs of vectors (rect, radius) for the merged distance field.
+    private(set) var glassContours = [Int: [SIMD4<Float>]]()
+
+    private struct GlassKey: Hashable {
+        let id: UInt32
+        let space: UInt32
+        let clip: Rect2D
+        let z: Int32
+    }
+
+    /// Coalesce only the material. Children keep their own layout, hit regions and paint order.
+    private func mergeGlass(_ items: [RenderPrimitive]) -> [RenderPrimitive] {
+        guard let first = items.firstIndex(where: { $0.glassGroup != 0 && $0.requiresBackdrop }) else { return items }
+        var result = Array(items[..<first])
+        var shape = result.reduce(0) { $0 + ($1.kind == .image || $1.kind == .sparklineSlot ? 0 : 1) }
+        var leaders = [GlassKey: (item: Int, shape: Int)]()
+        for item in items[first...] {
+            if item.glassGroup != 0 && item.requiresBackdrop && item.opacity > 0 {
+                let key = GlassKey(id: item.glassGroup, space: item.scrollGroup, clip: item.clipRect, z: item.zIndex)
+                let f = item.frame
+                let leader = leaders[key] ?? (item: result.count, shape: shape)
+                glassContours[leader.shape, default: []].append(SIMD4(f.x, f.y, f.width, f.height))
+                glassContours[leader.shape, default: []].append(SIMD4(item.cornerRadius, 0, 0, 0))
+                if leader.item < result.count {
+                    let a = result[leader.item].frame
+                    let x = min(a.x, f.x), y = min(a.y, f.y)
+                    result[leader.item].frame = Rect2D(x: x, y: y, width: max(a.maxX, f.maxX) - x,
+                                                      height: max(a.maxY, f.maxY) - y)
+                    continue
+                }
+                leaders[key] = leader
+            }
+            result.append(item)
+            if item.kind != .image && item.kind != .sparklineSlot { shape += 1 }
+        }
+        return result
+    }
+
+    func backdropTexture(for target: MTLTexture) throws -> MTLTexture {
+        if let backdrop, backdrop.width == target.width, backdrop.height == target.height { return backdrop }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: target.pixelFormat, width: target.width,
+                                                            height: target.height, mipmapped: false)
+        desc.storageMode = .private
+        desc.usage = .shaderRead
+        guard let texture = target.device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
+        backdrop = texture
+        return texture
+    }
 
     func sceneTexture(for target: MTLTexture) throws -> MTLTexture {
         if let intermediate, intermediate.width == target.width, intermediate.height == target.height {
@@ -116,7 +168,8 @@ final class FrameBuffers {
     var shapeMissCount: UInt64 = 0
     var glyphRasterMissCount: UInt64 = 0
 
-    func dropIntermediate() { intermediate = nil }
+    func dropIntermediate() { intermediate = nil; backdrop = nil }
+    func dropBackdrop() { backdrop = nil }
 
     func addResources(to total: inout MetalResourceSnapshot, counted: inout Set<ObjectIdentifier>) {
         if counted.insert(ObjectIdentifier(shapes)).inserted {
@@ -130,6 +183,7 @@ final class FrameBuffers {
         }
         total.geometryBufferBytes += spaces.storage?.length ?? 0
         total.streamBufferBytes += spark.bufferBytes
+        total.intermediateTextureBytes += backdrop?.allocatedSize ?? 0
         total.intermediateTextureBytes += intermediate?.allocatedSize ?? 0
         if !depthIsMemoryless { total.depthTextureBytes += depth?.allocatedSize ?? 0 }
         for buffer in [meshVertices, meshIndices, meshLines] where counted.insert(ObjectIdentifier(buffer)).inserted {
@@ -184,6 +238,8 @@ final class FrameBuffers {
                 imageCount = peer.imageCount
                 glyphCount = peer.glyphCount
                 bands = peer.bands
+                hasGlass = peer.hasGlass
+                glassContours = peer.glassContours
                 linesBefore = peer.linesBefore
                 lineOrder = peer.lineOrder
                 meshVertices = peer.meshVertices
@@ -205,6 +261,7 @@ final class FrameBuffers {
         let signpost = SwiftalSignpost.begin("Prepare")
         defer { SwiftalSignpost.end("Prepare", signpost) }
         self.serial = nil
+        hasGlass = false
         shapeCount = 0
         imageCount = 0
         imageTextures.removeAll(keepingCapacity: true)
@@ -215,7 +272,8 @@ final class FrameBuffers {
                 < (scene.meshes3D[$1].zIndex, scene.meshes3D[$1].paintSegment, $1) }
         let lineKeys = lineOrder.map { (scene.meshes3D[$0].zIndex, scene.meshes3D[$0].paintSegment) }
         var nextSlots = [RenderPrimitive]()
-        let items = ordered(scene.primitives, by: \.zIndex)
+        glassContours.removeAll(keepingCapacity: true)
+        let items = mergeGlass(ordered(scene.primitives, by: \.zIndex))
         let runs = scene.textRuns.isEmpty ? [] : ordered(scene.textRuns, by: \.zIndex)
         var shapeDestination: UnsafeMutablePointer<Instance>?
         if !items.isEmpty {
@@ -234,11 +292,12 @@ final class FrameBuffers {
                 imageInstances.append(Instance(item))
                 imageTextures.append(item.streamID)
             default:
+                if item.requiresBackdrop { hasGlass = true }
                 shapeDestination![shapeCount] = Instance(item)
                 shapeCount += 1
             }
         }
-        if runs.isEmpty && imageInstances.isEmpty && nextSlots.isEmpty && lineKeys.isEmpty {
+        if !hasGlass && runs.isEmpty && imageInstances.isEmpty && nextSlots.isEmpty && lineKeys.isEmpty {
             if shapeCount > 0 {
                 bands.append(DrawBand(shapes: 0..<shapeCount, images: 0..<0, sparks: 0..<0, runs: 0..<0))
                 linesBefore.append(0)
@@ -339,16 +398,18 @@ final class FrameBuffers {
     private func computeBands(_ items: [RenderPrimitive], _ runs: [TextRun], lines: [(Int32, UInt32)] = []) {
         var counts = (shapes: 0, images: 0, sparks: 0, runs: 0)
         var start = counts
+        var glass = false
         var stage = -1
         var lineCursor = 0
         var bandLines = 0
         func close() {
-            let band = DrawBand(shapes: start.shapes..<counts.shapes, images: start.images..<counts.images,
+            let band = DrawBand(glass: glass, shapes: start.shapes..<counts.shapes, images: start.images..<counts.images,
                                 sparks: start.sparks..<counts.sparks, runs: start.runs..<counts.runs)
             if !band.shapes.isEmpty || !band.images.isEmpty || !band.sparks.isEmpty || !band.runs.isEmpty {
                 bands.append(band)
                 linesBefore.append(bandLines)
             }
+            glass = false
             start = counts
             bandLines = lineCursor
         }
@@ -370,7 +431,8 @@ final class FrameBuffers {
                 case .sparklineSlot: 2
                 default: 0
                 }
-                if next < stage { close() }
+                if next < stage || glass || items[i].requiresBackdrop { close() }
+                glass = items[i].requiresBackdrop
                 stage = next
                 switch next {
                 case 1: counts.images += 1

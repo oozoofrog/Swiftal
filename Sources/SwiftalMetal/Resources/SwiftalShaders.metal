@@ -544,12 +544,13 @@ float4 shade(Instance s, float2 p, float2 size) {
     float extent = max(dot(abs(dir), size), 1e-4f);
     return mix(s.fill, s.motion, saturate(dot(p, dir) / extent * .5f + .5f));
 }
-float4 shapeColor(Vertex in, Instance s, float px, Uniforms u, constant Presentation &anim) {
+float4 shapeColor(Vertex in, Instance s, float px, Uniforms u, constant Presentation &anim,
+                  float glassDistance = 0, bool merged = false) {
     float2 size = s.frame.zw*.5f, p = in.point-s.frame.xy-size;
     float2 q = abs(p)-size;
     float radius = min(size.x,size.y);
     float r = clamp(s.style.x,0.f,max(radius,0.f)), stroke = max(0.f,s.style.y);
-    float d = box(q+r)-r;
+    float d = merged ? glassDistance : box(q+r)-r;
     float4 color = shade(s,p,size), b = s.border, a = s.params;
     if (s.info.y >= 7) return vfx(s, p, size, u, anim.state.x, px);
     uint kind = kindOf(s);
@@ -621,6 +622,74 @@ fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buf
     float px = spatialPixel(in.pixel, dx, dy, spaceOf(s), spaces, layers, fade, shade);
     if (clipped(in,s,spaces)) discard_fragment();
     return dim(shapeColor(in, s, px, u, anim) * fade, shade);
+}
+
+fragment float4 copyScene(float4 pixel [[position]], texture2d<float> scene [[texture(0)]]) {
+    return scene.read(uint2(pixel.xy));
+}
+
+// Replace the covered backdrop, including its alpha. Source-over would composite it twice.
+fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
+                              constant Uniforms &base [[buffer(2)]], constant Presentation &anim [[buffer(3)]],
+                              constant Space *spaces [[buffer(4)]], constant SpatialLayer *layers [[buffer(5)]],
+                              constant float4 &pointer [[buffer(6)]],
+                              device const float4 *contours [[buffer(7)]],
+                              texture2d<float> scene [[texture(0)]]) {
+    Instance s = items[in.index];
+    Uniforms u = envelope(base,anim);
+    float2 dx = dfdx(in.point), dy = dfdy(in.point);
+    float fade, light;
+    float px = spatialPixel(in.pixel, dx, dy, spaceOf(s), spaces, layers, fade, light);
+    float2 size = s.frame.zw * .5f, p = in.point - s.frame.xy - size;
+    float r = clamp(s.style.x, 0.f, max(0.f, min(size.x,size.y)));
+    float d = box(abs(p) - size + r) - r;
+    // Polynomial smooth union. The bridge narrows continuously as the gap grows.
+    for (uint i = 0; i < uint(pointer.w); ++i) {
+        float4 rect = contours[2*i];
+        float2 halfSize = rect.zw * .5f;
+        float radius = clamp(contours[2*i+1].x, 0.f, max(0.f,min(halfSize.x,halfSize.y)));
+        float next = box(abs(in.point - rect.xy - halfSize) - halfSize + radius) - radius;
+        float k = clamp(min(halfSize.x, halfSize.y) * 1.25f, 1.f, 64.f);
+        float h = saturate(1 - abs(d-next)/k);
+        d = i == 0 ? next : min(d,next) - .25f*k*h*h;
+    }
+    float2 normal = float2(dfdx(d), dfdy(d)) / max(px, 1e-5f);
+    normal /= max(length(normal), 1.f);
+    if (clipped(in,s,spaces)) discard_fragment();
+
+    float edge = 1 - smoothstep(0.f, max(px, min(14.f, min(size.x,size.y))), -d);
+    float2 texel = 1.f / float2(scene.get_width(), scene.get_height());
+    float2 delta = in.position.xy * base.pixel - pointer.xy;
+    float distanceToPointer = length(delta);
+    float hover = pointer.z < 0 ? 0 : exp(-dot(delta,delta) / 4200.f);
+    float press = max(pointer.z,0.f) * hover;
+    float2 lens = normal * edge * max(s.params.w,0.f) / px + delta * (.22f * press / base.pixel);
+    float2 uv = (in.position.xy - lens) * texel;
+    constexpr sampler linearSampler(address::clamp_to_edge, filter::linear);
+    float4 original = scene.read(uint2(in.position.xy));
+    float4 blurred = scene.sample(linearSampler, uv, level(0));
+    if (s.params.z > 0) {
+        // Two staggered rings with a heavier center, in screen pixels.
+        float2 stepUV = texel * s.params.z / px;
+        blurred *= 4;
+        for (int i = 0; i < 16; ++i) {
+            float angle = i * M_PI_F / 8;
+            float2 dir = float2(cos(angle),sin(angle));
+            blurred += scene.sample(linearSampler, uv + dir * stepUV, level(0));
+            if (i % 2 == 0)
+                blurred += 2 * scene.sample(linearSampler, uv + dir * stepUV * .45f, level(0));
+        }
+        blurred /= 36;
+    }
+    float strength = saturate(s.style.w) * fade * coverage(d,px);
+    float4 back = mix(original, blurred, strength);
+    float4 surface = dim(shapeColor(in,s,px,u,anim,d,true) * fade, light);
+    float4 result = surface + back * (1 - surface.a);
+    float reflection = saturate(s.params.x) * edge * edge * strength * .32f;
+    result.rgb = mix(result.rgb, min(result.aaa, blurred.rgb * 1.4f + .12f * result.a), reflection);
+    float glint = hover * (.15f + .55f * edge) + press * (.23f + .27f * exp(-abs(distanceToPointer - 23.f)*.35f));
+    float shine = saturate(glint * strength * saturate(s.params.x) * u.alpha);
+    return mix(result, float4(.88f,.96f,1,1), shine);
 }
 
 struct Glyph { float4 frame, clip, color, uv; uint scrollGroup; };

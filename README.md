@@ -4,7 +4,7 @@
 
 ![Swiftal HUD rendered by SwiftalMetal](docs/swiftal-hud-preview.png)
 
-Swiftal moves view evaluation, layout math, diffing, hit-region indexing, and Metal command encoding **off the main thread**, renders every UI primitive in a **single instanced SDF uber-shader draw call**, and streams live telemetry directly to GPU buffers via `GPURingStream` with **zero view-tree or layout invalidation**.
+Swiftal moves view evaluation, layout math, diffing, hit-region indexing, and Metal command encoding **off the main thread**, batches ordinary shapes in **instanced SDF draw calls**, and streams live telemetry directly to GPU buffers via `GPURingStream` with **zero view-tree or layout invalidation**.
 
 ---
 
@@ -13,7 +13,7 @@ Swiftal moves view evaluation, layout math, diffing, hit-region indexing, and Me
 | Bottleneck in Conventional UI Frameworks | Swiftal Architecture |
 |---|---|
 | Main-thread `body` evaluation & layout stalls under load | Dedicated `swiftal.layout` serial queue runs `body`, measure/place, and scene emission (`0%` main-thread layout) |
-| One CALayer / draw call per view collapses at 1,000+ nodes | Single instanced Metal SDF uber-shader handles rounded rects, chamfers, rings, heat bars, line traces, and glass panels in **1 draw call** |
+| One CALayer / draw call per view collapses at 1,000+ nodes | Single instanced Metal SDF uber-shader handles rounded rects, chamfers, rings, heat bars, and line traces per paint band |
 | High-frequency charts/telemetry trigger full layout passes | `GPURingStream` pushes numeric samples directly to Metal sparkline buffers with **0 layout rebuilds** |
 | SwiftUI-like ergonomics sacrificed for raw Metal engines | Full `@ViewBuilder` (Swift 6 parameter packs, no 10-child limit), `VStack`/`HStack`/`ZStack`, `ForEach`, `Spacer`, `@Signal` auto-dependency tracking |
 
@@ -109,6 +109,35 @@ struct TelemetryCard: SwiftalView {
 // Drop into any AppKit NSWindow:
 let hostView = try SwiftalHostView(root: TelemetryCard(model: model), clearColor: .ground)
 ```
+
+---
+
+## Glass panels
+
+```swift
+GlassPanel(tint: ColorRGBA.surface.opacity(0.45), blurRadius: 8, refraction: 4) {
+    Text("Live telemetry").padding(16)
+}
+```
+
+The panel samples content already painted behind it. Place it over a chart or an image to see the blur and edge displacement. Its children stay sharp. Both parameters use points and default to the values shown. `specular` controls the rim and the reflected background color.
+
+Hover over a panel to move its highlight. Press and drag to bend the background around the pointer. AppKit events update the renderer directly. Custom input hosts can call `renderer.setGlassPointer(point, pressed: true)` with top-left view coordinates and pass `nil` on exit.
+
+Use the same nonzero `glassGroup` on neighboring panels to join their outlines as the gap closes. The group shares the first panel’s material and paint position. Members must have matching clips, z indices and coordinate spaces. Their children and hit regions stay independent. Group zero keeps panels separate.
+
+```swift
+HStack(spacing: 8) {
+    GlassPanel(cornerRadius: 32, glassGroup: 1) { Text("−").frame(width: 64, height: 64) }
+    GlassPanel(cornerRadius: 32, glassGroup: 1) { Text("+").frame(width: 64, height: 64) }
+}
+```
+
+Run `swift run SwiftalDemo --glass` and drag the circles horizontally. [Watch the four-second Metal preview](docs/swiftal-glass.mp4).
+
+![Three glass controls with a shared outline](docs/swiftal-glass.png)
+
+Each active panel or group snapshots the full render target before drawing, so overlapping panels include one another in paint order. The renderer reuses the snapshot texture within the frame. Set both values to zero for the original translucent material without a backdrop pass. Low-level `RenderPrimitive` callers opt in with `param2` and `param3`.
 
 ---
 

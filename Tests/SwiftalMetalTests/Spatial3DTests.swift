@@ -255,6 +255,21 @@ struct Spatial3DTests {
         #expect(final.intermediateTextureBytes == 0)
     }
 
+    @Test func glassPassPreservesMeshDepth() throws {
+        let renderer = try privateRenderer()
+        var scene = SwiftalEngine(root: Occlusion(wallZ: -200), consumer: renderer,
+                                  viewport: Size2D(width: 200, height: 200), scale: 1, clearColor: .black)
+            .buildSceneSync()
+        let reference = Raster(try renderer.renderOffscreen(scene: scene))
+        let wall = try #require(scene.primitives.firstIndex { $0.kind == .roundedRect })
+        scene.primitives[wall].kind = .glassPanel
+        scene.primitives[wall].param1 = 1
+        scene.primitives[wall].param2 = 6
+        let glass = Raster(try renderer.renderOffscreen(scene: scene))
+        #expect(glass.rgb(100, 100) == reference.rgb(100, 100))
+        #expect(glass.rgb(50, 100).x > 200)
+    }
+
     @Test func opaqueMeshOccludesRecessedSurface() throws {
         let renderer = try privateRenderer()
         func render(_ wallZ: Float) throws -> Raster {

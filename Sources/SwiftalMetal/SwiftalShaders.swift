@@ -204,6 +204,7 @@ struct SwiftalShaders {
     }
 
     let shapes, text, spark, emission: MTLRenderPipelineState
+    let glass, glassDepth, copyScene: LazyPipeline
     let image: LazyPipeline
     let spatial: Lazy<Spatial>
     let flatSpatial: Lazy<FlatSpatial>
@@ -262,6 +263,9 @@ struct SwiftalShaders {
             return try device.makeRenderPipelineState(descriptor: descriptor)
         }
         crt = try pipeline("screenVertex", "crtPostProcess", blend: false)
+        glass = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false) }
+        glassDepth = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false, depth: true) }
+        copyScene = LazyPipeline { try pipeline("screenVertex", "copyScene", blend: false) }
         shapes = try pipeline("shapeVertex", "shape")
         text = try pipeline("glyphVertex", "ink")
         emission = try pipeline("screenVertex", "emission")

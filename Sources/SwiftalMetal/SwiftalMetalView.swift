@@ -133,6 +133,7 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
         }
         NotificationCenter.default.removeObserver(self, name: NSNotification.Name.NSProcessInfoPowerStateDidChange,
                                                   object: nil)
+        renderer.setGlassPointer(nil)
         driver?.stop()
         driver = nil
         super.viewWillMove(toWindow: newWindow)
@@ -232,6 +233,7 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
            onRightClick(location, KeyModifiers(event.modifierFlags)) {
             return
         }
+        renderer.setGlassPointer(location, pressed: true)
         let tapped = onPointerTap?(location) == true
         let captured = onPointerEvent?(pointerEvent(.began, event)) == true
         pointerCaptured = captured
@@ -243,15 +245,20 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
 
     public override func mouseDragged(with event: NSEvent) {
         if pointerCaptured {
+            renderer.setGlassPointer(point(event), pressed: true)
             _ = onPointerEvent?(pointerEvent(.changed, event))
             applyCursor(at: point(event))
         } else {
-            updatePointer(point(event))
+            updatePointer(point(event), pressed: true)
         }
     }
 
     public override func mouseUp(with event: NSEvent) {
-        guard pointerCaptured else { super.mouseUp(with: event); return }
+        guard pointerCaptured else {
+            renderer.setGlassPointer(point(event))
+            super.mouseUp(with: event)
+            return
+        }
         pointerCaptured = false
         _ = onPointerEvent?(pointerEvent(.ended, event))
         updatePointer(point(event))
@@ -273,11 +280,12 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     public override func mouseEntered(with event: NSEvent) { updatePointer(point(event)) }
     public override func mouseMoved(with event: NSEvent) { updatePointer(point(event)) }
     public override func mouseExited(with event: NSEvent) {
-        if pointerCaptured { return }
-        updatePointer(nil)
+        if pointerCaptured { renderer.setGlassPointer(nil) }
+        else { updatePointer(nil) }
     }
 
-    private func updatePointer(_ point: Point2D?) {
+    private func updatePointer(_ point: Point2D?, pressed: Bool = false) {
+        renderer.setGlassPointer(point, pressed: pressed)
         if !pointerCaptured { applyCursor(at: point) }
         onPointerMove?(point)
     }

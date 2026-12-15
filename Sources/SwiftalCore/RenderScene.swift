@@ -12,7 +12,7 @@ public enum PrimitiveKind: UInt32, Equatable, Hashable, Sendable {
     case heatBar = 3
     /// Anti-aliased glowing line segment (`param0..3` = x1, y1, x2, y2 in viewport points; `borderWidth` = stroke thickness).
     case lineSegment = 4
-    /// Liquid-glass translucent card (`param0`: specular strength 0...1, `param1`: tint opacity 0...1, `cornerRadius`: radius).
+    /// Liquid-glass translucent card (`param0`: specular strength 0...1, `param1`: tint opacity 0...1, `param2`: blur radius and `param3`: refraction in points).
     case glassPanel = 5
     /// Zero-copy GPU ring-buffer sparkline slot (`streamID` selects a registered `GPURingStream`, `param0`: stroke width, `param1`: fill alpha, `param2`: reserved slots or zero to stretch).
     case sparklineSlot = 6
@@ -47,6 +47,11 @@ public struct RenderPrimitive: Equatable, Sendable {
     public var param3: Float
     public var clipRect: Rect2D
     public var zIndex: Int32
+    /// For glass this slot identifies a shared material. Zero keeps the panel independent.
+    public var glassGroup: UInt32 {
+        get { kind == .glassPanel ? streamID : 0 }
+        set { if kind == .glassPanel { streamID = newValue } }
+    }
     public var streamID: UInt32
     /// Gradient end colour, RGBA8 (`LinearGradient.packColor`); the start colour is `fill`.
     package var gradientEndRGBA: UInt32
@@ -86,6 +91,10 @@ public struct RenderPrimitive: Equatable, Sendable {
     public var contentMode: ImageContentMode {
         get { ImageContentMode(rawValue: styleFlags & 0x3) ?? .stretch }
         set { styleFlags = (styleFlags & ~0x3) | newValue.rawValue }
+    }
+
+    public var requiresBackdrop: Bool {
+        kind == .glassPanel && (param2 > 0 || param3 > 0)
     }
 
     public init(

@@ -85,6 +85,18 @@ struct PrimitiveTests {
         #expect(panel.kind == .glassPanel)
         #expect(panel.cornerRadius == 14)
         #expect(panel.param0 == 0.7)
+        #expect(panel.param2 == 8 && panel.param3 == 4)
+        #expect(panel.glassGroup == 0)
+        let grouped = render(GlassPanel(glassGroup: 42) { Text("g") })
+        #expect(grouped.primitives.first?.glassGroup == 42)
+        let flat = render(GlassPanel(blurRadius: 0, refraction: 0) { Text("g") })
+        #expect(!flat.primitives[0].requiresBackdrop)
+        let stacked = render(ZStack {
+            Text("behind")
+            GlassPanel { Text("inside") }
+        })
+        #expect(stacked.textRuns[0].paintSegment < stacked.primitives[0].paintSegment)
+        #expect(stacked.textRuns[1].paintSegment == stacked.primitives[0].paintSegment)
         #expect(panel.param1 == ColorRGBA.ground.opacity(0.6).a)
         #expect(panel.fill == ColorRGBA.ground.opacity(0.6))
         #expect(panel.borderColor == ColorRGBA.cyan.opacity(0.45))

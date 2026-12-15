@@ -316,6 +316,7 @@ final class ShapeNode: LayoutNode {
         primitive.nodeID = id
         primitive.scrollGroup = emitter.space
         if let stream { emitter.register(stream) }
+        if primitive.requiresBackdrop { emitter.breakPaintSegment() }
         emitter.primitives.append(primitive)
     }
 }

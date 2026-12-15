@@ -238,6 +238,11 @@ func savePNG(_ image: CGImage, to path: String) throws {
     }
 }
 
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--glass-frames" {
+    try GlassDemo.snapshots(to: CommandLine.arguments[2])
+    exit(0)
+}
+
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--render-preview" {
     let model = DemoModel()
     let viewport = Size2D(width: 820, height: 540)
@@ -323,6 +328,10 @@ final class DemoAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
+            if CommandLine.arguments.contains("--glass") {
+                window = try GlassDemo.window()
+                return
+            }
             if CommandLine.arguments.contains("--3d") {
                 try launch3D()
                 return

@@ -183,6 +183,91 @@ struct SwiftalMetalTests {
         #expect((off.data as Data).allSatisfy { $0 == 0 })
     }
 
+    @Test func glassBridgeRespondsToSpacingAndGroup() throws {
+        let renderer = try MetalBackgroundRenderer()
+        func render(_ gap: Float, group: UInt32 = 1) throws -> Pixels {
+            var left = RenderPrimitive(frame: .init(x: 8, y: 8, width: 60, height: 60),
+                                       kind: .glassPanel, fill: .white, cornerRadius: 30, param1: 1, param2: 5)
+            left.glassGroup = 1
+            var right = left
+            right.frame.x = left.frame.maxX + gap
+            right.glassGroup = group
+            let scene = RenderScene(viewport: .init(width: 180, height: 76), scale: 1, clearColor: .clear,
+                                    primitives: [left, right])
+            return Pixels(try renderer.renderOffscreen(scene: scene))
+        }
+        let near = try render(8)
+        let narrow = try render(16)
+        let apart = try render(40)
+        let independent = try render(8, group: 2)
+        #expect(near.rgba(72, 38) == 0xffffffff)
+        #expect(near.ink(72..<73, 0..<76) > narrow.ink(76..<77, 0..<76))
+        #expect(narrow.ink(76..<77, 0..<76) > 0)
+        #expect(apart.rgba(88, 38) == 0)
+        #expect(independent.rgba(72, 38) == 0)
+    }
+
+    @Test func glassPointerFollowsPressAtRetinaScale() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let panel = RenderPrimitive(frame: .init(x: 20, y: 10, width: 220, height: 100),
+                                    kind: .glassPanel, param0: 1, param2: 6)
+        let scene = RenderScene(viewport: .init(width: 260, height: 120), scale: 2, clearColor: .black,
+                                primitives: [panel])
+        func draw(_ x: Float?, pressed: Bool = false) throws -> Pixels {
+            let pointer = x.map { Point2D(x: $0, y: 60) }
+            return Pixels(try renderer.renderOffscreen(scene: scene, glassPointer: pointer, glassPressed: pressed))
+        }
+        let idle = try draw(nil)
+        let hover = try draw(60)
+        let press = try draw(60, pressed: true)
+        let drag = try draw(200, pressed: true)
+        #expect(idle.rgba(120, 120) < hover.rgba(120, 120))
+        #expect(hover.rgba(120, 120) < press.rgba(120, 120))
+        #expect(drag.rgba(400, 120) > drag.rgba(120, 120))
+        #expect(press.rgba(10, 120) == idle.rgba(10, 120))
+    }
+
+    @Test func overlappingGlassUsesLatestBackdrop() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let panel = RenderPrimitive(frame: .init(width: 64, height: 64), kind: .glassPanel, param2: 6)
+        let scene = RenderScene(viewport: .init(width: 64, height: 64), scale: 2, clearColor: .clear,
+            primitives: [
+                panel,
+                .init(frame: .init(width: 32, height: 64), kind: .roundedRect, fill: .white),
+                panel
+            ])
+        let image = Pixels(try renderer.renderOffscreen(scene: scene))
+        let edge = image.rgba(64, 64)
+        #expect((1...254).contains(edge & 255))
+        #expect(edge >> 24 == edge & 255)
+        #expect(image.rgba(90, 64) == 0)
+    }
+
+    @Test func glassSamplesOnlyEarlierContent() throws {
+        let renderer = try MetalBackgroundRenderer()
+        func render(_ blur: Float, _ displacement: Float) throws -> Pixels {
+            let scene = RenderScene(viewport: .init(width: 80, height: 60), scale: 1, clearColor: .black,
+                primitives: [
+                    .init(frame: .init(x: 24, y: 0, width: 16, height: 60), kind: .roundedRect, fill: .white),
+                    .init(frame: .init(x: 20, y: 10, width: 50, height: 40), kind: .glassPanel,
+                          cornerRadius: 8, param2: blur, param3: displacement),
+                    .init(frame: .init(x: 53, y: 20, width: 2, height: 20), kind: .roundedRect, fill: .white)
+                ])
+            return Pixels(try renderer.renderOffscreen(scene: scene))
+        }
+        let flat = try render(0, 0)
+        let blur = try render(8, 0)
+        let lens = try render(0, 6)
+        #expect(flat.rgba(40, 30) == 0x000000ff)
+        #expect((1...254).contains(blur.rgba(40, 30) >> 24))
+        #expect(blur.rgba(40, 5) == 0x000000ff)
+        #expect(blur.rgba(53, 30) == 0xffffffff)
+        #expect(blur.rgba(52, 30) == 0x000000ff)
+        #expect(flat.rgba(21, 30) == 0x000000ff)
+        #expect(lens.rgba(21, 30) == 0xffffffff)
+        #expect(lens.rgba(40, 30) == flat.rgba(40, 30))
+    }
+
     @Test func composite() throws {
         let renderer = try MetalBackgroundRenderer()
         let stream = GPURingStream(capacity: 5)

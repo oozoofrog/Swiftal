@@ -112,6 +112,44 @@ let hostView = try SwiftalHostView(root: TelemetryCard(model: model), clearColor
 
 ---
 
+## Spatial 3D Metal Engine (v0.8)
+
+Swiftal 0.8 adds a full 3D spatial rendering, depth-testing, and raycast interaction layer on top of the existing 2D SDF pipeline with **zero layout passes** during camera or layer animations and **zero bytes** retained after `releaseResources(.allRecreatable)`:
+
+| Area | API |
+|---|---|
+| Spatial views | `Viewport3D(id:camera:depthBuffer:debugDepthBuffer:)`, `Surface3D(id:transform:accessibilitySummary:onSummaryPress:)`, `Scene3D(id:transform:debugDepth:build:)`, `Links3D(id:links:segments:)` |
+| Camera & optics | `Camera3D` (`standard2D`, `orbited(yaw:pitch:)`, perspective/orthographic, off-axis `parallaxOffset` / `withParallax(_:)`, `project`, `unprojectRay`), `Transform3D` (`translation`, `rotationEuler`, `scale`, `anchor`, `opacity`, `interactive`, `depthBrightness`) |
+| 3D geometry | `Mesh3D` builders (`box`, `cylinder`, `tube`, `bezierTube`, `line`, `polyline`, custom `Vertex3D`/`Line3DVertex`), `Mesh3DInstance`, `DepthBufferMode` (`.automatic` memoryless on Apple GPU, `.enabled`, `.off`) |
+| Zero-layout runtime | `host.setCamera3D(_:forViewport:)`, `host.playCameraTransition(_:completion:)`, `host.setSpatialTransform(_:forLayer:)`, `host.playSpatialTransition(_:completion:)`, `host.setDebugDepthBuffer(_:forViewport:)` |
+| 2-pass Metal pipeline | Pass 1: opaque lit meshes with depth write (key/fill + specular + Fresnel rim + emissive + debug-depth visualization). Pass 2: depth-tested 2D SDF surfaces, text, sparklines, additive VFX, and glowing 3D lines; 2D scenes keep bit-identical fast paths |
+| Raycast & accessibility | Inverse-homography 3D pointer hit-testing with depth ranking; projected AX frames; recessed `Surface3D` layers with `accessibilitySummary` collapse into a single summary element |
+
+```swift
+Viewport3D(id: "strata") {
+    Surface3D(
+        id: "back",
+        transform: Transform3D(translation: SIMD3(0, 0, -240), depthBrightness: 0.72),
+        accessibilitySummary: "Background telemetry stratum"
+    ) {
+        TelemetryCard(model: model)
+    }
+    Scene3D(id: "chassis") { rect in
+        Mesh3D.box(center: SIMD3(rect.width * 0.5, rect.height * 0.5, -120),
+                   size: SIMD3(140, 80, 40), color: .surface)
+    }
+    Links3D(id: "bus", links: [
+        Link3D(from: SIMD3(200, 120, -240), to: SIMD3(320, 180, 0), color: .cyan, width: 2, lift: 24)
+    ])
+}
+
+// Orbit or focus with 0 layout passes:
+hostView.setCamera3D(Camera3D.standard2D(viewport: size).orbited(yaw: 0.45, pitch: -0.12), forViewport: "strata")
+hostView.playCameraTransition(CameraTransition(viewportID: "strata", from: current, to: focused, timeline: .init(duration: 0.6)))
+```
+
+---
+
 ## Interactive Desktop Primitives (v0.7)
 
 Swiftal 0.7 adds what desktop editors need, still rendered entirely through Metal:
@@ -214,9 +252,9 @@ SwiftalView DSL (@Signal, @ViewBuilder, VStack/HStack/ZStack, ForEach, Shapes)
         │  [swiftal.metal.render — background queue, 3-frame triple buffering]
         ▼
   MetalBackgroundRenderer (SwiftalMetal)
-   ├─ Pass 1: Instanced SDF Uber-Shader (6 primitive kinds, 1 draw call)
-   ├─ Pass 2: Retina CoreText Shelf-Packed Glyph Atlas (1 draw call)
-   └─ Pass 3: Live GPURingStream Sparklines (bypasses layout completely)
+   ├─ Pass 1: Opaque 3D Meshes (lit triangles, memoryless Apple GPU depth buffer when 3D is active)
+   ├─ Pass 2: Depth-Tested Instanced SDF Uber-Shader (2D/3D surfaces, shapes, VFX), Retina CoreText Glyph Atlas, GPURingStream Sparklines, and Glowing 3D Lines
+   └─ Post: Optional CRT monitor shader (phosphor slot-mask, scanlines, Cyberpsychosis VFX, transitions)
         │
         ▼
   SwiftalMetalView (CAMetalLayer + demand-driven CADisplayLink, 0 FPS when idle)
@@ -228,7 +266,7 @@ SwiftalView DSL (@Signal, @ViewBuilder, VStack/HStack/ZStack, ForEach, Shapes)
 | `SwiftalDSL` | SwiftUI-like declarative DSL (`@ViewBuilder`, `@Signal`, layout engine, hit-testing, `SwiftalEngine`) |
 | `SwiftalMetal` | Runtime MSL SDF uber-shader, Retina `GlyphAtlas`, triple-buffered `MetalBackgroundRenderer`, `SwiftalMetalView` |
 | `Swiftal` | Public umbrella (`@_exported import`) + `SwiftalHostView` + headless `SwiftalSnapshot.render(...)` |
-| `SwiftalDemo` | Interactive Cyberpunk Hardware HUD app + `--render-preview <path.png>` headless Metal exporter |
+| `SwiftalDemo` | Interactive Cyberpunk Hardware HUD + `--panel`, `--3d`, `--render-preview <path.png>`, and `--3d-snapshot <dir>` exporters |
 | `SwiftalBench` | 10,000-node declarative UI + 8-stream zero-layout benchmark harness |
 
 ---
@@ -238,15 +276,17 @@ SwiftalView DSL (@Signal, @ViewBuilder, VStack/HStack/ZStack, ForEach, Shapes)
 Requires macOS 14+ with Apple Silicon / Metal GPU and Swift 6.0+.
 
 ```bash
-# Run all 60 unit, layout, Metal GPU, and end-to-end tests
+# Run all 125 unit, layout, Metal GPU, 3D spatial, and end-to-end tests
 swift test
 
 # Run the Release 10,000-node GPU benchmark
 swift run -c release SwiftalBench
 
-# Launch the live interactive HUD window
+# Launch the live interactive HUD window (or --3d for the interactive 3D spatial demo)
 swift run -c release SwiftalDemo
+swift run -c release SwiftalDemo --3d
 
-# Render a headless 2x Retina GPU preview PNG
+# Render headless 2x Retina GPU preview PNGs
 swift run -c release SwiftalDemo --render-preview /tmp/swiftal-preview.png
+swift run -c release SwiftalDemo --3d-snapshot /tmp/swiftal-3d-preview
 ```

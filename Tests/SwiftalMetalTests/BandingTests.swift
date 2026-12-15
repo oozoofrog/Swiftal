@@ -23,8 +23,9 @@ struct BandingTests {
     }
 
     @Test func layoutStaysCompact() {
-        // Same strides as v0.6: the v0.7 fields live in former padding.
-        #expect(MemoryLayout<RenderPrimitive>.stride == 208)
+        // v0.6.1 expanded `GPUEffectDescriptor` (+32 bytes for additive VFX fields);
+        // v0.7 fields live in existing padding, and GPU structs stay unchanged.
+        #expect(MemoryLayout<RenderPrimitive>.stride == 240)
         #expect(MemoryLayout<Instance>.stride == 128)
         #expect(MemoryLayout<SpaceGPU>.stride == 32)
         // Copied into every layout context and text run.

@@ -152,23 +152,56 @@ public enum TextAlignment: Int, Equatable, Hashable, Sendable {
     case trailing = 2
 }
 
+/// System font design (SF Pro, SF Pro Rounded, New York, SF Mono). Ignored for explicit `family` faces.
+public enum FontDesign: Int, Equatable, Hashable, Sendable {
+    case `default` = 0
+    case rounded = 1
+    case serif = 2
+    case monospaced = 3
+}
+
 public struct FontSpec: Equatable, Hashable, Sendable {
+    // Stored order packs the struct into 32 bytes (as in v0.6): it is copied into every layout context.
     public var family: String?
     public var size: Float
+    public var tracking: Float = 0
+    /// Extra points between wrapped lines.
+    public var lineSpacing: Float = 0
     public var weight: FontWeight
     public var monospaced: Bool
     public var monospacedDigits: Bool
-    public var tracking: Float = 0
+    /// Bits 0-1: `design`; bit 2: `italic`.
+    private var traits: UInt8 = 0
+
+    /// System design variant for the system font.
+    public var design: FontDesign {
+        get { FontDesign(rawValue: Int(traits & 0x3)) ?? .default }
+        set { traits = (traits & ~0x3) | UInt8(newValue.rawValue & 0x3) }
+    }
+
+    /// Italic trait (synthesized with an oblique matrix when the face has no italic).
+    public var italic: Bool {
+        get { traits & 0x4 != 0 }
+        set { traits = newValue ? traits | 0x4 : traits & ~0x4 }
+    }
 
     public init(family: String? = nil, size: Float = 13, weight: FontWeight = .regular,
-                monospaced: Bool = false, monospacedDigits: Bool = false, tracking: Float = 0) {
+                monospaced: Bool = false, monospacedDigits: Bool = false, tracking: Float = 0,
+                design: FontDesign = .default, italic: Bool = false, lineSpacing: Float = 0) {
         self.family = family
         self.size = size
         self.weight = weight
         self.monospaced = monospaced
         self.monospacedDigits = monospacedDigits
         self.tracking = tracking
+        self.design = design
+        self.italic = italic
+        self.lineSpacing = lineSpacing
     }
+
+    public func design(_ design: FontDesign) -> FontSpec { var copy = self; copy.design = design; return copy }
+    public func italic(_ value: Bool = true) -> FontSpec { var copy = self; copy.italic = value; return copy }
+    public func lineSpacing(_ value: Float) -> FontSpec { var copy = self; copy.lineSpacing = value; return copy }
 
     public static let body = FontSpec(size: 13, weight: .regular)
     public static let headline = FontSpec(size: 15, weight: .bold)

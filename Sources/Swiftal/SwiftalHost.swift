@@ -8,8 +8,13 @@ import SwiftalMetal
 
 /// Drop-in AppKit host view combining `SwiftalEngine` (background DSL/layout) and
 /// `SwiftalMetalView` (background Metal encoding + demand-driven 120 Hz `CADisplayLink`).
+///
+/// Threading: AppKit events are routed to view handlers (`.onTap`, `.onPointer`, `.onDrag`,
+/// `.onRightClick`, `.onScroll`, `.onMagnify`, control callbacks, `TextField` `onChange` / `onCommit`)
+/// synchronously on the main thread. Host callbacks (`onKeyDown`, `onKeyUp`, `onFlagsChanged`, `onEscape`,
+/// `menuPresenter`) also run on the main thread. Layout and Metal encoding stay on background queues.
 @MainActor
-public final class SwiftalHostView: NSView {
+public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     public let metalView: SwiftalMetalView
     public let engine: SwiftalEngine
 
@@ -27,6 +32,71 @@ public final class SwiftalHostView: NSView {
         get { metalView.onEscape }
         set { metalView.onEscape = newValue }
     }
+
+    /// Key release (main thread). Return true to consume.
+    public var onKeyUp: ((NSEvent) -> Bool)? {
+        get { metalView.onKeyUp }
+        set { metalView.onKeyUp = newValue }
+    }
+
+    /// Modifier key changes (main thread).
+    public var onFlagsChanged: ((NSEvent) -> Void)? {
+        get { metalView.onFlagsChanged }
+        set { metalView.onFlagsChanged = newValue }
+    }
+
+    /// Replaces the default `NSMenu` presentation of `PickerButton` menus (main thread).
+    /// Call `request.onSelect(index)` to choose an option.
+    public var menuPresenter: ((MenuRequest) -> Void)?
+
+    // MARK: Textures
+
+    /// Texture registry shared by every renderer on this host's `SwiftalMetalContext`.
+    public var textures: SwiftalTextureRegistry { metalView.renderer.textures }
+
+    /// Uploads `image` for `ImageView(textureKey:)`. Thread-safe; older revisions are ignored.
+    @discardableResult
+    public func registerTexture(_ image: CGImage, for key: TextureKey) throws -> Bool {
+        try textures.register(image, for: key)
+    }
+
+    @discardableResult
+    public func registerTexture(_ texture: MTLTexture, for key: TextureKey) -> Bool {
+        textures.register(texture, for: key)
+    }
+
+    // MARK: Scroll regions & transform groups
+
+    public var scrollRegions: [ScrollRegionInfo] { engine.scrollRegions }
+    public func scrollOffset(forRegion id: String) -> Point2D { engine.scrollOffset(forRegion: id) }
+    public func setScrollOffset(_ offset: Point2D, forRegion id: String) { engine.setScrollOffset(offset, forRegion: id) }
+    public func scrollBy(deltaX: Float = 0, deltaY: Float = 0, forRegion id: String) {
+        engine.scrollBy(deltaX: deltaX, deltaY: deltaY, forRegion: id)
+    }
+    public var onScrollRegionChange: (@Sendable (String, Point2D) -> Void)? {
+        get { engine.onScrollRegionChange }
+        set { engine.onScrollRegionChange = newValue }
+    }
+
+    /// Pans / zooms `TransformGroup(id:)` on the GPU (zero layout passes).
+    public func setTransform(id: String, offset: Point2D, scale: Float = 1) {
+        engine.setTransform(GroupTransform(offset: offset, scale: scale), forGroup: id)
+    }
+    public func transform(id: String) -> GroupTransform? { engine.transform(forGroup: id) }
+    public var onTransformChange: (@Sendable (String, GroupTransform) -> Void)? {
+        get { engine.onTransformChange }
+        set { engine.onTransformChange = newValue }
+    }
+
+    // MARK: Text editing
+
+    /// Id of the `TextField` / `TextArea` currently edited through the native AppKit editor.
+    public var editingTextInputID: String? { engine.editingTextInputID }
+    /// Native editor overlaid while a text input is focused (`NSTextField`, `NSSecureTextField`, or an
+    /// `NSScrollView` hosting an `NSTextView`).
+    public private(set) var activeTextEditor: NSView?
+    public func beginTextEditing(id: String) { engine.beginTextEditing(id: id) }
+    public func endTextEditing() { engine.endTextEditing() }
 
     public var focusedID: String? { engine.focusedID }
     public func setFocus(id: String?) {
@@ -170,6 +240,231 @@ public final class SwiftalHostView: NSView {
         metalView.onPointerMove = { [weak engine] point in
             engine?.handleHover(at: point)
         }
+        metalView.onPointerEvent = { [weak engine] event in engine?.handlePointer(event) ?? false }
+        metalView.capturedCursor = { [weak engine] in engine?.capturedCursor }
+        metalView.onRightClick = { [weak engine] point, modifiers in
+            engine?.handleRightClick(at: point, modifiers: modifiers) ?? false
+        }
+        metalView.onScrollEvent = { [weak engine] event in engine?.handleScroll(event) ?? false }
+        metalView.onMagnify = { [weak engine] event in engine?.handleMagnify(event) ?? false }
+        metalView.onMouseDownBegin = { [weak self] _ in
+            guard let self, self.engine.editingTextInputID != nil else { return }
+            self.engine.endTextEditing()
+        }
+        engine.onPresentMenu = { [weak self] request in
+            Self.onMain { self?.presentMenu(request) }
+        }
+        engine.onBeginTextEditing = { [weak self] region in
+            Self.onMain { self?.showEditor(region) }
+        }
+        engine.onEndTextEditing = { [weak self] id in
+            Self.onMain { self?.hideEditor(id) }
+        }
+        engine.onGeometryChange = { [weak self] in
+            Self.onMain { self?.repositionEditor() }
+        }
+    }
+
+    private nonisolated static func onMain(_ body: @escaping @MainActor @Sendable () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { body() }
+        } else {
+            DispatchQueue.main.async { MainActor.assumeIsolated { body() } }
+        }
+    }
+
+    /// View rect (top-leading origin) converted to this view's AppKit coordinates.
+    private func appKitRect(_ r: Rect2D) -> NSRect {
+        NSRect(x: CGFloat(r.x), y: bounds.height - CGFloat(r.maxY), width: CGFloat(r.width), height: CGFloat(r.height))
+    }
+
+    public override func layout() {
+        super.layout()
+        repositionEditor()
+    }
+
+    // MARK: Menus
+
+    private final class MenuAction: NSObject {
+        let onSelect: @Sendable (Int) -> Void
+        init(_ onSelect: @escaping @Sendable (Int) -> Void) { self.onSelect = onSelect }
+    }
+
+    private func presentMenu(_ request: MenuRequest) {
+        if let menuPresenter {
+            menuPresenter(request)
+            return
+        }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let action = MenuAction(request.onSelect)
+        for (index, title) in request.options.enumerated() {
+            let item = NSMenuItem(title: title, action: #selector(menuItemChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.state = index == request.selectedIndex ? .on : .off
+            item.representedObject = action
+            menu.addItem(item)
+        }
+        let rect = appKitRect(request.frame)
+        menu.minimumWidth = rect.width
+        menu.popUp(positioning: nil, at: NSPoint(x: rect.minX, y: rect.minY), in: self)
+    }
+
+    @objc private func menuItemChosen(_ sender: NSMenuItem) {
+        (sender.representedObject as? MenuAction)?.onSelect(sender.tag)
+    }
+
+    // MARK: Native text editor portal
+
+    private var editingRegion: TextInputRegion?
+    private var editorFontScale: Float = 0
+
+    private func showEditor(_ region: TextInputRegion) {
+        removeEditorView()
+        editingRegion = region
+        editorFontScale = 0
+        let editor: NSView
+        let responder: NSResponder
+        if region.isMultiline {
+            let scroll = NSScrollView()
+            scroll.hasVerticalScroller = true
+            scroll.autohidesScrollers = true
+            scroll.borderType = .noBorder
+            scroll.drawsBackground = true
+            scroll.backgroundColor = region.backgroundColor.nsColor
+            let text = NSTextView()
+            text.isRichText = false
+            text.allowsUndo = true
+            text.isVerticallyResizable = true
+            text.isHorizontallyResizable = false
+            text.autoresizingMask = [.width]
+            text.textContainer?.widthTracksTextView = true
+            text.drawsBackground = true
+            text.backgroundColor = region.backgroundColor.nsColor
+            text.textColor = region.textColor.nsColor
+            text.insertionPointColor = region.textColor.nsColor
+            text.string = region.text
+            text.delegate = self
+            text.textContainerInset = NSSize(width: max(0, CGFloat(region.padding.width) - 5),
+                                             height: CGFloat(region.padding.height))
+            text.setAccessibilityIdentifier(region.id)
+            scroll.documentView = text
+            editor = scroll
+            responder = text
+        } else {
+            let field = region.isSecure ? NSSecureTextField() : NSTextField()
+            field.stringValue = region.text
+            field.placeholderString = region.placeholder
+            field.isBordered = false
+            field.isBezeled = false
+            field.drawsBackground = true
+            field.backgroundColor = region.backgroundColor.nsColor
+            field.textColor = region.textColor.nsColor
+            field.focusRingType = .none
+            field.usesSingleLineMode = true
+            field.lineBreakMode = .byClipping
+            field.cell?.isScrollable = true
+            field.cell?.wraps = false
+            field.delegate = self
+            field.setAccessibilityIdentifier(region.id)
+            editor = field
+            responder = field
+        }
+        activeTextEditor = editor
+        addSubview(editor, positioned: .above, relativeTo: metalView)
+        repositionEditor()
+        window?.makeFirstResponder(responder)
+    }
+
+    private func removeEditorView() {
+        guard let editor = activeTextEditor else { return }
+        // Clear first so end-editing delegate callbacks triggered by removal are ignored.
+        activeTextEditor = nil
+        editingRegion = nil
+        if let window, let responder = window.firstResponder as? NSView, responder.isDescendant(of: editor) {
+            window.makeFirstResponder(allowsKeyboardFocus ? metalView : nil)
+        }
+        editor.removeFromSuperview()
+    }
+
+    private func hideEditor(_ id: String) {
+        guard editingRegion?.id == id else { return }
+        removeEditorView()
+    }
+
+    /// Keeps the editor aligned with its node through relayouts, scrolling and transform changes.
+    private func repositionEditor() {
+        guard let editor = activeTextEditor, let current = editingRegion else { return }
+        let region = engine.textInputRegion(id: current.id) ?? current
+        editingRegion = region
+        let spaces = engine.currentSpaces()
+        let space = Int(region.scrollGroup) < spaces.count ? spaces[Int(region.scrollGroup)] : .identity
+        let visible = space.visible(region.frame.intersected(with: region.clipRect))
+        editor.isHidden = visible.width <= 0 || visible.height <= 0
+        if editorFontScale != space.scale {
+            editorFontScale = space.scale
+            let base = CoreTextMeasurer.makeCTFont(region.font) as NSFont
+            let font = NSFont(descriptor: base.fontDescriptor, size: base.pointSize * CGFloat(space.scale)) ?? base
+            (editor as? NSTextField)?.font = font
+            ((editor as? NSScrollView)?.documentView as? NSTextView)?.font = font
+        }
+        let frame = space.toView(region.frame)
+        if let field = editor as? NSTextField {
+            let inset = CGFloat(region.padding.width * space.scale) - 2
+            let height = field.intrinsicContentSize.height
+            let outer = appKitRect(frame)
+            field.frame = NSRect(x: outer.minX + inset, y: outer.midY - height / 2,
+                                 width: max(1, outer.width - 2 * inset), height: height)
+        } else {
+            editor.frame = appKitRect(frame).insetBy(dx: 1, dy: 1)
+        }
+    }
+
+    public func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField, field === activeTextEditor,
+              let id = editingRegion?.id else { return }
+        engine.updateTextInput(id: id, text: field.stringValue)
+    }
+
+    public func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard control === activeTextEditor, let id = editingRegion?.id else { return false }
+        if selector == #selector(NSResponder.insertNewline(_:)) {
+            engine.commitTextInput(id: id, text: (control as? NSTextField)?.stringValue ?? "")
+            engine.endTextEditing()
+            return true
+        }
+        if selector == #selector(NSResponder.cancelOperation(_:)) {
+            engine.endTextEditing()
+            return true
+        }
+        return false
+    }
+
+    public func controlTextDidEndEditing(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField, field === activeTextEditor else { return }
+        engine.endTextEditing()
+    }
+
+    public func textDidChange(_ notification: Notification) {
+        guard let text = notification.object as? NSTextView, let id = editingRegion?.id,
+              (activeTextEditor as? NSScrollView)?.documentView === text else { return }
+        engine.updateTextInput(id: id, text: text.string)
+    }
+
+    public func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard (activeTextEditor as? NSScrollView)?.documentView === textView else { return false }
+        if selector == #selector(NSResponder.cancelOperation(_:)) {
+            engine.endTextEditing()
+            return true
+        }
+        return false
+    }
+
+    public func textDidEndEditing(_ notification: Notification) {
+        guard let text = notification.object as? NSTextView,
+              (activeTextEditor as? NSScrollView)?.documentView === text else { return }
+        engine.endTextEditing()
     }
 
     @available(*, unavailable)
@@ -304,10 +599,15 @@ public enum SwiftalSnapshot {
         scrollOffsetY: Float = 0,
         focusedID: String? = nil,
         animationClock: Double = 0,
+        textures: [TextureKey: CGImage] = [:],
+        scrollOffsets: [String: Point2D] = [:],
+        transforms: [String: GroupTransform] = [:],
         device: MTLDevice? = MTLCreateSystemDefaultDevice()
     ) throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
         let renderer = try MetalBackgroundRenderer(device: device)
         for stream in streams { renderer.registerStream(stream) }
+        // Registered into the context's shared registry, so live hosts on the same context see them too.
+        for (key, image) in textures { try renderer.textures.register(image, for: key) }
         let engine = SwiftalEngine(
             root: root,
             consumer: renderer,
@@ -319,7 +619,14 @@ public enum SwiftalSnapshot {
         let image = try renderer.renderOffscreen(scene: scene, streams: streams, crtEnvelope: crtEnvelope,
                                                  screenEffect: screenEffect, envelope: envelope, transition: transition,
                                                  scrollTransition: scrollTransition, scrollOffsetY: scrollOffsetY,
-                                                 focusedID: focusedID, animationClock: animationClock)
+                                                 focusedID: focusedID, animationClock: animationClock,
+                                                 scrollOffsets: scrollOffsets, transforms: transforms)
         return (image, scene, renderer.metrics)
+    }
+}
+
+private extension ColorRGBA {
+    var nsColor: NSColor {
+        NSColor(srgbRed: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: CGFloat(a))
     }
 }

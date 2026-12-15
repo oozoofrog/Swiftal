@@ -90,4 +90,6 @@ enum NodeTag: UInt64 {
     case clip = 0x434C, opacity = 0x4F50, zIndex = 0x5A49, chamfer = 0x4348
     case interaction = 0x494E, card = 0x4344, cardBackground = 0x4344_0001, cardContent = 0x4344_0002
     case implicitGroup = 0x4947
+    case transform = 0x5447, image = 0x494D, shadow = 0x5344, gradient = 0x4744
+    case control = 0x4354, textInput = 0x5449
 }

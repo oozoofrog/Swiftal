@@ -112,6 +112,46 @@ let hostView = try SwiftalHostView(root: TelemetryCard(model: model), clearColor
 
 ---
 
+## Interactive Desktop Primitives (v0.7)
+
+Swiftal 0.7 adds what desktop editors need, still rendered entirely through Metal:
+
+| Area | API |
+|---|---|
+| Z ordering | `.zIndex(_:)` now orders shapes, images, sparklines **and text** together (z bands; one band = v0.6 draw calls) |
+| Pointer | `.onPointer`, `.onDrag` (captured until mouse-up), `.onRightClick(Point2D, KeyModifiers)`, `.onScroll`, `.onMagnify`; host `onKeyUp`, `onFlagsChanged`; new cursors (`.crosshair`, `.iBeam`, `.openHand`, `.closedHand`, `.resizeLeftRight`, `.resizeUpDown`) |
+| Scrolling | Any number of `ScrollView(.horizontal / .vertical / .both, id:)`; per-region offsets (`setScrollOffset(_:forRegion:)`), wheel routed to the innermost region under the pointer |
+| GPU transforms | `TransformGroup(id:offset:scale:interactive:)` / `out.transformed(id:...)`; `host.setTransform(id:offset:scale:)` pans and zooms with **zero layout passes** |
+| Imagery | `ImageView(textureKey:contentMode:cornerRadius:)`, `out.image(rect:textureKey:uvRect:...)`, `host.registerTexture(_:for:)` |
+| Styling | `.shadow(color:radius:offsetX:offsetY:)`, `.linearGradient(startColor:endColor:angleRadians:)`, `FontSpec.design(.rounded / .serif / .monospaced)`, `.italic()`, `.lineSpacing(_:)` |
+| Controls | `Slider`, `Toggle` (`.switch` / `.checkbox`), `SegmentedControl`, `PickerButton` (native `NSMenu`), `TextField` / `TextArea` (native AppKit editor overlaid only while focused: IME, undo, copy/paste, VoiceOver) |
+
+```swift
+struct Inspector: SwiftalView {
+    let model: InspectorModel
+    var body: some SwiftalView {
+        HStack(spacing: 12) {
+            TransformGroup(id: "canvas", interactive: true) {   // drag to pan, pinch / ⌘-scroll to zoom
+                ImageView(textureKey: "artboard", contentMode: .fit, cornerRadius: 8)
+                    .shadow(radius: 12, offsetY: 4)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                TextField(id: "title", text: model.title.value, placeholder: "Title") { model.title.value = $0 }
+                Slider(value: model.opacity.value, in: 0...1) { model.opacity.value = $0 }
+                Toggle(isOn: model.snap.value, label: "Snap to grid") { model.snap.value = $0 }
+                SegmentedControl(options: ["Fill", "Stroke"], selectedIndex: model.mode.value) { model.mode.value = $0 }
+                ScrollView(.horizontal, id: "swatches") { HStack { ForEach(model.swatches) { Swatch($0) } } }
+            }
+            .frame(width: 240)
+        }
+    }
+}
+```
+
+Every view handler, control callback and host callback runs on the main thread; layout and Metal encoding stay on background queues.
+
+---
+
 ## Performance Tiers & How to Use Them
 
 Swiftal separates work into four explicit performance tiers so apps stay at **0% idle CPU** and avoid layout rebuilds during continuous animation:

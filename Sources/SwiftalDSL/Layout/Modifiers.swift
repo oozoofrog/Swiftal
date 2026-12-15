@@ -32,9 +32,13 @@ enum ViewModifierKind: Sendable {
     case opacity(Float)
     case clipped
     case zIndex(Int32)
+    case shadow(color: ColorRGBA, radius: Float, offset: Point2D)
+    case gradient(LinearGradient)
     // Interaction.
     case onTap(@Sendable () -> Void)
     case onHover(@Sendable (Bool) -> Void)
+    // Boxed: the handler set is large and would otherwise widen every modifier value (e.g. `.frame`).
+    indirect case interaction(InteractionHandlers)
 }
 
 extension SwiftalView {
@@ -177,6 +181,55 @@ extension SwiftalView {
         modifier(.onHover(action))
     }
 
+    /// Receives every pointer event (any button) of a press that starts on this view. The press is
+    /// **captured**: `.changed` / `.ended` keep arriving here until the button is released, even when the
+    /// pointer leaves the view (or the window). Invoked on the main thread by `SwiftalHostView`.
+    public func onPointer(_ handler: @escaping @Sendable (PointerEvent) -> Void) -> ModifiedContent<Self> {
+        var handlers = InteractionHandlers()
+        handlers.pointer = handler
+        return modifier(.interaction(handlers))
+    }
+
+    /// Captured left-button drag (`.began` on press, `.changed` while moving, `.ended` on release).
+    public func onDrag(_ handler: @escaping @Sendable (PointerEvent) -> Void) -> ModifiedContent<Self> {
+        onPointer { event in if event.button == .left { handler(event) } }
+    }
+
+    /// Secondary click; the point is in view coordinates (suitable for anchoring a context menu).
+    public func onRightClick(_ handler: @escaping @Sendable (Point2D, KeyModifiers) -> Void) -> ModifiedContent<Self> {
+        var handlers = InteractionHandlers()
+        handlers.rightClick = handler
+        return modifier(.interaction(handlers))
+    }
+
+    /// Two-axis wheel / trackpad scroll over this view. Takes precedence over enclosing `ScrollView`s.
+    public func onScroll(_ handler: @escaping @Sendable (ScrollEvent) -> Void) -> ModifiedContent<Self> {
+        var handlers = InteractionHandlers()
+        handlers.scroll = handler
+        return modifier(.interaction(handlers))
+    }
+
+    /// Trackpad pinch over this view (captured from `.began` to `.ended`).
+    public func onMagnify(_ handler: @escaping @Sendable (MagnifyEvent) -> Void) -> ModifiedContent<Self> {
+        var handlers = InteractionHandlers()
+        handlers.magnify = handler
+        return modifier(.interaction(handlers))
+    }
+
+    // MARK: Shadow & gradient
+
+    /// Soft drop shadow cast by this view's own full-frame background shape (or its frame).
+    public func shadow(color: ColorRGBA = ColorRGBA.black.opacity(0.35), radius: Float = 8,
+                       offsetX: Float = 0, offsetY: Float = 2) -> ModifiedContent<Self> {
+        modifier(.shadow(color: color, radius: radius, offset: Point2D(x: offsetX, y: offsetY)))
+    }
+
+    /// Replaces the fill of this view's own full-frame rounded rect / chamfer / circle / glass background
+    /// with a linear gradient, or paints a gradient rect behind the view when it has none.
+    public func linearGradient(startColor: ColorRGBA, endColor: ColorRGBA, angleRadians: Float = 0) -> ModifiedContent<Self> {
+        modifier(.gradient(LinearGradient(startColor: startColor, endColor: endColor, angleRadians: angleRadians)))
+    }
+
     // MARK: Identity
 
     /// Mixes an explicit stable identity into the `nodeID` of this view and all its descendants.
@@ -257,6 +310,14 @@ extension ModifiedContent: ResolvableView {
             return EffectNode(id: id(.clip), effect: .clip, child: child)
         case .zIndex(let value):
             return EffectNode(id: id(.zIndex), effect: .zIndex(value), child: child)
+        case .shadow(let color, let radius, let offset):
+            return ShadowNode(id: id(.shadow), color: color, radius: radius, offset: offset, child: child)
+        case .gradient(let gradient):
+            return GradientNode(id: id(.gradient), gradient: gradient, child: child)
+        case .interaction(let extra):
+            let node = child as? InteractionNode ?? InteractionNode(id: id(.interaction), handlers: .init(), child: child)
+            node.handlers.merge(extra)
+            return node
         case .focus, .cursor, .accessibility:
             let node = child as? InteractionNode ?? InteractionNode(id: id(.interaction), handlers: .init(), child: child)
             switch modifier {
@@ -282,5 +343,39 @@ extension ModifiedContent: ResolvableView {
             }
             return InteractionNode(id: id(.interaction), handlers: InteractionHandlers(hover: action), child: child)
         }
+    }
+}
+
+extension InteractionHandlers {
+    /// Adds `other`'s handlers; closures already present on both sides are composed (both run).
+    mutating func merge(_ other: InteractionHandlers) {
+        if let next = other.pointer {
+            if let first = pointer { pointer = { first($0); next($0) } } else { pointer = next }
+        }
+        if let next = other.rightClick {
+            if let first = rightClick { rightClick = { first($0, $1); next($0, $1) } } else { rightClick = next }
+        }
+        if let next = other.scroll {
+            if let first = scroll { scroll = { first($0); next($0) } } else { scroll = next }
+        }
+        if let next = other.magnify {
+            if let first = magnify { magnify = { first($0); next($0) } } else { magnify = next }
+        }
+        if let next = other.tap {
+            if let first = tap { tap = { first(); next() } } else { tap = next }
+        }
+        if let next = other.hover {
+            if let first = hover { hover = { first($0); next($0) } } else { hover = next }
+        }
+        if let next = other.adjust {
+            if let first = adjust { adjust = { first($0); next($0) } } else { adjust = next }
+        }
+        cursor = cursor ?? other.cursor
+        accessibility = accessibility ?? other.accessibility
+        focusID = focusID ?? other.focusID
+        activate = activate ?? other.activate
+        menu = menu ?? other.menu
+        textInput = textInput ?? other.textInput
+        panZoom = panZoom ?? other.panZoom
     }
 }

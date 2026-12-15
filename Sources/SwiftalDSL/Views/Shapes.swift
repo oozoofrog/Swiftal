@@ -6,6 +6,8 @@ public struct RoundedRect: SwiftalView {
     public let cornerRadius: Float
     public let fill: ColorRGBA
 
+    // Keep this at <= 24 bytes: larger values are heap-boxed by the `as? any ResolvableView` cast in
+    // `resolveView`, once per node. Gradients go through `.linearGradient(...)` instead.
     public init(cornerRadius: Float = 8, fill: ColorRGBA = .surface) {
         self.cornerRadius = cornerRadius
         self.fill = fill
@@ -19,6 +21,7 @@ public struct Circle: SwiftalView {
     public let ringWidth: Float
     public let sweep: Float
 
+    // 24 bytes, the inline existential buffer size (see `RoundedRect`).
     public init(fill: ColorRGBA = .cyan, ringWidth: Float = 0, sweep: Float = 1) {
         self.fill = fill
         self.ringWidth = ringWidth

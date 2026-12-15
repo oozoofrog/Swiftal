@@ -257,7 +257,7 @@ final class TextNode: LayoutNode {
             opacity: emitter.opacity,
             clipRect: emitter.clip,
             zIndex: emitter.zIndex,
-            nodeID: id, lineLimit: lineLimit, truncationMode: truncationMode
+            nodeID: id, scrollGroup: emitter.space, lineLimit: lineLimit, truncationMode: truncationMode
         ))
     }
 }
@@ -314,6 +314,7 @@ final class ShapeNode: LayoutNode {
         primitive.opacity = template.opacity * emitter.opacity
         primitive.zIndex = emitter.zIndex
         primitive.nodeID = id
+        primitive.scrollGroup = emitter.space
         if let stream { emitter.register(stream) }
         emitter.primitives.append(primitive)
     }
@@ -361,7 +362,8 @@ final class LineNode: LayoutNode {
             param0: x1, param1: y1, param2: x2, param3: y2,
             clipRect: emitter.clip,
             zIndex: emitter.zIndex,
-            nodeID: id
+            nodeID: id,
+            scrollGroup: emitter.space
         ))
     }
 }
@@ -385,8 +387,24 @@ final class CanvasNode: LayoutNode {
     override func emit(_ emitter: Emitter) {
         var canvas = PrimitiveEmitter(bounds: frame)
         draw(frame, &canvas)
+        // Local `transformed` scopes become global GPU spaces (parents first, so ids stay ordered).
+        var spaces = [emitter.space]
+        for local in canvas.transformSpaces {
+            let parent = spaces[Int(local.parent)]
+            let groupId = emitter.allocateSpace()
+            let clip = local.parent == 0 ? emitter.clip : .infinite
+            emitter.transformRegions.append(TransformRegionInfo(
+                id: local.id, groupId: groupId, frame: local.frame, declared: local.declared,
+                parentGroup: UInt16(truncatingIfNeeded: parent), clipRect: clip, clips: local.clips,
+                zIndex: emitter.zIndex))
+            spaces.append(UInt32(groupId))
+        }
+        func resolve(_ local: UInt32, clip: Rect2D) -> (UInt32, Rect2D) {
+            guard local > 0, Int(local) < spaces.count else { return (emitter.space, clip.intersected(with: emitter.clip)) }
+            return (spaces[Int(local)], clip)
+        }
         for var primitive in canvas.primitives {
-            primitive.clipRect = primitive.clipRect.intersected(with: emitter.clip)
+            (primitive.scrollGroup, primitive.clipRect) = resolve(primitive.scrollGroup, clip: primitive.clipRect)
             primitive.opacity *= emitter.opacity
             primitive.zIndex = primitive.zIndex &+ emitter.zIndex
             if primitive.nodeID == 0 { primitive.nodeID = id }
@@ -394,7 +412,7 @@ final class CanvasNode: LayoutNode {
             emitter.primitives.append(primitive)
         }
         for var run in canvas.textRuns {
-            run.clipRect = run.clipRect.intersected(with: emitter.clip)
+            (run.scrollGroup, run.clipRect) = resolve(run.scrollGroup, clip: run.clipRect)
             run.opacity *= emitter.opacity
             run.zIndex = run.zIndex &+ emitter.zIndex
             if run.nodeID == 0 { run.nodeID = id }
@@ -627,7 +645,8 @@ final class ChamferNode: LayoutNode {
                 opacity: emitter.opacity,
                 clipRect: emitter.clip,
                 zIndex: emitter.zIndex,
-                nodeID: id
+                nodeID: id,
+                scrollGroup: emitter.space
             ))
         }
     }

@@ -2,6 +2,7 @@ import AppKit
 import QuartzCore
 import SwiftalCore
 
+/// Pure-Metal AppKit view. Every callback below is invoked on the main thread (AppKit event delivery).
 @MainActor
 public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     public nonisolated let renderer: MetalBackgroundRenderer
@@ -45,6 +46,25 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     /// Return true to consume the click, or false to let AppKit handle it.
     public var onPointerTap: ((Point2D) -> Bool)?
     public var onPointerMove: ((Point2D?) -> Void)?
+    /// Full pointer stream (left button: began / changed / ended). Return true from `.began` to capture the
+    /// pointer: subsequent drags and the mouse-up are delivered even outside the view until release.
+    /// When set, `onPointerTap` still runs first on mouse-down (v0.6 tap semantics).
+    public var onPointerEvent: ((PointerEvent) -> Bool)?
+    /// Secondary click (right button or control-click). Return true to consume.
+    public var onRightClick: ((Point2D, KeyModifiers) -> Bool)?
+    /// Two-axis wheel / trackpad scroll. Return true to consume; false falls back to `onScroll` / primary scroll.
+    public var onScrollEvent: ((ScrollEvent) -> Bool)?
+    /// Trackpad pinch. Return true to consume.
+    public var onMagnify: ((MagnifyEvent) -> Bool)?
+    /// Key release. Return true to consume.
+    public var onKeyUp: ((NSEvent) -> Bool)?
+    /// Modifier key changes (shift, command, option, control).
+    public var onFlagsChanged: ((NSEvent) -> Void)?
+    /// Called before any mouse-down routing (used by the host to dismiss an active text editor).
+    public var onMouseDownBegin: ((Point2D) -> Void)?
+    /// Cursor to keep while a pointer capture is active (e.g. `.closedHand` while panning).
+    public var capturedCursor: (() -> PointerCursor?)?
+    private var pointerCaptured = false
 
     private let surface = CAMetalLayer()
     private var driver: MetalFrameDriver?
@@ -82,6 +102,12 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     public nonisolated func setScrollOffsetY(_ offset: Float) { renderer.setScrollOffsetY(offset) }
     public nonisolated func setFocus(id: String?) { renderer.setFocus(id: id) }
     public nonisolated func registerStream(_ stream: GPURingStream) { renderer.registerStream(stream) }
+    public nonisolated func setScrollOffset(_ offset: Point2D, forRegion id: String) {
+        renderer.setScrollOffset(offset, forRegion: id)
+    }
+    public nonisolated func setTransform(_ transform: GroupTransform, forGroup id: String) {
+        renderer.setTransform(transform, forGroup: id)
+    }
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         if let window {
@@ -170,32 +196,121 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
         return Point2D(x: Float(location.x - bounds.minX), y: Float(bounds.maxY - location.y))
     }
 
+    private var lastPointer = Point2D.zero
+
+    private func pointerEvent(_ phase: PointerPhase, _ event: NSEvent, button: PointerButton = .left) -> PointerEvent {
+        let location = point(event)
+        let delta = Point2D(x: location.x - lastPointer.x, y: location.y - lastPointer.y)
+        lastPointer = location
+        return PointerEvent(phase: phase, location: location, delta: phase == .began ? .zero : delta, button: button,
+                            modifiers: KeyModifiers(event.modifierFlags), clickCount: event.clickCount)
+    }
+
     public override func mouseDown(with event: NSEvent) {
         if allowsKeyboardFocus { window?.makeFirstResponder(self) }
-        if onPointerTap?(point(event)) != true {
+        let location = point(event)
+        onMouseDownBegin?(location)
+        // Control-click is the macOS secondary click.
+        if event.modifierFlags.contains(.control), let onRightClick,
+           onRightClick(location, KeyModifiers(event.modifierFlags)) {
+            return
+        }
+        let tapped = onPointerTap?(location) == true
+        let captured = onPointerEvent?(pointerEvent(.began, event)) == true
+        pointerCaptured = captured
+        if captured { applyCursor(at: location) }
+        if !tapped && !captured {
             super.mouseDown(with: event)
         }
     }
+
+    public override func mouseDragged(with event: NSEvent) {
+        if pointerCaptured {
+            _ = onPointerEvent?(pointerEvent(.changed, event))
+            applyCursor(at: point(event))
+        } else {
+            updatePointer(point(event))
+        }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        guard pointerCaptured else { super.mouseUp(with: event); return }
+        pointerCaptured = false
+        _ = onPointerEvent?(pointerEvent(.ended, event))
+        updatePointer(point(event))
+    }
+
+    public override func rightMouseDown(with event: NSEvent) {
+        let location = point(event)
+        onMouseDownBegin?(location)
+        if onRightClick?(location, KeyModifiers(event.modifierFlags)) != true {
+            super.rightMouseDown(with: event)
+        }
+    }
+
+    public override func otherMouseDown(with event: NSEvent) {
+        onMouseDownBegin?(point(event))
+        super.otherMouseDown(with: event)
+    }
+
     public override func mouseEntered(with event: NSEvent) { updatePointer(point(event)) }
     public override func mouseMoved(with event: NSEvent) { updatePointer(point(event)) }
-    public override func mouseDragged(with event: NSEvent) { updatePointer(point(event)) }
-    public override func mouseExited(with event: NSEvent) { updatePointer(nil) }
+    public override func mouseExited(with event: NSEvent) {
+        if pointerCaptured { return }
+        updatePointer(nil)
+    }
 
     private func updatePointer(_ point: Point2D?) {
-        let cursor = point.flatMap { renderer.submittedScene?.hitRegion(at: $0, scrollOffsetY: renderer.scrollOffsetY)?.cursor }
-        (cursor == .pointingHand ? NSCursor.pointingHand : NSCursor.arrow).set()
+        if !pointerCaptured { applyCursor(at: point) }
         onPointerMove?(point)
+    }
+
+    private func applyCursor(at point: Point2D?) {
+        let cursor = pointerCaptured ? capturedCursor?() : nil
+        (cursor ?? point.flatMap { renderer.hitRegion(at: $0)?.cursor } ?? .arrow).nsCursor.set()
     }
 
     public override func scrollWheel(with event: NSEvent) {
         let location = point(event)
+        let scale: Float = event.hasPreciseScrollingDeltas ? 1 : 16
+        if let onScrollEvent {
+            let wheel = ScrollEvent(location: location, deltaX: Float(event.scrollingDeltaX) * scale,
+                                    deltaY: Float(event.scrollingDeltaY) * scale,
+                                    isPrecise: event.hasPreciseScrollingDeltas,
+                                    modifiers: KeyModifiers(event.modifierFlags))
+            if onScrollEvent(wheel) {
+                updatePointer(location)
+                return
+            }
+        }
         guard let scene = renderer.submittedScene, scene.scrollOverflow > 0, scene.scrollViewport.contains(location) else {
             super.scrollWheel(with: event)
             return
         }
-        let delta = -Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 1 : 16)
+        let delta = -Float(event.scrollingDeltaY) * scale
         if let onScroll { onScroll(delta) } else { renderer.scrollBy(deltaY: delta) }
         updatePointer(location)
+    }
+
+    public override func magnify(with event: NSEvent) {
+        let phase: PointerPhase = switch event.phase {
+        case .began, .mayBegin: .began
+        case .ended: .ended
+        case .cancelled: .cancelled
+        default: .changed
+        }
+        let pinch = MagnifyEvent(location: point(event), magnification: Float(event.magnification), phase: phase,
+                                 modifiers: KeyModifiers(event.modifierFlags))
+        if onMagnify?(pinch) != true { super.magnify(with: event) }
+    }
+
+    public override func keyUp(with event: NSEvent) {
+        if onKeyUp?(event) != true { super.keyUp(with: event) }
+    }
+
+    public override func flagsChanged(with event: NSEvent) {
+        onFlagsChanged?(event)
+        super.flagsChanged(with: event)
     }
 
     public override func keyDown(with event: NSEvent) {
@@ -248,6 +363,36 @@ private extension AccessibilityRole {
         case .header: NSAccessibility.Role(rawValue: "AXHeading")
         case .group: .group
         case .slider: .slider
+        case .popUpButton: .popUpButton
+        case .textField: .textField
+        }
+    }
+}
+
+extension KeyModifiers {
+    /// Device-independent AppKit modifier flags mapped to Swiftal modifiers.
+    public init(_ flags: NSEvent.ModifierFlags) {
+        var value = KeyModifiers()
+        if flags.contains(.shift) { value.insert(.shift) }
+        if flags.contains(.command) { value.insert(.command) }
+        if flags.contains(.option) { value.insert(.option) }
+        if flags.contains(.control) { value.insert(.control) }
+        self = value
+    }
+}
+
+extension PointerCursor {
+    /// AppKit cursor for this Swiftal cursor.
+    @MainActor public var nsCursor: NSCursor {
+        switch self {
+        case .arrow: .arrow
+        case .pointingHand: .pointingHand
+        case .crosshair: .crosshair
+        case .iBeam: .iBeam
+        case .openHand: .openHand
+        case .closedHand: .closedHand
+        case .resizeLeftRight: .resizeLeftRight
+        case .resizeUpDown: .resizeUpDown
         }
     }
 }
@@ -274,8 +419,9 @@ private final class PanelElement: NSAccessibilityElement {
     }
 
     override func accessibilityFrame() -> NSRect {
-        guard let renderer else { return .zero }
-        let rect = node.visibleFrame(scrollOffsetY: renderer.scrollOffsetY)
+        guard let renderer, let scene = renderer.submittedScene else { return .zero }
+        let rect = scene.visibleRect(node.frame, clipRect: node.clipRect, group: node.scrollGroup,
+                                     spaces: renderer.currentSpaces())
         guard rect.width > 0, rect.height > 0 else { return .zero }
         return NSRect(x: screenFrame.minX + CGFloat(rect.x), y: screenFrame.maxY - CGFloat(rect.maxY),
                       width: CGFloat(rect.width), height: CGFloat(rect.height))

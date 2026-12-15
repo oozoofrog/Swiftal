@@ -16,13 +16,25 @@ public enum PrimitiveKind: UInt32, Equatable, Hashable, Sendable {
     case glassPanel = 5
     /// Zero-copy GPU ring-buffer sparkline slot (`streamID` selects a registered `GPURingStream`, `param0`: stroke width, `param1`: fill alpha, `param2`: reserved slots or zero to stretch).
     case sparklineSlot = 6
+    /// RGBA texture quad (`streamID` = `TextureKey.id`, `param0...3` = normalized UV rect, `cornerRadius`,
+    /// `fill` = multiplicative tint, `contentMode` = fit / fill / stretch).
+    case image = 7
+    /// Soft drop shadow (`fill` = shadow colour, `glowRadius` = blur radius, `cornerRadius`,
+    /// `param0` = casting shape: 0 rounded rect, 1 chamfer, 2 circle). Frame already includes the offset.
+    case shadow = 8
 }
 
 /// Flat POD-friendly render primitive emitted by SwiftalDSL's background layout pass
 /// and uploaded directly to a triple-buffered Metal instance buffer.
 public struct RenderPrimitive: Equatable, Sendable {
+    // v0.7 fields sit in former padding (after `kind` and `streamID`), so the struct stays 208 bytes:
+    // 10k-node scenes copy every primitive through layout, emit and upload.
     public var frame: Rect2D
     public var kind: PrimitiveKind
+    /// Bits 0-1: `ImageContentMode`; bit 7: linear gradient present.
+    package var styleFlags: UInt8
+    /// Gradient angle as a fraction of a full turn (`LinearGradient.packAngle`).
+    package var gradientAngleBits: UInt16
     public var fill: ColorRGBA
     public var borderColor: ColorRGBA
     public var borderWidth: Float
@@ -36,10 +48,41 @@ public struct RenderPrimitive: Equatable, Sendable {
     public var clipRect: Rect2D
     public var zIndex: Int32
     public var streamID: UInt32
+    /// Gradient end colour, RGBA8 (`LinearGradient.packColor`); the start colour is `fill`.
+    package var gradientEndRGBA: UInt32
     public var nodeID: UInt64
     public var scrollGroup: UInt32
     public var effect: GPUEffectDescriptor?
     public var motion: PrimitiveMotion
+    package static let gradientBit: UInt8 = 0x80
+
+    package var hasGradient: Bool { styleFlags & Self.gradientBit != 0 }
+
+    /// Optional linear gradient for rounded rects, chamfers, circles and glass panels.
+    /// The start colour is stored in `fill`, so assigning a gradient also sets `fill`. The end colour is kept
+    /// at 8 bits per channel and the angle at 1/65536 of a turn.
+    public var gradient: LinearGradient? {
+        get {
+            hasGradient ? LinearGradient(startColor: fill, endColor: LinearGradient.unpackColor(gradientEndRGBA),
+                                         angleRadians: LinearGradient.unpackAngle(gradientAngleBits)) : nil
+        }
+        set {
+            if let newValue {
+                fill = newValue.startColor
+                gradientEndRGBA = LinearGradient.packColor(newValue.endColor)
+                gradientAngleBits = LinearGradient.packAngle(newValue.angleRadians)
+                styleFlags |= Self.gradientBit
+            } else {
+                styleFlags &= ~Self.gradientBit
+            }
+        }
+    }
+
+    /// Image fitting for `.image` primitives.
+    public var contentMode: ImageContentMode {
+        get { ImageContentMode(rawValue: styleFlags & 0x3) ?? .stretch }
+        set { styleFlags = (styleFlags & ~0x3) | newValue.rawValue }
+    }
 
     public init(
         frame: Rect2D,
@@ -62,8 +105,13 @@ public struct RenderPrimitive: Equatable, Sendable {
         scrollGroup: UInt32 = 0,
         effect: GPUEffectDescriptor? = nil
     ) {
+        // Same signature and trivial body as v0.6 so it stays inlinable in the layout hot path;
+        // set `gradient` / `contentMode` afterwards.
         self.scrollGroup = scrollGroup
         self.effect = effect
+        self.gradientEndRGBA = 0
+        self.gradientAngleBits = 0
+        self.styleFlags = 0
         self.frame = frame
         self.kind = kind
         self.fill = fill
@@ -161,6 +209,12 @@ public struct RenderScene: Equatable, Sendable {
     public var hitRegions: [HitRegion]
     public var revision: UInt64
     public var layoutDurationUs: Double
+    /// Every `ScrollView` in emission order (group ids ascending). The first is the legacy primary region.
+    public var scrollRegions: [ScrollRegionInfo]
+    /// Every `TransformGroup` / `PrimitiveEmitter.transformed` space in emission order.
+    public var transformRegions: [TransformRegionInfo]
+    /// Editable `TextField` / `TextArea` regions.
+    public var textInputRegions: [TextInputRegion]
 
     public init(
         viewport: Size2D = .zero,
@@ -173,8 +227,14 @@ public struct RenderScene: Equatable, Sendable {
         layoutDurationUs: Double = 0,
         accessibilityNodes: [AccessibilityNode] = [],
         scrollViewport: Rect2D = .zero,
-        scrollContentHeight: Float = 0
+        scrollContentHeight: Float = 0,
+        scrollRegions: [ScrollRegionInfo] = [],
+        transformRegions: [TransformRegionInfo] = [],
+        textInputRegions: [TextInputRegion] = []
     ) {
+        self.scrollRegions = scrollRegions
+        self.transformRegions = transformRegions
+        self.textInputRegions = textInputRegions
         self.accessibilityNodes = accessibilityNodes
         self.scrollViewport = scrollViewport
         self.scrollContentHeight = scrollContentHeight
@@ -188,28 +248,17 @@ public struct RenderScene: Equatable, Sendable {
         self.layoutDurationUs = layoutDurationUs
     }
 
+    /// Vertical overflow of the primary scroll region (legacy single-ScrollView API).
     public var scrollOverflow: Float { max(0, scrollContentHeight - scrollViewport.height) }
 
-    /// Topmost hit region containing `point` (respecting clipRect, zIndex, and paint order).
+    /// Topmost hit region containing `point` (respecting clips, zIndex, and paint order).
+    /// `scrollOffsetY` applies to the primary scroll region only; see `hitRegion(at:spaces:where:)`.
     public func hitTest(_ point: Point2D, scrollOffsetY: Float = 0) -> UInt64? {
         hitRegion(at: point, scrollOffsetY: scrollOffsetY)?.nodeID
     }
 
     public func hitRegion(at point: Point2D, scrollOffsetY: Float = 0) -> HitRegion? {
-        var best: HitRegion?
-        for region in hitRegions {
-            var local = point
-            if region.scrollGroup > 0 { local.y += scrollOffsetY }
-            guard region.frame.contains(local), region.clipRect.contains(point) else { continue }
-            if let current = best {
-                if region.zIndex > current.zIndex || (region.zIndex == current.zIndex && region.order >= current.order) {
-                    best = region
-                }
-            } else {
-                best = region
-            }
-        }
-        return best
+        hitRegion(at: point, spaces: legacySpaces(scrollOffsetY: scrollOffsetY))
     }
 }
 
@@ -220,6 +269,10 @@ public protocol SwiftalSceneConsumer: AnyObject, Sendable {
     func setFocus(id: String?)
     func submit(scene: RenderScene)
     func registerStream(_ stream: GPURingStream)
+    /// Scroll offset of the region with `ScrollRegionInfo.id == id` (zero layout passes).
+    func setScrollOffset(_ offset: Point2D, forRegion id: String)
+    /// Pan / zoom of the transform group with `TransformRegionInfo.id == id` (zero layout passes).
+    func setTransform(_ transform: GroupTransform, forGroup id: String)
 }
 
 /// Per-frame transform and phosphor intensity for the rendered content.
@@ -306,4 +359,6 @@ extension SwiftalSceneConsumer {
     public func playScrollTransition(_ transition: ScrollTransition) { setScrollOffsetY(transition.to) }
     public func setScrollOffsetY(_ offset: Float) {}
     public func setFocus(id: String?) {}
+    public func setScrollOffset(_ offset: Point2D, forRegion id: String) {}
+    public func setTransform(_ transform: GroupTransform, forGroup id: String) {}
 }

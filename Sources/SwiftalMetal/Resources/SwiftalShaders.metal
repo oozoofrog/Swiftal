@@ -48,6 +48,13 @@ Uniforms envelope(Uniforms u, constant Presentation &a) {
         u.beam = float4(beam, 4, glow*(1-expand), glow*(1-beam));
         u.raster = float2(.4f,.28f)*flash;
     }
+    if (a.crt.x == 4) {
+        // Impact: one smooth 0.25 s Gaussian phosphor pulse, peak 0.28 (WCAG 2.3.1 single flash).
+        float e = u.clock - a.crtTime.x;
+        float z = (e - .125f) / .042f;
+        float pulse = e >= 0 && e <= .25f ? exp(-.5f*z*z) : 0;
+        u.flash += .28f * saturate(a.crt.y) * pulse;
+    }
     return u;
 }
 struct Vertex {
@@ -96,6 +103,7 @@ vertex Vertex shapeVertex(uint v [[vertex_id]], uint i [[instance_id]],
         pad += s.style.y * .5f;
     }
     if (s.info.x == 6) pad = 0;
+    else if (s.info.y >= 7) pad += 2; // Jittered outlines and bloom tails reach past the frame.
     float2 p = mix(lo-pad,hi+pad,corner(v));
     float offset = (s.info.w & 1) ? scroll(u.clock,a) : 0;
     return {project(p-float2(0,offset),u),p,seg,i,u.pixel,offset};
@@ -124,7 +132,11 @@ vertex float4 screenVertex(uint v [[vertex_id]]) {
 struct CRTControls {
     float curvature, scanlines, grille, aberration;
     float vignette, bloom, glitch, time;
+    float4 tear; // normalized UV min.xy, max.xy; active when z > x
+    float strain, fury, blackwall, trail; // trail < 0 encodes Reduce Motion
 };
+static_assert(sizeof(CRTControls) == 64, "CRTControls must stay 64 inline fragment bytes");
+float sq(float x) { return x*x; }
 float crtHash(float2 p) {
     float3 q = fract(p.xyx * float3(.1031f, .1030f, .0973f));
     q += dot(q, q.yzx + 33.33f);
@@ -135,8 +147,10 @@ fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene
                                constant Uniforms &u [[buffer(2)]],
                                constant Presentation &a [[buffer(3)]]) {
     CRTControls fx = controls;
+    bool still = fx.trail < 0;
     if (a.state.w > 0) fx.time += u.clock;
-    if (a.crt.x == 3) {
+    bool burst = a.crt.x == 3;
+    if (burst) {
         float t = progress(u.clock,a.crtTime);
         fx.glitch += a.crt.y * (1-smoothstep(.15f,1.f,t));
         fx.time += u.clock + a.crt.z;
@@ -147,7 +161,18 @@ fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene
     c *= 1 + fx.curvature * dot(c, c);
     if (any(abs(c) > 1.f)) return 0;
     float2 uv = c * .5f + .5f;
-    float g = saturate(fx.glitch);
+    float2 screenUV = uv;
+    float g = still ? 0.f : saturate(fx.glitch);
+    // A tear rect confines the full glitch to a feathered region. Outside it, the glitch
+    // is capped so numeric readouts never shear.
+    bool localized = fx.tear.z > fx.tear.x;
+    float inside = 0;
+    if (localized) {
+        float2 m = smoothstep(fx.tear.xy, fx.tear.xy + .015f, uv)
+                 * (1 - smoothstep(fx.tear.zw - .015f, fx.tear.zw, uv));
+        inside = m.x * m.y;
+        g = mix(min(g, .04f), g, inside);
+    }
     float3 noise = 0;
     if (g > .001f) {
         float t = floor(fx.time * 24);
@@ -156,10 +181,18 @@ fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene
         float tear = step(.62f, crtHash(coarse)) * (crtHash(coarse + 3) - .5f) * .065f
                    + step(.78f, crtHash(fine)) * (crtHash(fine + 5) - .5f) * .022f;
         uv += g * float2(tear + sin(fx.time * 89) * .003f, cos(fx.time * 67) * .002f);
+        if (inside > 0) {
+            // Relic block-mosh: sparse blocks slide inside the tear rect only.
+            float2 block = floor(screenUV * float2(32, 18));
+            float pick = step(.84f, crtHash(block + t * .61f));
+            uv += inside * g * pick * (float2(crtHash(block + 7), crtHash(block + 13)) - .5f) * float2(.06f, .025f);
+        }
         float line = crtHash(float2(floor(pixel.y), t));
         float snow = crtHash(floor(pixel.xy) + t);
         float3 tint = line > .99f ? float3(1) : (line > .98f ? float3(1,1,0) : float3(0,1,1));
-        noise = g * snow * (.055f + step(.965f, line) * tint * .7f);
+        // WCAG 2.3.1: the 24 Hz tinted rows stay at or below 0.05 outside glitch transitions.
+        float rows = burst ? g * .7f : min(g * .7f, .05f);
+        noise = snow * (g * .055f + step(.965f, line) * tint * rows);
     }
     // Gentle phosphor-cell snap gives discrete CRT pixel tactility while keeping small UI text crisp.
     float2 cell = float2(3.f, 4.f);
@@ -181,6 +214,18 @@ fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene
                  + scene.sample(linearClamp, sampleUV + float2(0,d.y)).rgb
                  + scene.sample(linearClamp, sampleUV - float2(0,d.y)).rgb) * .25f;
     rgb += fx.bloom * glow * smoothstep(.24f, .82f, max3(glow.r, glow.g, glow.b)) + noise;
+    if (fx.trail > 0) {
+        // Sandevistan: three spatial hue taps, no history textures. Only light brighter
+        // than this pixel leaves a ghost, so flat backgrounds keep their color.
+        float lit = max3(center.r, center.g, center.b);
+        float2 stepUV = float2(1, .35f) * texel * (2.f + 6.f * fx.trail);
+        const float3 hue[3] = {float3(0,1,1), float3(.2f,1,.35f), float3(1,0,1)};
+        const float weight[3] = {.28f, .16f, .08f};
+        for (int k = 0; k < 3; ++k) {
+            float4 tap = scene.sample(linearClamp, sampleUV - stepUV * float(k + 1));
+            rgb += fx.trail * weight[k] * hue[k] * max(0.f, max3(tap.r, tap.g, tap.b) - lit);
+        }
+    }
     // Energy-preserving phosphor gain so physical mask + scanline trenches stay bright and vivid.
     rgb *= 1.f + .26f * fx.scanlines + .22f * fx.grille;
     // Dynamic electron-beam scanline profile (bright neon expands beam width; dark areas carve deep trenches).
@@ -197,6 +242,25 @@ fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene
     float brickGap = smoothstep(0.f, .16f, slotY) * smoothstep(1.f, .82f, slotY);
     float3 mask = mix(float3(1.f), triadMask * mix(.76f, 1.06f, brickGap), fx.grille);
     rgb *= mask * scan * (1 - fx.vignette * dot(c,c) * .5f);
+    if (fx.fury > 0) {
+        // Fury: peripheral heartbeat, amber to crimson with strain. 154/256 Hz (~0.6 Hz)
+        // keeps the phase seamless across the 256 s clock wrap.
+        float edge = smoothstep(.55f, 1.f, max(abs(c.x), abs(c.y)));
+        float ph = fract(fx.time * .6015625f);
+        float hb = still ? 0 : saturate(exp(-sq((ph - .08f) / .045f)) + .65f * exp(-sq((ph - .26f) / .05f)));
+        float3 tint = mix(float3(1, .62f, .08f), float3(.86f, .03f, .12f), saturate(fx.strain));
+        rgb = mix(rgb, tint, edge * fx.fury * (.18f + .12f * hb));
+    }
+    float rim = min(screenUV.y, 1 - screenUV.y);
+    if (fx.blackwall > 0 && rim < .025f) {
+        // Blackwall: crimson/black noise crawling along the top and bottom rim only.
+        float crawl = still ? 0 : fx.time;
+        float n = .6f * crtHash(float2(floor(pixel.x / 3.f - crawl * 26.f), floor(pixel.y / 2.f)))
+                + .4f * crtHash(float2(floor(pixel.x / 7.f + crawl * 11.f), floor(pixel.y / 3.f) + 5.f));
+        float depth = 1 - rim / .025f;
+        float3 ink = mix(float3(0), float3(.55f, 0, .06f), n);
+        rgb = mix(rgb, ink, fx.blackwall * depth * smoothstep(.2f, .8f, n));
+    }
     return float4(saturate(rgb) * center.a, center.a);
 }
 
@@ -268,6 +332,146 @@ float pattern(Instance s, float2 p, float2 size, float clock, float epoch, float
     }
     }
 }
+// Additive VFX kinds (info.y >= 7). info.z packs seed (bits 0-15), intensity / 128
+// (bits 16-23) and flags (bit 24: frozen at phase for Reduce Motion).
+float vh(float a, float b) { return crtHash(float2(a, b)); }
+// Premultiplied light whose RGB may exceed alpha, so white-hot cores saturate to pure
+// white instead of being clamped by phosphor(). Only the envelope alpha and opacity scale it.
+float4 vfxShade(float3 light, float a, float opacity, Uniforms u) {
+    float3 rgb = light * u.brightness + u.flash * saturate(a);
+    return float4(rgb, saturate(a) * .45f) * (u.alpha * opacity);
+}
+// False once a one-shot (motion.w > 0) has not started or has expired, so it fades to nothing.
+bool vfxClock(Instance s, float clock, float epoch, thread float &cycles, thread float &progress) {
+    float epochs = epoch - float(int(s.info.w) >> 1);
+    float local = clock - s.motion.z;
+    float elapsed = epochs * 256.f + local;
+    bool oneShot = s.motion.w > 0;
+    if (oneShot && (elapsed < 0 || elapsed > s.motion.w)) return false;
+    if ((s.info.z >> 24) & 1u) {
+        cycles = s.motion.y;
+    } else {
+        float c = 0;
+        if (epochs > 0 || (epochs == 0 && local >= 0))
+            c = fract(epochs * fract(256.f * s.motion.x)) + local * s.motion.x;
+        cycles = c + s.motion.y;
+    }
+    progress = oneShot && !((s.info.z >> 24) & 1u) ? saturate(elapsed / s.motion.w) : fract(cycles);
+    return true;
+}
+// Six-segment midpoint-displaced bolt plus two forks off vertices 2 and 4.
+float arcDistance(float2 p, float2 a, float2 b, float step, float seed, thread float &fork) {
+    float2 ab = b - a;
+    float len = max(length(ab), 1e-3f);
+    float2 dir = ab / len, n = float2(-dir.y, dir.x);
+    float mid = (vh(step * 7.f + 3.f, seed) - .5f) * .36f * len;
+    float2 v[7];
+    for (int k = 0; k < 7; ++k) {
+        float f = float(k) / 6.f;
+        float jitter = (k == 0 || k == 3 || k == 6) ? 0 : (vh(step * 7.f + float(k), seed + 1) - .5f) * .16f * len;
+        v[k] = a + ab * f + n * (mid * (1 - abs(f * 2 - 1)) + jitter);
+    }
+    float d = INFINITY;
+    for (int k = 0; k < 6; ++k) d = min(d, segment(p, v[k], v[k + 1]));
+    fork = INFINITY;
+    for (int j = 0; j < 2; ++j) {
+        float2 root = v[2 + 2 * j];
+        float angle = (j == 0 ? 1 : -1) * mix(.35f, .75f, vh(step * 5.f + float(j), seed + 2));
+        float ca = cos(angle), sa = sin(angle);
+        float2 heading = float2(dir.x * ca - dir.y * sa, dir.x * sa + dir.y * ca);
+        float reach = len * mix(.18f, .3f, vh(step * 3.f + float(j), seed + 3));
+        float2 kink = root + heading * reach * .5f + n * (vh(step * 11.f + float(j), seed + 4) - .5f) * reach * .3f;
+        fork = min(fork, min(segment(p, root, kink), segment(p, kink, root + heading * reach)));
+    }
+    return d;
+}
+float4 vfx(Instance s, float2 p, float2 size, Uniforms u, float epoch, float px) {
+    float cycles, t;
+    if (!vfxClock(s, u.clock, epoch, cycles, t)) return 0;
+    float seed = float(s.info.z & 0xFFFFu);
+    float intensity = float((s.info.z >> 16) & 255u) / 128.f;
+    float4 fill = s.fill, sec = s.border;
+    float3 hot = fill.rgb * fill.a, cold = sec.rgb * sec.a;
+    float3 light = 0;
+    float alpha = 0;
+    switch (s.info.y) {
+    case 7: { // arc
+        float2 a = s.params.xy, b = s.params.zw;
+        if (all(a == b)) { a = float2(-size.x * .85f, 0); b = -a; }
+        float fork;
+        // 16 discrete shapes per cycle at constant energy: the bolt re-forms, it never strobes.
+        float d = arcDistance(p, a, b, floor(cycles * 16), seed, fork);
+        d = min(d, fork + .25f);
+        float core = coverage(d - .35f, px);
+        float corona = exp(-d / 1.8f);
+        float bloom = exp(-d / (s.style.z > 0 ? s.style.z : 4.5f)) * .45f;
+        light = core + hot * corona * (1 - core) + cold * bloom;
+        alpha = max(core, max(corona * fill.a, bloom * sec.a));
+        break;
+    }
+    case 8: { // ember
+        float2 die = s.params.x > 0 && s.params.y > 0 ? s.params.xy : size * .35f;
+        float reach = min(size.x, size.y);
+        float tail = s.style.z > 0 ? s.style.z : 1.6f;
+        float3 ash = sec.a > 0 ? cold : hot;
+        float w = 2 * die.x, h = 2 * die.y;
+        for (int i = 0; i < 16; ++i) {
+            float ct = cycles + vh(float(i + 1), seed);
+            float cycle = floor(ct), life = ct - cycle;
+            // Re-hash per cycle so spawn points and angles never repeat.
+            float h1 = vh(float(i) * 3.17f + cycle * 1.61f + .5f, seed + 11);
+            float h2 = vh(float(i) * 5.71f + cycle * 2.37f + .3f, seed + 23);
+            float h3 = vh(float(i) * 7.13f + cycle * 3.11f + .7f, seed + 37);
+            float q = h1 * 2 * (w + h);
+            float2 origin, normal;
+            if (q < w) { origin = float2(q - die.x, -die.y); normal = float2(0, -1); }
+            else if (q < w + h) { origin = float2(die.x, q - w - die.y); normal = float2(1, 0); }
+            else if (q < 2 * w + h) { origin = float2(die.x - (q - w - h), die.y); normal = float2(0, 1); }
+            else { origin = float2(-die.x, die.y - (q - 2 * w - h)); normal = float2(-1, 0); }
+            float angle = atan2(normal.y, normal.x) + (h2 - .5f) * 1.3f;
+            float2 velocity = float2(cos(angle), sin(angle)) * reach * mix(.45f, .75f, h3);
+            float2 gravity = float2(0, reach * .55f);
+            float l0 = max(0.f, life - .12f);
+            float d = segment(p, origin + velocity * l0 + gravity * l0 * l0,
+                              origin + velocity * life + gravity * life * life);
+            float core = coverage(d - .6f, px), glow = exp(-d / tail) * .5f;
+            float fade = 1 - life;
+            float3 temperature = life < .2f ? mix(float3(fill.a), hot, life / .2f)
+                                            : mix(hot, ash, saturate((life - .2f) / .6f));
+            light += temperature * (core + glow) * fade;
+            alpha += (core + glow * .6f) * fade;
+        }
+        break;
+    }
+    case 9: { // shockwave
+        float e = 1 - exp2(-10 * t);
+        float radius = (s.params.x > 0 ? s.params.x : min(size.x, size.y) * .95f) * e;
+        float width = s.params.y > 0 ? s.params.y : 2.f;
+        float split = 1.8f * (1 - t), r = length(p);
+        float3 ring = float3(r - radius - split, r - radius, r - radius + split) / width;
+        ring = exp(-ring * ring);
+        float halo = exp(-abs(r - radius) / (3 * width)) * .35f;
+        float fade = sq(1 - t);
+        light = (mix(fill.rgb, float3(1), .35f) * fill.a * ring + cold * halo) * fade;
+        alpha = max(max3(ring.x, ring.y, ring.z) * fill.a, halo * sec.a) * fade;
+        break;
+    }
+    default: { // jitterOutline: outlines only, interior never drawn
+        float step = floor(cycles * 8);
+        float2 j = (float2(vh(step, seed + 5), vh(step + .5f, seed + 9)) - .5f) * 1.4f;
+        float width = s.params.y > 0 ? s.params.y : 1.f;
+        float r = clamp(s.style.x, 0.f, max(min(size.x, size.y), 0.f));
+        float dc = abs(box(abs(p - j) - size + r) - r) - width * .5f;
+        float dr = abs(box(abs(p + j) - size + r) - r) - width * .5f;
+        float cc = coverage(dc, px), cr = coverage(dr, px);
+        float hc = halo(dc, s.style.z), hr = halo(dr, s.style.z);
+        light = hot * (cc + hc) + cold * (cr + hr);
+        alpha = max((cc + hc) * fill.a, (cr + hr) * sec.a);
+        break;
+    }
+    }
+    return vfxShade(light * intensity, alpha * min(intensity, 1.f), saturate(s.style.w), u);
+}
 fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
                       constant Uniforms &base [[buffer(2)]],
                       constant Presentation &anim [[buffer(3)]]) {
@@ -281,6 +485,7 @@ fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buf
     float d = box(q+r)-r;
     float4 color = s.fill, b = s.border, a = s.params;
     float px = in.pixel;
+    if (s.info.y >= 7) return vfx(s, p, size, u, anim.state.x, px);
     switch (s.info.x) {
     case 1: d = chamfer(q,r); break;
     case 2:

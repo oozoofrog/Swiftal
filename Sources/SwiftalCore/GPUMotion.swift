@@ -121,12 +121,33 @@ public enum FrameRatePolicy: Equatable, Hashable, Sendable {
     }
 }
 
+/// Raw values are stable and append-only (`grid == 0` … `pulse == 5`, `arc == 6` …).
 public enum GPUProceduralEffect: UInt32, Sendable, Hashable, Codable {
     case grid, shimmer, scanline, stripes, sparks, pulse
+    /// Jagged 6-segment lightning bolt with two forks between local endpoints
+    /// `parameters.xy` → `parameters.zw` (points relative to the frame center).
+    case arc
+    /// 16 ballistic embers spawned on a die perimeter of half extents `parameters.xy`
+    /// (default `0.35 ×` the frame's half extents), white → `color` → `secondaryColor`.
+    case ember
+    /// Expanding ring (ease-out-expo) with per-channel RGB split. `parameters.x` is the
+    /// final radius (default `0.95 ×` the smaller half extent), `parameters.y` the ring width.
+    case shockwave
+    /// Chromatic double outline (`color` / `secondaryColor`) jittering ±0.7 pt at 8 Hz.
+    /// `parameters.y` is the stroke width. The interior is never drawn.
+    case jitterOutline
+
+    /// Additive VFX kinds that consume `secondaryColor`, `glow`, `intensity`, and the
+    /// Reduce Motion flag. Earlier kinds render exactly as before.
+    public var isAdditiveVFX: Bool { rawValue >= Self.arc.rawValue }
 }
 
 /// Speed is in cycles per second. A nonpositive duration loops indefinitely.
 /// Parameters x/y override pitch and stroke in points. z/w offset the local origin.
+///
+/// `secondaryColor`, `glow` (bloom radius in points), `intensity` (`0..<2`, 8-bit on the GPU),
+/// and `staticUnderReduceMotion` apply to additive VFX kinds (`arc` and later). When
+/// `staticUnderReduceMotion` is set the effect renders frozen at `phase`.
 public struct GPUEffectDescriptor: Sendable, Hashable, Codable {
     public var kind: GPUProceduralEffect
     public var parameters: SIMD4<Float>
@@ -134,10 +155,16 @@ public struct GPUEffectDescriptor: Sendable, Hashable, Codable {
     public var seed: UInt32
     public var startTime: Double
     public var duration: Float
+    public var secondaryColor: ColorRGBA
+    public var glow: Float
+    public var intensity: Float
+    public var staticUnderReduceMotion: Bool
 
     public init(kind: GPUProceduralEffect, parameters: SIMD4<Float> = .zero,
                 speed: Float = 1, phase: Float = 0, seed: UInt32 = 0,
-                startTime: Double = 0, duration: Float = 0) {
+                startTime: Double = 0, duration: Float = 0,
+                secondaryColor: ColorRGBA = .clear, glow: Float = 0, intensity: Float = 1,
+                staticUnderReduceMotion: Bool = false) {
         self.kind = kind
         self.parameters = parameters
         self.speed = speed
@@ -145,6 +172,53 @@ public struct GPUEffectDescriptor: Sendable, Hashable, Codable {
         self.seed = seed
         self.startTime = startTime
         self.duration = duration
+        self.secondaryColor = secondaryColor
+        self.glow = glow
+        self.intensity = intensity
+        self.staticUnderReduceMotion = staticUnderReduceMotion
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, parameters, speed, phase, seed, startTime, duration
+        case secondaryColor, glow, intensity, staticUnderReduceMotion
+    }
+
+    // 0.6.0 payloads omit the VFX fields; decode them as their defaults.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(kind: try c.decode(GPUProceduralEffect.self, forKey: .kind),
+                  parameters: try c.decode(SIMD4<Float>.self, forKey: .parameters),
+                  speed: try c.decode(Float.self, forKey: .speed),
+                  phase: try c.decode(Float.self, forKey: .phase),
+                  seed: try c.decode(UInt32.self, forKey: .seed),
+                  startTime: try c.decode(Double.self, forKey: .startTime),
+                  duration: try c.decode(Float.self, forKey: .duration),
+                  secondaryColor: (try c.decodeIfPresent(SIMD4<Float>.self, forKey: .secondaryColor)).map {
+                      ColorRGBA(r: $0.x, g: $0.y, b: $0.z, a: $0.w)
+                  } ?? .clear,
+                  glow: try c.decodeIfPresent(Float.self, forKey: .glow) ?? 0,
+                  intensity: try c.decodeIfPresent(Float.self, forKey: .intensity) ?? 1,
+                  staticUnderReduceMotion: try c.decodeIfPresent(Bool.self, forKey: .staticUnderReduceMotion) ?? false)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(parameters, forKey: .parameters)
+        try c.encode(speed, forKey: .speed)
+        try c.encode(phase, forKey: .phase)
+        try c.encode(seed, forKey: .seed)
+        try c.encode(startTime, forKey: .startTime)
+        try c.encode(duration, forKey: .duration)
+        try c.encode(secondaryColor.simd, forKey: .secondaryColor)
+        try c.encode(glow, forKey: .glow)
+        try c.encode(intensity, forKey: .intensity)
+        try c.encode(staticUnderReduceMotion, forKey: .staticUnderReduceMotion)
+    }
+
+    /// True while the GPU needs fresh frames: a moving effect, or a frozen one-shot that still has to expire.
+    package var needsAnimationFrames: Bool {
+        speed != 0 && !(kind.isAdditiveVFX && staticUnderReduceMotion && duration <= 0)
     }
 }
 
@@ -186,6 +260,9 @@ public struct GPUTimeline: Sendable, Hashable, Codable {
 
 public enum CRTTransitionKind: UInt32, Sendable, Hashable, Codable {
     case powerOn, powerOff, glitch
+    /// Single smooth 0.25 s Gaussian phosphor flash (peak 0.28 × intensity). WCAG 2.3.1-safe:
+    /// one pulse per transition; callers keep impacts at or below one per two seconds.
+    case impact
 }
 
 public struct CRTTransition: Sendable, Hashable, Codable {

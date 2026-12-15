@@ -28,10 +28,28 @@ struct Instance {
             params = fx.parameters
             info.y = fx.kind.rawValue + 1
             info.z = fx.seed
+            if fx.kind.isAdditiveVFX {
+                // Additive VFX reuse free capacity: `border` carries the secondary color
+                // (when no stroke is drawn), `style.z` the bloom radius, and `info.z`
+                // packs seed (bits 0-15), intensity (16-23) and flags (24-31).
+                info.z = fx.packedVFXInfo
+                if p.borderWidth == 0 { border = fx.secondaryColor.simd }
+                if fx.glow > 0 { style.z = fx.glow }
+            }
             let epoch = floor(fx.startTime / GPUMotionClock.wrapPeriod)
             info.w |= UInt32(bitPattern: Int32(exactly: epoch) ?? 0) << 1
             motion = SIMD4(fx.speed, fx.phase, GPUMotionClock.wrapped(fx.startTime), fx.duration)
         }
+    }
+}
+
+extension GPUEffectDescriptor {
+    /// Intensity is quantized to `byte / 128`, so `1.0` round-trips exactly and the range is `0..<2`.
+    static let staticFlag: UInt32 = 1 << 24
+
+    var packedVFXInfo: UInt32 {
+        let level = intensity.isFinite ? UInt32(min(255, max(0, (intensity * 128).rounded()))) : 128
+        return (seed & 0xFFFF) | level << 16 | (staticUnderReduceMotion ? Self.staticFlag : 0)
     }
 }
 

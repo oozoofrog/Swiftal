@@ -140,6 +140,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             state.animationEnd > time || (state.presentation.transition?.timeline.end ?? 0) > time
                 || (state.presentation.scroll?.timeline.end ?? 0) > time
                 || (state.screenEffect.enabled && state.screenEffect.clockDriven && state.screenEffect.glitchIntensity > 0)
+                || (state.screenEffect.enabled && state.screenEffect.hasLivingRim)
         }
     }
 
@@ -262,7 +263,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let animated = scene.animatedPrimitiveCount
         let end = scene.primitives.reduce(0.0) { end, item -> Double in
             if item.motion.isAnimated { return .infinity }
-            guard let fx = item.effect, fx.speed != 0 else { return end }
+            guard let fx = item.effect, fx.needsAnimationFrames else { return end }
             return fx.duration > 0 ? max(end, fx.startTime + Double(fx.duration)) : .infinity
         }
         SwiftalSignpost.event("SceneSubmit")
@@ -399,6 +400,31 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         }
     }
 
+    // Matches CRTControls in SwiftalShaders (stride 64 bytes, inline setFragmentBytes, no MTLBuffer).
+    struct CRTControls {
+        var base: SIMD8<Float>
+        /// Normalized UV `[minX, minY, maxX, maxY]`; inactive unless `z > x`.
+        var tear: SIMD4<Float>
+        /// strain, fury, blackwall, trail. A negative trail encodes Reduce Motion.
+        var extra: SIMD4<Float>
+
+        init(_ fx: CRTScreenEffect) {
+            guard fx.enabled else {
+                base = .zero
+                tear = .zero
+                extra = .zero
+                return
+            }
+            func unit(_ v: Float) -> Float { v.isFinite ? min(1, max(0, v)) : 0 }
+            base = SIMD8(fx.curvature, fx.scanlineIntensity, fx.grilleIntensity, fx.chromaticAberration,
+                         fx.vignette, fx.bloom, fx.glitchIntensity, fx.time)
+            let r = fx.tearRect
+            tear = r.z > r.x && r.w > r.y ? r : .zero
+            extra = SIMD4(unit(fx.strain), unit(fx.furyVignette), unit(fx.blackwall),
+                          fx.reduceMotion ? -1 : unit(fx.sandevistan))
+        }
+    }
+
     // Matches Uniforms in SwiftalShaders (stride 64 bytes).
     struct Uniforms {
         var viewport: SIMD2<Float>
@@ -435,7 +461,9 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             presentation.transition = nil
         }
         let glitch = presentation.transition?.kind == .glitch
-        let power = presentation.transition != nil && !glitch
+        // Impact is a pure envelope flash: no black clear, no emission pass, no post-process.
+        let impact = presentation.transition?.kind == .impact
+        let power = presentation.transition != nil && !glitch && !impact
         let postProcess = screenEffect.enabled || glitch
         if !postProcess { dropIntermediates() }
         let hadIntermediate = frame.intermediate
@@ -523,11 +551,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             post.setFragmentTexture(intermediate, index: 0)
             post.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
             post.setFragmentBytes(&animation, length: MemoryLayout<PresentationUniforms>.stride, index: 3)
-            let fx = screenEffect
-            var controls = SIMD8(fx.curvature, fx.scanlineIntensity, fx.grilleIntensity, fx.chromaticAberration,
-                                 fx.vignette, fx.bloom, fx.glitchIntensity, fx.time)
-            if !screenEffect.enabled { controls = .zero }
-            post.setFragmentBytes(&controls, length: MemoryLayout.size(ofValue: controls), index: 0)
+            var controls = CRTControls(screenEffect)
+            post.setFragmentBytes(&controls, length: MemoryLayout<CRTControls>.stride, index: 0)
             post.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             post.endEncoding()
             stats.drawCallCount += 1
@@ -732,6 +757,6 @@ extension MetalBackgroundRenderer {
 
 private extension RenderScene {
     var animatedPrimitiveCount: Int {
-        primitives.reduce(0) { $0 + ($1.motion.isAnimated || ($1.effect?.speed ?? 0) != 0 ? 1 : 0) }
+        primitives.reduce(0) { $0 + ($1.motion.isAnimated || ($1.effect?.needsAnimationFrames ?? false) ? 1 : 0) }
     }
 }

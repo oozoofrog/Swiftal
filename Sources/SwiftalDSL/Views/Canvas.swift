@@ -36,8 +36,19 @@ public struct PrimitiveEmitter: Sendable {
         textRuns.append(run)
     }
 
+    /// Emits a GPU procedural effect. Non-nil `secondary`, `glow`, `intensity` and
+    /// `staticUnderReduceMotion` override the descriptor and drive additive VFX kinds
+    /// (`.arc`, `.ember`, `.shockwave`, `.jitterOutline`). They are packed into the existing
+    /// 128-byte instance, so no extra GPU buffers are allocated.
     public mutating func effect(_ descriptor: GPUEffectDescriptor, in frame: Rect2D, color: ColorRGBA,
-                                border: ColorRGBA = .clear, cornerRadius: Float = 0) {
+                                border: ColorRGBA = .clear, cornerRadius: Float = 0,
+                                secondary: ColorRGBA? = nil, glow: Float? = nil, intensity: Float? = nil,
+                                staticUnderReduceMotion: Bool? = nil) {
+        var descriptor = descriptor
+        if let secondary { descriptor.secondaryColor = secondary }
+        if let glow { descriptor.glow = glow }
+        if let intensity { descriptor.intensity = intensity }
+        if let staticUnderReduceMotion { descriptor.staticUnderReduceMotion = staticUnderReduceMotion }
         emit(RenderPrimitive(frame: frame, kind: .roundedRect, fill: color, borderColor: border,
                              borderWidth: border.a > 0 ? 1 : 0, cornerRadius: cornerRadius, effect: descriptor))
     }

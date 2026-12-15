@@ -20,6 +20,15 @@ private struct Pixels {
         return UInt32(bytes[2]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[0]) << 8 | UInt32(bytes[3])
     }
 
+    /// Pixels with any color channel above 32. Additive VFX keep alpha at `0.45 ×` coverage.
+    func lit(_ xs: Range<Int>, _ ys: Range<Int>) -> Int {
+        var count = 0
+        for y in ys {
+            for x in xs where rgba(x, y) >> 8 & 0xE0E0E0 != 0 { count += 1 }
+        }
+        return count
+    }
+
     func ink(_ xs: Range<Int>, _ ys: Range<Int>) -> Int {
         var count = 0
         for y in ys {
@@ -664,7 +673,14 @@ extension SwiftalMetalTests {
         let view = SwiftalMetalView(frame: rect, renderer: renderer)
         view.frameRatePolicy = .capped(60)
         window.contentView = view
-        defer { window.orderOut(nil); window.contentView = nil }
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+            // Finish AppKit teardown inside a nested run. Otherwise a late CFRunLoopStop can
+            // reach the runner's main CFRunLoopRun, which exits the process with status 0
+            // in the middle of a later test.
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        }
         window.orderFrontRegardless()
         view.submit(scene: motionScene)
         CATransaction.flush()
@@ -713,5 +729,220 @@ extension SwiftalMetalTests {
         _ = try first.prepare(scene, serial: 2, context: context, owner: owner)
         #expect(first.glyphs !== next.glyphs && first.shapes !== next.shapes)
         #expect(next.serial == 1)
+    }
+}
+
+// MARK: - 0.6.1 Cyberpsychosis VFX
+
+extension SwiftalMetalTests {
+    private static let vfxKinds: [GPUProceduralEffect] = [.arc, .ember, .shockwave, .jitterOutline]
+
+    private func vfxScene(_ descriptor: GPUEffectDescriptor) -> RenderScene {
+        RenderScene(viewport: .init(width: 120, height: 80), scale: 2, clearColor: .clear, primitives: [
+            RenderPrimitive(frame: .init(x: 12, y: 10, width: 96, height: 60), kind: .roundedRect,
+                            fill: .cyan, effect: descriptor)
+        ])
+    }
+
+    private func bytes(_ image: CGImage) -> Data { image.dataProvider!.data! as Data }
+
+    @Test func vfxStridesPackingAndCodableCompatibility() throws {
+        #expect(MemoryLayout<Instance>.stride == 128)
+        #expect(MemoryLayout<MetalBackgroundRenderer.Uniforms>.stride == 64)
+        #expect(MemoryLayout<GlyphQuad>.stride == 80)
+        #expect(MemoryLayout<MetalBackgroundRenderer.CRTControls>.stride == 64)
+        #expect(try SwiftalMetalContext.shared().shaders.usedPrecompiledLibrary)
+
+        #expect(GPUProceduralEffect.pulse.rawValue == 5)
+        #expect(Self.vfxKinds.map(\.rawValue) == [6, 7, 8, 9])
+        #expect(CRTTransitionKind.impact.rawValue == 3)
+
+        let vfx = GPUEffectDescriptor(kind: .arc, parameters: .init(-30, 0, 30, 4), seed: 0x1_2345,
+                                      secondaryColor: .magenta, glow: 6, intensity: 1.5,
+                                      staticUnderReduceMotion: true)
+        let packed = Instance(RenderPrimitive(frame: .init(width: 80, height: 40), kind: .roundedRect,
+                                              fill: .cyan, effect: vfx))
+        #expect(packed.info.y == 7)
+        #expect(packed.info.z == 0x2345 | 192 << 16 | 1 << 24)
+        #expect(packed.border == ColorRGBA.magenta.simd)
+        #expect(packed.style.z == 6)
+        #expect(packed.params == vfx.parameters)
+
+        // Pre-0.6.1 kinds keep the full seed and their own border and glow.
+        let legacy = Instance(RenderPrimitive(frame: .init(width: 80, height: 40), kind: .roundedRect,
+                                              fill: .cyan, borderColor: .yellow, glowRadius: 2,
+                                              effect: .init(kind: .sparks, seed: 70_000, secondaryColor: .magenta, glow: 9)))
+        #expect(legacy.info.z == 70_000)
+        #expect(legacy.border == ColorRGBA.yellow.simd)
+        #expect(legacy.style.z == 2)
+
+        // A 0.6.0 payload decodes with VFX defaults, and new fields round-trip.
+        let old = #"{"kind":4,"parameters":[1,2,3,4],"speed":2,"phase":0.25,"seed":9,"startTime":1.5,"duration":0}"#
+        let decoded = try JSONDecoder().decode(GPUEffectDescriptor.self, from: Data(old.utf8))
+        #expect(decoded == GPUEffectDescriptor(kind: .sparks, parameters: .init(1, 2, 3, 4), speed: 2,
+                                               phase: 0.25, seed: 9, startTime: 1.5))
+        #expect(decoded.secondaryColor == .clear && decoded.glow == 0 && decoded.intensity == 1)
+        #expect(!decoded.staticUnderReduceMotion)
+        let trip = try JSONDecoder().decode(GPUEffectDescriptor.self, from: JSONEncoder().encode(vfx))
+        #expect(trip == vfx)
+    }
+
+    @Test(arguments: [GPUProceduralEffect.arc, .ember, .shockwave, .jitterOutline])
+    func additiveVFXAnimateOnGPUWithoutLayout(_ kind: GPUProceduralEffect) throws {
+        let renderer = try MetalBackgroundRenderer()
+        let scene = vfxScene(.init(kind: kind, seed: 37, secondaryColor: .danger, glow: 4))
+        func frame(_ t: Double) throws -> Pixels { Pixels(try renderer.renderOffscreen(scene: scene, animationClock: t)) }
+        let clocks = [0.1, 0.35, 0.6]
+        let frames = try clocks.map { try bytes(renderer.renderOffscreen(scene: scene, animationClock: $0)) }
+        #expect(Set(frames).count == clocks.count)
+        #expect(try bytes(renderer.renderOffscreen(scene: scene, animationClock: 0.35)) == frames[1])
+        for t in clocks { #expect(try frame(t).lit(0..<240, 0..<160) > 20) }
+
+        let live = try MetalBackgroundRenderer()
+        live.submit(scene: scene)
+        #expect(live.isAnimating)
+        for i in 0..<6 {
+            let metrics = try live.measureSubmittedFrame(animationClock: 0.1 + Double(i) / 30)
+            #expect(metrics.animatedPrimitiveCount == 1)
+        }
+        // One scene build, then pure GPU frames: zero layout passes while the effect moves.
+        #expect(live.metrics.layoutDrivenFrames == 1)
+        #expect(live.metrics.gpuOnlyFrames == 5)
+    }
+
+    @Test func arcCoreSaturatesToWhiteAndReduceMotionFreezes() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let hot = Pixels(try renderer.renderOffscreen(scene: vfxScene(.init(kind: .arc, seed: 5,
+                                                                              secondaryColor: .danger)),
+                                                      animationClock: 0.2))
+        var whiteHot = 0
+        for y in 0..<160 {
+            for x in 0..<240 {
+                let p = hot.rgba(x, y)
+                if p >> 8 == 0xFFFFFF && p & 255 < 255 { whiteHot += 1 }
+            }
+        }
+        // Pure-white RGB above its alpha proves the min(rgb, alpha) clamp is bypassed.
+        #expect(whiteHot > 10)
+
+        for kind in Self.vfxKinds {
+            let frozen = vfxScene(.init(kind: kind, phase: 0.3, seed: 11, secondaryColor: .danger,
+                                        staticUnderReduceMotion: true))
+            let a = try bytes(renderer.renderOffscreen(scene: frozen, animationClock: 0.1))
+            #expect(try bytes(renderer.renderOffscreen(scene: frozen, animationClock: 7.9)) == a)
+            #expect(Pixels(try renderer.renderOffscreen(scene: frozen, animationClock: 0.1)).lit(0..<240, 0..<160) > 20)
+            let idle = try MetalBackgroundRenderer()
+            idle.submit(scene: frozen)
+            #expect(!idle.isAnimating)
+            #expect(try idle.measureSubmittedFrame().animatedPrimitiveCount == 0)
+        }
+    }
+
+    @Test func oneShotShockwaveFadesToBlank() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let scene = vfxScene(.init(kind: .shockwave, seed: 3, startTime: 300.5, duration: 0.5,
+                                   secondaryColor: .danger))
+        func ink(_ t: Double) throws -> Int {
+            Pixels(try renderer.renderOffscreen(scene: scene, animationClock: t)).lit(0..<240, 0..<160)
+        }
+        func blank(_ t: Double) throws -> Bool {
+            try bytes(renderer.renderOffscreen(scene: scene, animationClock: t)).allSatisfy { $0 == 0 }
+        }
+        #expect(try blank(300.4))
+        #expect(try ink(300.55) > 20)
+        #expect(try !blank(300.9))
+        #expect(try bytes(renderer.renderOffscreen(scene: scene, animationClock: 300.6))
+                != bytes(renderer.renderOffscreen(scene: scene, animationClock: 300.8)))
+        #expect(try blank(301.01))
+        #expect(try blank(420))
+    }
+
+    @Test func cyberpsychosisScreenEffectsRespectReduceMotion() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let size = Size2D(width: 200, height: 120)
+        let scene = RenderScene(viewport: size, scale: 1, clearColor: ColorRGBA(hex: 0x404040), primitives: [
+            .init(frame: .init(x: 60, y: 40, width: 20, height: 40), kind: .roundedRect, fill: .white)
+        ])
+        func render(_ effect: CRTScreenEffect) throws -> Pixels {
+            Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: effect))
+        }
+        func row(_ p: Pixels, _ y: Int) -> [UInt32] { (0..<200).map { p.rgba($0, y) } }
+        let base = try render(.init(curvature: 0))
+
+        // Fury: rim only, heartbeat animates, Reduce Motion holds a constant tint.
+        let peak: Float = 0.08 / 0.6015625, trough: Float = 0.6 / 0.6015625
+        let furyPeak = try render(.init(curvature: 0, time: peak, strain: 1, furyVignette: 1))
+        let furyTrough = try render(.init(curvature: 0, time: trough, strain: 1, furyVignette: 1))
+        #expect(furyPeak.rgba(100, 60) == base.rgba(100, 60))
+        #expect(furyPeak.rgba(1, 60) != base.rgba(1, 60))
+        #expect(furyPeak.rgba(1, 60) != furyTrough.rgba(1, 60))
+        let stillPeak = try render(.init(curvature: 0, time: peak, strain: 1, furyVignette: 1, reduceMotion: true))
+        let stillTrough = try render(.init(curvature: 0, time: trough, strain: 1, furyVignette: 1, reduceMotion: true))
+        #expect(stillPeak.rgba(1, 60) == stillTrough.rgba(1, 60))
+        #expect(stillPeak.rgba(1, 60) != base.rgba(1, 60))
+
+        // Blackwall: strictly the top/bottom 2.5% rim, crawling unless Reduce Motion.
+        let wall = try render(.init(curvature: 0, blackwall: 1))
+        #expect(row(wall, 1) != row(base, 1) && row(wall, 118) != row(base, 118))
+        for y in 4..<116 { #expect(row(wall, y) == row(base, y)) }
+        let crawled = try render(.init(curvature: 0, time: 0.5, blackwall: 1))
+        #expect(row(crawled, 1) != row(wall, 1))
+        let frozenA = try render(.init(curvature: 0, blackwall: 1, reduceMotion: true))
+        let frozenB = try render(.init(curvature: 0, time: 0.5, blackwall: 1, reduceMotion: true))
+        #expect(row(frozenA, 1) == row(frozenB, 1) && row(frozenA, 1) != row(base, 1))
+
+        // Sandevistan: a spatial trail to the right of the bar, disabled by Reduce Motion.
+        let trail = try render(.init(curvature: 0, sandevistan: 1))
+        #expect(trail.rgba(84, 60) != base.rgba(84, 60))
+        #expect(trail.rgba(30, 60) == base.rgba(30, 60))
+        let calm = try render(.init(curvature: 0, sandevistan: 1, reduceMotion: true))
+        for y in stride(from: 0, to: 120, by: 7) { #expect(row(calm, y) == row(base, y)) }
+    }
+
+    @Test func tearRectConfinesShearToItsRegion() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let scene = RenderScene(viewport: .init(width: 512, height: 180), scale: 1, clearColor: .clear, primitives: [
+            .init(frame: .init(x: 122, y: 0, width: 12, height: 180), kind: .roundedRect, fill: .white),
+            .init(frame: .init(x: 378, y: 0, width: 12, height: 180), kind: .roundedRect, fill: .white)
+        ])
+        func edges(_ effect: CRTScreenEffect, _ xs: Range<Int>) throws -> [Int] {
+            let pixels = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: effect))
+            return (30..<150).map { y in xs.first { pixels.rgba($0, y) & 255 > 127 } ?? -1 }
+        }
+        func spread(_ e: [Int]) -> Int { e.max()! - e.min()! }
+        let left = SIMD4<Float>(0.05, 0.1, 0.45, 0.9)
+        var global = CRTScreenEffect.cyberpunkCRT(glitch: 1, time: 0.23)
+        global.curvature = 0
+        #expect(spread(try edges(global, 330..<440)) > 8)
+        global.tearRect = left
+        let inside = try edges(global, 70..<180), outside = try edges(global, 330..<440)
+        #expect(spread(inside) > 8)
+        #expect(spread(outside) <= 2)
+        global.reduceMotion = true
+        #expect(spread(try edges(global, 70..<180)) <= 2)
+    }
+
+    @Test func impactTransitionIsSingleSoftFlash() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let box = Rect2D(width: 80, height: 60)
+        let scene = RenderScene(viewport: box.size, scale: 1, clearColor: .clear, primitives: [
+            .init(frame: box, kind: .roundedRect, fill: ColorRGBA(hex: 0x305070))
+        ])
+        let impact = CRTTransition(kind: .impact, timeline: .init(startTime: 255.75, duration: 0.25))
+        func center(_ t: Double, _ transition: CRTTransition? = impact) throws -> UInt32 {
+            Pixels(try renderer.renderOffscreen(scene: scene, transition: transition, animationClock: 255.75 + t)).rgba(40, 30)
+        }
+        let plain = try center(0, nil)
+        let peak = try center(0.125), shoulder = try center(0.05)
+        func red(_ p: UInt32) -> Int { Int(p >> 24) }
+        #expect(red(peak) > red(shoulder) && red(shoulder) > red(plain))
+        // Peak gain 0.28 on an opaque fill: 0x30 + 0.28 * 255 ≈ 119.
+        #expect((115...123).contains(red(peak)))
+        #expect(peak & 255 == 255)
+        #expect(try center(0.3) == plain)
+        renderer.submit(scene: scene)
+        let baseline = try renderer.measureSubmittedFrame()
+        renderer.playCRTTransition(impact)
+        #expect(try renderer.measureSubmittedFrame(animationClock: 255.8).drawCallCount == baseline.drawCallCount)
     }
 }

@@ -67,6 +67,25 @@ struct PanelTests {
         #expect(engine.layoutPassCount == 1)
     }
 
+    @Test(arguments: [GPUProceduralEffect.arc, .ember, .shockwave, .jitterOutline])
+    func canvasAdditiveVFX(_ kind: GPUProceduralEffect) throws {
+        let renderer = try MetalBackgroundRenderer()
+        let engine = SwiftalEngine(consumer: renderer, viewport: size, scale: 1) {
+            Canvas { frame, draw in
+                draw.effect(.init(kind: kind, seed: 37), in: frame, color: .cyan,
+                            secondary: .danger, glow: 5, intensity: 1.25)
+            }
+        }
+        let scene = engine.buildSceneSync()
+        let fx = try #require(scene.primitives.first?.effect)
+        #expect(fx.secondaryColor == .danger && fx.glow == 5 && fx.intensity == 1.25 && !fx.staticUnderReduceMotion)
+        func frame(_ t: Double) throws -> Data { pixels(try renderer.renderOffscreen(scene: scene, animationClock: t)) }
+        let first = try frame(0.1)
+        #expect(try frame(0.6) != first)
+        #expect(try frame(0.1) == first)
+        #expect(engine.layoutPassCount == 1)
+    }
+
     @Test(arguments: [CRTTransitionKind.powerOn, .powerOff, .glitch])
     func transition(_ kind: CRTTransitionKind) throws {
         let renderer = try MetalBackgroundRenderer()

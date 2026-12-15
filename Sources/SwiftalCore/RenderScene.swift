@@ -267,11 +267,32 @@ public struct CRTScreenEffect: Hashable, Sendable {
     public var enabled: Bool
     public var curvature, scanlineIntensity, grilleIntensity, chromaticAberration: Float
     public var vignette, bloom, glitchIntensity, time: Float
+    /// Global cyberpsychosis strain `0...1`; shifts the Fury vignette from amber to crimson.
+    public var strain: Float
+    /// Peripheral heartbeat vignette `0...1` on the outer rim only (smooth ~0.6 Hz double bump).
+    public var furyVignette: Float
+    /// Normalized UV `[minX, minY, maxX, maxY]` that receives the full tear, chromatic split and
+    /// block-mosh. Outside it the glitch is capped at `0.04`. `.zero` keeps the global glitch.
+    public var tearRect: SIMD4<Float>
+    /// Spatial 3-tap cyan/green/magenta hue trail `0...1`. Disabled under `reduceMotion`.
+    public var sandevistan: Float
+    /// Crimson/black noise crawling along the top and bottom 2.5% rim `0...1`.
+    public var blackwall: Float
+    /// Freezes heartbeat and crawl, and disables tearing, block-mosh and trails.
+    public var reduceMotion: Bool
 
     public init(enabled: Bool = true, curvature: Float = 0.035, scanlineIntensity: Float = 0.34,
                 grilleIntensity: Float = 0.36, chromaticAberration: Float = 0.0022,
                 vignette: Float = 0.18, bloom: Float = 0.22, glitchIntensity: Float = 0, time: Float = 0,
-                clockDriven: Bool = false) {
+                clockDriven: Bool = false, strain: Float = 0, furyVignette: Float = 0,
+                tearRect: SIMD4<Float> = .zero, sandevistan: Float = 0, blackwall: Float = 0,
+                reduceMotion: Bool = false) {
+        self.strain = strain
+        self.furyVignette = furyVignette
+        self.tearRect = tearRect
+        self.sandevistan = sandevistan
+        self.blackwall = blackwall
+        self.reduceMotion = reduceMotion
         self.clockDriven = clockDriven
         self.enabled = enabled
         self.curvature = curvature
@@ -286,11 +307,17 @@ public struct CRTScreenEffect: Hashable, Sendable {
 
     public static let off = CRTScreenEffect(enabled: false)
 
+    /// True when the rim effects need a running clock (`clockDriven` and not Reduce Motion).
+    package var hasLivingRim: Bool {
+        clockDriven && !reduceMotion && (furyVignette > 0 || blackwall > 0)
+    }
+
     public static func cyberpunkCRT(glitch: Float = 0, time: Float = 0, reduceMotion: Bool = false,
                                     highContrast: Bool = false) -> Self {
         let intensity = reduceMotion ? 0 : min(1, max(0, glitch))
         var effect = Self(chromaticAberration: 0.0022 + 0.012 * intensity,
-                          glitchIntensity: intensity, time: reduceMotion ? 0 : time)
+                          glitchIntensity: intensity, time: reduceMotion ? 0 : time,
+                          reduceMotion: reduceMotion)
         if highContrast {
             effect.scanlineIntensity *= 0.5
             effect.grilleIntensity = 0

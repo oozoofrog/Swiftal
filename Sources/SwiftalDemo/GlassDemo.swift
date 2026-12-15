@@ -86,6 +86,37 @@ enum GlassDemo {
         return RenderScene(viewport: size, scale: scale, primitives: canvas.primitives, textRuns: canvas.textRuns)
     }
 
+    /// Identical source, geometry and foreground in every cell for optical comparisons.
+    static func profiles(to path: String, appearance: GlassAppearance) throws {
+        let renderer = try renderer()
+        let viewport = Size2D(width: 800, height: 540)
+        var canvas = PrimitiveEmitter(bounds: .init(origin: .zero, size: viewport))
+        let cells: [(GlassProfile, String)] = [
+            (.macOSRegular, "macOS  /  Regular"), (.macOSClear, "macOS  /  Clear"),
+            (.iOSRegular, "iOS  /  Regular"), (.iOSClear, "iOS  /  Clear")
+        ]
+        for (i, cell) in cells.enumerated() {
+            let (profile, label) = cell
+            let x = 400 * Float(i % 2), y = 270 * Float(i / 2)
+            canvas.image(rect: .init(x: x, y: y, width: 400, height: 270), textureKey: "glass.waves")
+            canvas.text(label, frame: .init(x: x + 24, y: y + 16, width: 350, height: 24),
+                        font: .init(size: 14, weight: .semibold), color: .white)
+            var panel = RenderPrimitive(frame: .init(x: x + 68, y: y + 74, width: 264, height: 140),
+                                        kind: .glassPanel, cornerRadius: 48, param0: 0.85)
+            panel.glassProfile = profile
+            panel.glassAppearance = appearance
+            canvas.emit(panel)
+            let ink = appearance == .dark && profile != .iOSClear ? ColorRGBA.white : ColorRGBA(hex: 0x14152e)
+            for j in -3...3 {
+                let h: Float = [12, 26, 41, 24, 54, 36, 18][j + 3]
+                canvas.roundedRect(.init(x: x + 197 + 11 * Float(j), y: y + 144 - h / 2, width: 6, height: h),
+                                   fill: ink, cornerRadius: 3)
+            }
+        }
+        let scene = RenderScene(viewport: viewport, scale: 2, primitives: canvas.primitives, textRuns: canvas.textRuns)
+        try savePNG(renderer.renderOffscreen(scene: scene), to: path)
+    }
+
     static func snapshots(to directory: String) throws {
         let renderer = try renderer()
         for i in 0..<96 {

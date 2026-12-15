@@ -122,6 +122,20 @@ GlassPanel(tint: ColorRGBA.surface.opacity(0.45), blurRadius: 8, refraction: 4) 
 
 The panel samples content already painted behind it. Place it over a chart or an image to see the blur and edge displacement. Its children stay sharp. Both parameters use points and default to the values shown. `specular` controls the rim and the reflected background color.
 
+For size-dependent lensing, choose a measured profile and an explicit appearance.
+
+```swift
+GlassPanel(profile: .macOSRegular, appearance: .dark, cornerRadius: 24) {
+    Text("Live telemetry").padding(16)
+}
+```
+
+Available profiles are `.macOSRegular`, `.macOSClear`, `.iOSRegular` and `.iOSClear`. Appearance defaults to `.light`. Set `glassProfile` and `glassAppearance` on a raw `.glassPanel` primitive for the same effect. A profile replaces the explicit blur and displacement values. Set `glassProfile` to `nil` to use them again. These profiles filter the current Swiftal scene on macOS. The desktop behind a window is outside that scene.
+
+[Compare light](docs/glass-profiles.png) · [Compare dark](docs/glass-profiles-dark.png) · [Measurements and limitations](docs/glass-optics.md)
+
+Render the comparisons with `swift run SwiftalDemo --glass-profiles light.png` or `swift run SwiftalDemo --glass-profiles-dark dark.png`.
+
 Hover over a panel to move its highlight. Press and drag to bend the background around the pointer. AppKit events update the renderer directly. Custom input hosts can call `renderer.setGlassPointer(point, pressed: true)` with top-left view coordinates and pass `nil` on exit.
 
 Use the same nonzero `glassGroup` on neighboring panels to join their outlines as the gap closes. The group shares the first panel’s material and paint position. Members must have matching clips, z indices and coordinate spaces. Their children and hit regions stay independent. Group zero keeps panels separate.

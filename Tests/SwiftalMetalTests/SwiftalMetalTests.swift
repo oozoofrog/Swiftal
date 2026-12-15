@@ -183,6 +183,108 @@ struct SwiftalMetalTests {
         #expect((off.data as Data).allSatisfy { $0 == 0 })
     }
 
+    // The same phase probe used on NSGlassEffectView (2x) and UIGlassEffect (3x).
+    // A flat tint changes amplitude but cannot fake the displacement of a sinusoid.
+    @Test func glassPhaseResponse() throws {
+        let renderer = try MetalBackgroundRenderer()
+        func probe(_ profile: GlassProfile, _ appearance: GlassAppearance = .light, scale: Int, height: Int, expected: [Double]) throws {
+            let width = 384
+            let s = Float(scale)
+            var panel = RenderPrimitive(frame: .init(x: 64, y: 0, width: 256, height: Float(height)),
+                                        kind: .glassPanel, cornerRadius: 24)
+            panel.glassProfile = profile
+            panel.glassAppearance = appearance
+            let phases = try (0..<4).map { phase in
+                var bars = [RenderPrimitive]()
+                for i in 0..<(width * scale) {
+                    let x = Float(i) / s
+                    let angle = (x + 0.5 / s) * .pi / 64 + Float(phase) * .pi / 2
+                    let v = 0.5 + 0.26 * cos(angle)
+                    bars.append(.init(frame: .init(x: x, y: 0, width: 1 / s, height: Float(height)),
+                                      kind: .roundedRect, fill: .init(r: v, g: v, b: v)))
+                }
+                let scene = RenderScene(viewport: .init(width: Float(width), height: Float(height)),
+                                        scale: s, clearColor: .black, primitives: bars + [panel])
+                return Pixels(try renderer.renderOffscreen(scene: scene))
+            }
+            func shift(_ x: Int) -> Double {
+                let v = phases.map { Double($0.rgba(x, height * scale / 2) >> 24) }
+                let phase = atan2(v[3] - v[1], v[0] - v[2])
+                let position = (Double(x) + 0.5) / Double(scale)
+                return (phase * 64 / .pi - position).remainder(dividingBy: 128)
+            }
+            let center = phases.map { Double($0.rgba(width * scale / 2, height * scale / 2) >> 24) }
+            let mean = center.reduce(0, +) / 4
+            let contrast = hypot(center[0] - center[2], center[3] - center[1]) / 2
+            if profile == .iOSClear {
+                #expect(abs(mean - 153.5) < 5 && abs(contrast - 63.2) < 5)
+            } else if profile == .iOSRegular {
+                #expect(abs(mean - (appearance == .light ? 202 : 112)) < 10)
+                #expect(abs(contrast - (appearance == .light ? 24 : 19)) < 5)
+            } else {
+                #expect(appearance == .dark ? mean < 130 : mean > 145)
+            }
+            for (depth, target) in zip([1, 4, 8, 12, 16, 20], expected) {
+                let x = (64 + depth) * scale + (scale == 3 ? 1 : 0)
+                let left = shift(x), right = -shift(width * scale - 1 - x)
+                let sample = "\(profile) \(appearance), \(height)pt panel, inset ~\(depth)pt"
+                #expect(abs(left - target) < 2, "\(sample) left")
+                #expect(abs(right - target) < 2, "\(sample) right")
+            }
+        }
+        try probe(.macOSRegular, scale: 2, height: 140, expected: [30.9, 18.2, 9.3, 4.1, 1.2, 0.1])
+        try probe(.macOSClear, scale: 2, height: 140, expected: [39.4, 23.2, 13.2, 7.3, 3.5, 1.5])
+        try probe(.iOSRegular, scale: 3, height: 150, expected: [10.1, 6.6, 2.9, 1.1, 0.1, 0])
+        try probe(.iOSClear, scale: 3, height: 150, expected: [37.4, 22, 10.9, 4.3, 0.9, 0])
+        try probe(.macOSRegular, .dark, scale: 2, height: 140, expected: [32, 19.2, 9.6, 4.4, 0.9, 0])
+        try probe(.macOSClear, .dark, scale: 2, height: 140, expected: [39.4, 23.2, 13.3, 7.5, 3.5, 1.5])
+        try probe(.iOSRegular, .dark, scale: 3, height: 150, expected: [8.5, 6.3, 3.4, 1, 0, -0.3])
+        try probe(.iOSClear, .dark, scale: 3, height: 150, expected: [37.4, 22, 10.9, 4.3, 0.9, 0])
+        try probe(.macOSRegular, scale: 2, height: 48, expected: [12.2, 6.1, 2.3, 0.8, 0.3, -0.1])
+        try probe(.macOSClear, scale: 2, height: 48, expected: [19.6, 10.9, 4.9, 1.6, 0.1, -0.3])
+        try probe(.iOSRegular, scale: 3, height: 44, expected: [3.8, 1.4, 0.1, -0.1, -0.1, -0.1])
+        try probe(.iOSClear, scale: 3, height: 44, expected: [16.4, 8.6, 3.3, 0.7, 0, -0.1])
+    }
+
+    @Test func glassStepResponse() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let white = RenderPrimitive(frame: .init(x: 192, y: 0, width: 192, height: 140),
+                                    kind: .roundedRect, fill: .white)
+        var panel = RenderPrimitive(frame: .init(x: 64, y: 0, width: 256, height: 140), kind: .glassPanel)
+        for (profile, target) in [(GlassProfile.macOSRegular, 27), (.macOSClear, 48)] {
+            panel.glassProfile = profile
+            let scene = RenderScene(viewport: .init(width: 384, height: 140), scale: 2, clearColor: .black,
+                                    primitives: [white, panel])
+            let image = Pixels(try renderer.renderOffscreen(scene: scene))
+            let row = (200...568).map { Double(image.rgba($0, 140) >> 24) }
+            let span = row.last! - row.first!
+            #expect(span > 100)
+            let width = row.filter { (0.1...0.9).contains(($0 - row[0]) / span) }.count
+            #expect(abs(width - 2 * target) <= 10)
+        }
+    }
+
+    @Test func glassProfileBackdropLifetime() async throws {
+        let renderer = try MetalBackgroundRenderer()
+        var panel = RenderPrimitive(frame: .init(width: 192, height: 96), kind: .glassPanel, param0: 1)
+        panel.glassProfile = .iOSClear
+        var scene = RenderScene(viewport: .init(width: 192, height: 96), scale: 2, clearColor: .clear,
+                                primitives: [panel])
+        let empty = Pixels(try renderer.renderOffscreen(scene: scene))
+        #expect((empty.data as Data).allSatisfy { $0 == 0 })
+        let stripe = RenderPrimitive(frame: .init(width: 96, height: 96), kind: .roundedRect, fill: .white)
+        scene.primitives = [panel, stripe, panel]
+        let clear = Pixels(try renderer.renderOffscreen(scene: scene))
+        panel.glassProfile = .iOSRegular
+        scene.primitives[2] = panel
+        let regular = Pixels(try renderer.renderOffscreen(scene: scene))
+        #expect((clear.rgba(205, 96) & 255) < 5)
+        #expect((regular.rgba(205, 96) & 255) > 40)
+        #expect(renderer.resourceSnapshot().intermediateTextureBytes > 0)
+        await renderer.releaseResources(.allRecreatable)
+        #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
+    }
+
     @Test func glassBridgeRespondsToSpacingAndGroup() throws {
         let renderer = try MetalBackgroundRenderer()
         func render(_ gap: Float, group: UInt32 = 1) throws -> Pixels {

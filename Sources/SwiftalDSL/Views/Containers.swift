@@ -38,6 +38,8 @@ public struct GlassPanel<Content: SwiftalView>: SwiftalView {
     public let cornerRadius: Float
     public let tint: ColorRGBA
     public let specular: Float
+    public private(set) var profile: GlassProfile?
+    public private(set) var appearance: GlassAppearance = .light
     /// Background sampling radius and maximum edge displacement, in points.
     public let blurRadius: Float
     public let refraction: Float
@@ -46,6 +48,23 @@ public struct GlassPanel<Content: SwiftalView>: SwiftalView {
     public let glassGroup: UInt32
     public let border: ColorRGBA
     public let content: Content
+
+    /// Use a size-dependent optical profile with an optional tint above the filtered backdrop.
+    public init(
+        profile: GlassProfile,
+        appearance: GlassAppearance = .light,
+        cornerRadius: Float = 14,
+        tint: ColorRGBA = .clear,
+        specular: Float = 0.7,
+        glassGroup: UInt32 = 0,
+        border: ColorRGBA = .clear,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(cornerRadius: cornerRadius, tint: tint, specular: specular, blurRadius: 0,
+                  refraction: 0, glassGroup: glassGroup, border: border, content: content)
+        self.profile = profile
+        self.appearance = appearance
+    }
 
     public init(
         cornerRadius: Float = 14,
@@ -89,24 +108,15 @@ extension ChamferCard: ResolvableView {
 
 extension GlassPanel: ResolvableView {
     func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        resolveCard(
-            context,
-            content: content,
-            template: RenderPrimitive(
-                frame: .zero,
-                kind: .glassPanel,
-                fill: tint,
-                borderColor: border,
-                borderWidth: border.a > 0 ? 1 : 0,
-                cornerRadius: cornerRadius,
-                param0: specular,
-                param1: tint.a,
-                param2: blurRadius,
-                param3: refraction,
-                streamID: glassGroup
-            ),
-            into: &nodes
+        var panel = RenderPrimitive(
+            frame: .zero, kind: .glassPanel, fill: tint, borderColor: border,
+            borderWidth: border.a > 0 ? 1 : 0, cornerRadius: cornerRadius,
+            param0: specular, param1: profile == nil ? tint.a : 1,
+            param2: blurRadius, param3: refraction, streamID: glassGroup
         )
+        panel.glassProfile = profile
+        panel.glassAppearance = appearance
+        resolveCard(context, content: content, template: panel, into: &nodes)
     }
 }
 

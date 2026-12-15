@@ -27,7 +27,8 @@ final class DynamicBuffer {
 /// A new band starts only when an item must paint *under* a pipeline already used by the current band
 /// (e.g. a shape with a higher zIndex than a text run), so single-band scenes keep their v0.6 draw calls.
 struct DrawBand: Equatable {
-    var glass = false
+    enum Backdrop { case none, base, pyramid }
+    var backdrop: Backdrop = .none
     var shapes: Range<Int>
     var images: Range<Int>
     /// Indices into `FrameBuffers.sparkSlots`.
@@ -41,6 +42,7 @@ final class FrameBuffers {
 
     private(set) var backdrop: MTLTexture?
     private(set) var hasGlass = false
+    private(set) var needsGlassMips = false
     // Shape index -> pairs of vectors (rect, radius) for the merged distance field.
     private(set) var glassContours = [Int: [SIMD4<Float>]]()
 
@@ -80,10 +82,15 @@ final class FrameBuffers {
     }
 
     func backdropTexture(for target: MTLTexture) throws -> MTLTexture {
-        if let backdrop, backdrop.width == target.width, backdrop.height == target.height { return backdrop }
+        // Only measured profiles use a pyramid. Share the same allocation with explicit glass
+        // bands, which copy and sample level zero only. Six reductions cover 3x displays.
+        let levels = needsGlassMips ? min(7, Int.bitWidth - max(target.width, target.height).leadingZeroBitCount) : 1
+        if let backdrop, backdrop.width == target.width, backdrop.height == target.height,
+           backdrop.mipmapLevelCount == levels { return backdrop }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: target.pixelFormat, width: target.width,
                                                             height: target.height, mipmapped: false)
         desc.storageMode = .private
+        desc.mipmapLevelCount = levels
         desc.usage = .shaderRead
         guard let texture = target.device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
         backdrop = texture
@@ -239,6 +246,7 @@ final class FrameBuffers {
                 glyphCount = peer.glyphCount
                 bands = peer.bands
                 hasGlass = peer.hasGlass
+                needsGlassMips = peer.needsGlassMips
                 glassContours = peer.glassContours
                 linesBefore = peer.linesBefore
                 lineOrder = peer.lineOrder
@@ -262,6 +270,7 @@ final class FrameBuffers {
         defer { SwiftalSignpost.end("Prepare", signpost) }
         self.serial = nil
         hasGlass = false
+        needsGlassMips = false
         shapeCount = 0
         imageCount = 0
         imageTextures.removeAll(keepingCapacity: true)
@@ -398,18 +407,18 @@ final class FrameBuffers {
     private func computeBands(_ items: [RenderPrimitive], _ runs: [TextRun], lines: [(Int32, UInt32)] = []) {
         var counts = (shapes: 0, images: 0, sparks: 0, runs: 0)
         var start = counts
-        var glass = false
+        var backdrop = DrawBand.Backdrop.none
         var stage = -1
         var lineCursor = 0
         var bandLines = 0
         func close() {
-            let band = DrawBand(glass: glass, shapes: start.shapes..<counts.shapes, images: start.images..<counts.images,
-                                sparks: start.sparks..<counts.sparks, runs: start.runs..<counts.runs)
+            let band = DrawBand(backdrop: backdrop, shapes: start.shapes..<counts.shapes,
+                                images: start.images..<counts.images, sparks: start.sparks..<counts.sparks, runs: start.runs..<counts.runs)
             if !band.shapes.isEmpty || !band.images.isEmpty || !band.sparks.isEmpty || !band.runs.isEmpty {
                 bands.append(band)
                 linesBefore.append(bandLines)
             }
-            glass = false
+            backdrop = .none
             start = counts
             bandLines = lineCursor
         }
@@ -431,8 +440,12 @@ final class FrameBuffers {
                 case .sparklineSlot: 2
                 default: 0
                 }
-                if next < stage || glass || items[i].requiresBackdrop { close() }
-                glass = items[i].requiresBackdrop
+                let capture = items[i].requiresBackdrop
+                if next < stage || backdrop != .none || capture { close() }
+                if capture {
+                    backdrop = items[i].glassProfile == nil ? .base : .pyramid
+                    if backdrop == .pyramid { needsGlassMips = true }
+                }
                 stage = next
                 switch next {
                 case 1: counts.images += 1

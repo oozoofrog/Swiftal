@@ -1,6 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
-// info.x packs kind (bits 0-7), flags (bit 8: linear gradient) and the coordinate-space id (bits 16-31).
+// info.x packs kind (bits 0-7), flags (bit 8: linear gradient, bits 9-11: glass profile, bit 12: dark) and the coordinate-space id (bits 16-31).
 // A gradient keeps its end colour in `motion` and its angle bits in info.z (both unused without an effect).
 struct Instance {
     float4 frame, clip, fill, border, style, params;
@@ -628,6 +628,80 @@ fragment float4 copyScene(float4 pixel [[position]], texture2d<float> scene [[te
     return scene.read(uint2(pixel.xy));
 }
 
+// Independent fits to phase and contrast probes. All distances are local points.
+// SwiftalCore.GlassProfile: 0 explicit, 1/2 macOS regular/clear, 3/4 iOS regular/clear.
+float glassCap(float inset, float width) {
+    float t = saturate(inset / max(width, 1e-4f));
+    return 1 - sqrt(t * (2 - t));
+}
+
+float glassDisplacement(uint profile, bool dark, float inset, float side, float amount) {
+    if (profile == 3) {
+        if (dark) {
+            float t = 1 - saturate(inset / min(16.4f, 1 + .2f * side));
+            return min(10.08f, .115f * side) * t * sqrt(t);
+        }
+        float t = 1 - saturate(inset / min(17.5f, 1 + .2f * side));
+        return min(11.7f, .115f * side) * t * t;
+    }
+    if (profile == 4) {
+        float t = 1 - sqrt(saturate(inset / min(18.f, .33f * side)));
+        return min(62.15f, .67f * side) * t * sqrt(t);
+    }
+    float width = min(20.6f, 11 + side * .108f);
+    if (profile == 1) amount = min(dark ? 48.83f : 46.88f, .412f * side);
+    if (profile == 2) {
+        width = min(23.7f, 8 + side * .215f);
+        amount = min(56.71f, .635f * side);
+    }
+    return max(amount, 0.f) * glassCap(inset, min(width, .5f * side));
+}
+
+// Filter around the displaced coordinate, never around the glyphs above it.
+// A tent across adjacent mip texels avoids sparse rings at large radii.
+float4 glassBlur(texture2d<float> scene, float2 uv, float2 texel, float sigmaPixels) {
+    constexpr sampler pyramid(address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float lod = log2(max(1.f, 1.2f * sigmaPixels));
+    float2 step = texel * (1.1f * sigmaPixels);
+    float4 sum = 0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float weight = (x == 0 ? .5f : .25f) * (y == 0 ? .5f : .25f);
+            sum += weight * scene.sample(pyramid, uv + float2(x,y) * step, level(lod));
+        }
+    }
+    return sum;
+}
+
+float4 glassFace(texture2d<float> scene, float2 uv, float2 texel, uint profile,
+                 bool dark, float side, float px) {
+    float4 face;
+    float gain, bias;
+    if (profile == 2 || profile == 4) {
+        float sigma = profile == 2 ? clamp(side * .19f, 9.3f, 18.7f) : 1.35f;
+        face = glassBlur(scene, uv, texel, sigma / px);
+        // The clear UIKit probe was unchanged between light and dark.
+        gain = profile == 2 ? (dark ? .71f : .68f) : .948f;
+        bias = profile == 2 ? (dark ? .098f : .277f) : .128f;
+    } else {
+        // Regular retains some fine contrast even at its broadest diffusion.
+        bool mobile = profile == 3;
+        float4 fine = glassBlur(scene, uv, texel, (mobile ? 5.9f : 4.f) / px);
+        float sigma = mobile ? 16.05f : (dark ? 10.f : min(13.5f, 10 + .025f * side));
+        float4 broad = glassBlur(scene, uv, texel, sigma / px);
+        face = mix(fine, broad, mobile ? .71f : .64f);
+        gain = mobile ? (dark ? .355f : .457f) : (dark ? .707f : .525f);
+        bias = mobile ? (dark ? .265f : .565f) : (dark ? .113f : .405f);
+        if (dark && !mobile) {
+            // Dark Aqua rolls highlights off above the mid-gray reference.
+            face.rgb -= .57f * max(face.rgb - .455f * face.a, 0.f);
+        }
+    }
+    // Work in premultiplied space: an empty scene remains transparent.
+    face.rgb = min(face.aaa, face.rgb * gain + face.a * bias);
+    return face;
+}
+
 // Replace the covered backdrop, including its alpha. Source-over would composite it twice.
 fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
                               constant Uniforms &base [[buffer(2)]], constant Presentation &anim [[buffer(3)]],
@@ -643,6 +717,9 @@ fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *ite
     float2 size = s.frame.zw * .5f, p = in.point - s.frame.xy - size;
     float r = clamp(s.style.x, 0.f, max(0.f, min(size.x,size.y)));
     float d = box(abs(p) - size + r) - r;
+    uint profile = (s.info.x >> 9) & 7u;
+    bool dark = (s.info.x & 0x1000u) != 0;
+    float side = 2 * min(size.x, size.y);
     // Polynomial smooth union. The bridge narrows continuously as the gap grows.
     for (uint i = 0; i < uint(pointer.w); ++i) {
         float4 rect = contours[2*i];
@@ -651,24 +728,35 @@ fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *ite
         float next = box(abs(in.point - rect.xy - halfSize) - halfSize + radius) - radius;
         float k = clamp(min(halfSize.x, halfSize.y) * 1.25f, 1.f, 64.f);
         float h = saturate(1 - abs(d-next)/k);
+        // Blend the local size with the same weights as the distance-field gradient.
+        float weight = i == 0 ? 1.f : saturate(.5f + .5f * (d - next) / k);
+        side = mix(side, min(rect.z, rect.w), weight);
         d = i == 0 ? next : min(d,next) - .25f*k*h*h;
     }
     float2 normal = float2(dfdx(d), dfdy(d)) / max(px, 1e-5f);
     normal /= max(length(normal), 1.f);
     if (clipped(in,s,spaces)) discard_fragment();
 
-    float edge = 1 - smoothstep(0.f, max(px, min(14.f, min(size.x,size.y))), -d);
+    side = max(side, px);
+    float inset = max(-d, 0.f);
+    float edge = glassCap(inset, min(14.f, side * .5f));
     float2 texel = 1.f / float2(scene.get_width(), scene.get_height());
     float2 delta = in.position.xy * base.pixel - pointer.xy;
     float distanceToPointer = length(delta);
     float hover = pointer.z < 0 ? 0 : exp(-dot(delta,delta) / 4200.f);
     float press = max(pointer.z,0.f) * hover;
-    float2 lens = normal * edge * max(s.params.w,0.f) / px + delta * (.22f * press / base.pixel);
+    float offset = glassDisplacement(profile, dark, inset, side, s.params.w);
+    float2 lens = normal * (offset / px) + delta * (.22f * press / base.pixel);
     float2 uv = (in.position.xy - lens) * texel;
     constexpr sampler linearSampler(address::clamp_to_edge, filter::linear);
     float4 original = scene.read(uint2(in.position.xy));
-    float4 blurred = scene.sample(linearSampler, uv, level(0));
-    if (s.params.z > 0) {
+    float4 blurred;
+    if (profile != 0) {
+        blurred = glassFace(scene, uv, texel, profile, dark, side, px);
+    } else {
+        blurred = scene.sample(linearSampler, uv, level(0));
+    }
+    if (profile == 0 && s.params.z > 0) {
         // Two staggered rings with a heavier center, in screen pixels.
         float2 stepUV = texel * s.params.z / px;
         blurred *= 4;
@@ -683,10 +771,24 @@ fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *ite
     }
     float strength = saturate(s.style.w) * fade * coverage(d,px);
     float4 back = mix(original, blurred, strength);
-    float4 surface = dim(shapeColor(in,s,px,u,anim,d,true) * fade, light);
+    // No second diagonal wash over a measured face. Use the actual union normal
+    // for a narrow key/fill rim and a separate, shorter-range edge sample.
+    Instance coating = s;
+    if (profile != 0) coating.params.x = 0;
+    float4 surface = dim(shapeColor(in,coating,px,u,anim,d,true) * fade, light);
     float4 result = surface + back * (1 - surface.a);
-    float reflection = saturate(s.params.x) * edge * edge * strength * .32f;
-    result.rgb = mix(result.rgb, min(result.aaa, blurred.rgb * 1.4f + .12f * result.a), reflection);
+    if (profile != 0 && inset < 3.f) {
+        float key = dot(normal, float2(-.6f, -.8f));
+        float rim = glassCap(inset, max(1.f, px));
+        float2 bleedUV = uv + normal * (.45f * offset / px) * texel;
+        float4 bleed = scene.sample(linearSampler, bleedUV, level(0));
+        float specular = saturate(s.params.x) * strength;
+        result.rgb += (bleed.rgb * result.a - result.rgb * bleed.a) * (.18f * glassCap(inset, 3.f) * specular);
+        result.rgb = mix(result.rgb, result.aaa, rim * (.12f + .52f * key * key) * specular);
+    } else if (profile == 0) {
+        float reflection = saturate(s.params.x) * edge * edge * strength * .32f;
+        result.rgb = mix(result.rgb, min(result.aaa, blurred.rgb * 1.4f + .12f * result.a), reflection);
+    }
     float glint = hover * (.15f + .55f * edge) + press * (.23f + .27f * exp(-abs(distanceToPointer - 23.f)*.35f));
     float shine = saturate(glint * strength * saturate(s.params.x) * u.alpha);
     return mix(result, float4(.88f,.96f,1,1), shine);

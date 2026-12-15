@@ -238,6 +238,11 @@ func savePNG(_ image: CGImage, to path: String) throws {
     }
 }
 
+if CommandLine.arguments.count == 3, ["--glass-profiles", "--glass-profiles-dark"].contains(CommandLine.arguments[1]) {
+    try GlassDemo.profiles(to: CommandLine.arguments[2], appearance: CommandLine.arguments[1].hasSuffix("-dark") ? .dark : .light)
+    exit(0)
+}
+
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--glass-frames" {
     try GlassDemo.snapshots(to: CommandLine.arguments[2])
     exit(0)

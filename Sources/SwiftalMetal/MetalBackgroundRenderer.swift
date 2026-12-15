@@ -822,12 +822,14 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 if let spatial { encoder.setDepthStencilState(spatial.translucent) }
             }
             try bindScene()
-            func captureBackdrop(_ sceneTexture: MTLTexture) throws {
+            func captureBackdrop(_ sceneTexture: MTLTexture, mipmapped: Bool) throws {
                 let snapshot = try frame.backdropTexture(for: sceneTexture)
                 encoder.endEncoding()
                 encoding = false
                 guard let blit = command.makeBlitCommandEncoder() else { throw MetalRenderError.allocation }
-                blit.copy(from: sceneTexture, to: snapshot)
+                blit.copy(from: sceneTexture, sourceSlice: 0, sourceLevel: 0,
+                          to: snapshot, destinationSlice: 0, destinationLevel: 0, sliceCount: 1, levelCount: 1)
+                if mipmapped && snapshot.mipmapLevelCount > 1 { blit.generateMipmaps(for: snapshot) }
                 blit.endEncoding()
                 attachment.loadAction = .load
                 if useDepth { pass.depthAttachment.loadAction = .load }
@@ -922,9 +924,9 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 if !meshes.isEmpty, b < frame.linesBefore.count { drawLines(upTo: frame.linesBefore[b]) }
                 if !band.shapes.isEmpty, let shapes = frame.shapes.storage {
                     var state = shapeState
-                    if band.glass, let intermediate {
+                    if band.backdrop != .none, let intermediate {
                         state = try (useDepth ? shaders.glassDepth : shaders.glass).get()
-                        try captureBackdrop(intermediate)
+                        try captureBackdrop(intermediate, mipmapped: band.backdrop == .pyramid)
                         let contours = frame.glassContours[band.shapes.lowerBound] ?? []
                         var controls = presentation.glassPointer
                         // xy in view points, z = inactive / hover / pressed, w = contour count.

@@ -24,6 +24,17 @@ public enum PrimitiveKind: UInt32, Equatable, Hashable, Sendable {
     case shadow = 8
 }
 
+/// Explicit so an offscreen render never depends on the host application's active appearance.
+public enum GlassAppearance: Sendable {
+    case light, dark
+}
+
+/// Measured optics for a Swiftal scene. These do not invoke system views.
+/// Raw values are part of the SwiftalMetal instance format.
+public enum GlassProfile: UInt8, Sendable, CaseIterable {
+    case macOSRegular = 1, macOSClear, iOSRegular, iOSClear
+}
+
 /// Flat POD-friendly render primitive emitted by SwiftalDSL's background layout pass
 /// and uploaded directly to a triple-buffered Metal instance buffer.
 public struct RenderPrimitive: Equatable, Sendable {
@@ -31,7 +42,7 @@ public struct RenderPrimitive: Equatable, Sendable {
     // 10k-node scenes copy every primitive through layout, emit and upload.
     public var frame: Rect2D
     public var kind: PrimitiveKind
-    /// Bits 0-1: `ImageContentMode`; bit 7: linear gradient present.
+    /// Bits 0-1: `ImageContentMode`; bits 2-4: glass profile; bit 5: dark glass; bit 7: linear gradient present.
     package var styleFlags: UInt8
     /// Gradient angle as a fraction of a full turn (`LinearGradient.packAngle`).
     package var gradientAngleBits: UInt16
@@ -47,6 +58,22 @@ public struct RenderPrimitive: Equatable, Sendable {
     public var param3: Float
     public var clipRect: Rect2D
     public var zIndex: Int32
+    /// A profile supplies size-dependent blur and refraction in place of param2/3.
+    /// Set to nil to return to explicit point values.
+    public var glassProfile: GlassProfile? {
+        get { kind == .glassPanel ? GlassProfile(rawValue: (styleFlags >> 2) & 7) : nil }
+        set {
+            guard kind == .glassPanel else { return }
+            styleFlags = (styleFlags & ~0x1C) | ((newValue?.rawValue ?? 0) << 2)
+        }
+    }
+    public var glassAppearance: GlassAppearance {
+        get { kind == .glassPanel && styleFlags & 0x20 != 0 ? .dark : .light }
+        set {
+            guard kind == .glassPanel else { return }
+            if newValue == .dark { styleFlags |= 0x20 } else { styleFlags &= ~0x20 }
+        }
+    }
     /// For glass this slot identifies a shared material. Zero keeps the panel independent.
     public var glassGroup: UInt32 {
         get { kind == .glassPanel ? streamID : 0 }
@@ -94,7 +121,7 @@ public struct RenderPrimitive: Equatable, Sendable {
     }
 
     public var requiresBackdrop: Bool {
-        kind == .glassPanel && (param2 > 0 || param3 > 0)
+        kind == .glassPanel && (param2 > 0 || param3 > 0 || glassProfile != nil)
     }
 
     public init(

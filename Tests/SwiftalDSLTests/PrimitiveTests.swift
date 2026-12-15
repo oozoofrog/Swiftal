@@ -89,6 +89,13 @@ struct PrimitiveTests {
         #expect(panel.glassGroup == 0)
         let grouped = render(GlassPanel(glassGroup: 42) { Text("g") })
         #expect(grouped.primitives.first?.glassGroup == 42)
+        for profile in GlassProfile.allCases {
+            var glass = render(GlassPanel(profile: profile, appearance: .dark, glassGroup: 7) { Text("g") }).primitives[0]
+            #expect(glass.glassProfile == profile && glass.glassGroup == 7)
+            #expect(glass.requiresBackdrop && glass.glassAppearance == .dark)
+            glass.glassProfile = nil
+            #expect(!glass.requiresBackdrop)
+        }
         let flat = render(GlassPanel(blurRadius: 0, refraction: 0) { Text("g") })
         #expect(!flat.primitives[0].requiresBackdrop)
         let stacked = render(ZStack {

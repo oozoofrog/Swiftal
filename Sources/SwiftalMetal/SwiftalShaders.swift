@@ -5,7 +5,7 @@ import os
 import simd
 
 // Each field has the same 16-byte alignment and stride in Swift and Metal (128 bytes).
-// `info.x` packs kind (bits 0-7), flags (bit 8 = linear gradient) and the coordinate-space id (bits 16-31).
+// `info.x` packs kind (bits 0-7), flags (bit 8 = linear gradient, bits 9-11 = glass profile, bit 12 = dark) and the coordinate-space id (bits 16-31).
 // A gradient stores its end colour in `motion` and its angle bits in `info.z`; procedural effects use those
 // fields too, so a primitive with a GPU effect ignores its gradient.
 struct Instance {
@@ -39,6 +39,10 @@ struct Instance {
 
     @inline(never)
     private mutating func applyStyle(_ p: RenderPrimitive) {
+        if let profile = p.glassProfile {
+            info.x |= UInt32(profile.rawValue) << 9
+            if p.glassAppearance == .dark { info.x |= 1 << 12 }
+        }
         if p.styleFlags & 0x80 != 0, p.kind == .circle || p.kind == .glassPanel
             || (p.effect == nil && (p.kind == .roundedRect || p.kind == .chamferRect)) {
             motion = LinearGradient.unpackColor(p.gradientEndRGBA).simd

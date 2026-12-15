@@ -21,6 +21,18 @@ final class DynamicBuffer {
     }
 }
 
+/// One z band of a frame. Inside a band the renderer draws shapes, then images, then sparklines, then glyphs.
+/// A new band starts only when an item must paint *under* a pipeline already used by the current band
+/// (e.g. a shape with a higher zIndex than a text run), so single-band scenes keep their v0.6 draw calls.
+struct DrawBand: Equatable {
+    var shapes: Range<Int>
+    var images: Range<Int>
+    /// Indices into `FrameBuffers.sparkSlots`.
+    var sparks: Range<Int>
+    /// Indices into the z-ordered text runs; map to quads through `FrameBuffers.glyphRange(_:)`.
+    var runs: Range<Int>
+}
+
 final class FrameBuffers {
     private(set) var intermediate: MTLTexture?
 
@@ -38,7 +50,10 @@ final class FrameBuffers {
     }
 
     private(set) var shapes = DynamicBuffer()
+    private(set) var images = DynamicBuffer()
     private(set) var glyphs = DynamicBuffer()
+    /// Per-frame space table when it exceeds `setVertexBytes`' 4 KB limit.
+    let spaces = DynamicBuffer()
     weak var page: GlyphPage?
     private var lastRuns = [TextRun]()
     var batchReuseCount: UInt64 = 0
@@ -52,9 +67,13 @@ final class FrameBuffers {
         if counted.insert(ObjectIdentifier(shapes)).inserted {
             total.geometryBufferBytes += shapes.storage?.length ?? 0
         }
+        if counted.insert(ObjectIdentifier(images)).inserted {
+            total.geometryBufferBytes += images.storage?.length ?? 0
+        }
         if counted.insert(ObjectIdentifier(glyphs)).inserted {
             total.glyphBufferBytes += glyphs.storage?.length ?? 0
         }
+        total.geometryBufferBytes += spaces.storage?.length ?? 0
         total.streamBufferBytes += spark.bufferBytes
         total.intermediateTextureBytes += intermediate?.allocatedSize ?? 0
     }
@@ -65,8 +84,20 @@ final class FrameBuffers {
     // its own data, even when the caller uses the same RenderScene.revision.
     var serial: UInt64?
     var shapeCount = 0
+    var imageCount = 0
     var glyphCount = 0
     var sparkSlots = [RenderPrimitive]()
+    private(set) var bands = [DrawBand]()
+    /// Texture id (`TextureKey.id`) of each image instance.
+    private(set) var imageTextures = [UInt32]()
+    /// `runGlyphEnds[i]` = quads emitted for ordered runs `0...i`.
+    private(set) var runGlyphEnds = [Int]()
+
+    func glyphRange(_ runs: Range<Int>) -> Range<Int> {
+        guard !runs.isEmpty, runs.upperBound <= runGlyphEnds.count else { return 0..<0 }
+        let start = runs.lowerBound == 0 ? 0 : runGlyphEnds[runs.lowerBound - 1]
+        return start..<runGlyphEnds[runs.upperBound - 1]
+    }
 
     @discardableResult
     func prepare(_ scene: RenderScene, serial: UInt64?, context: SwiftalMetalContext,
@@ -82,9 +113,14 @@ final class FrameBuffers {
             let sharedPage = peer.page
             if peer.glyphCount == 0 || sharedPage != nil {
                 shapes = peer.shapes
+                images = peer.images
                 glyphs = peer.glyphs
                 shapeCount = peer.shapeCount
+                imageCount = peer.imageCount
                 glyphCount = peer.glyphCount
+                bands = peer.bands
+                imageTextures = peer.imageTextures
+                runGlyphEnds = peer.runGlyphEnds
                 lastRuns = peer.lastRuns
                 page = sharedPage
                 if sparkSlots != peer.sparkSlots {
@@ -99,20 +135,42 @@ final class FrameBuffers {
         defer { SwiftalSignpost.end("Prepare", signpost) }
         self.serial = nil
         shapeCount = 0
+        imageCount = 0
+        imageTextures.removeAll(keepingCapacity: true)
+        bands.removeAll(keepingCapacity: true)
         var nextSlots = [RenderPrimitive]()
-        if !scene.primitives.isEmpty {
-            let items = ordered(scene.primitives, by: \.zIndex)
+        let items = ordered(scene.primitives, by: \.zIndex)
+        let runs = scene.textRuns.isEmpty ? [] : ordered(scene.textRuns, by: \.zIndex)
+        var shapeDestination: UnsafeMutablePointer<Instance>?
+        if !items.isEmpty {
             if !isKnownUniquelyReferenced(&shapes) { shapes = DynamicBuffer() }
             let buffer = try shapes.reserve(items.count * MemoryLayout<Instance>.stride, device: device)
-            let destination = buffer.contents().bindMemory(to: Instance.self, capacity: items.count)
-            for item in items {
-                if item.kind == .sparklineSlot {
-                    nextSlots.append(item)
-                } else {
-                    destination[shapeCount] = Instance(item)
-                    shapeCount += 1
-                }
+            shapeDestination = buffer.contents().bindMemory(to: Instance.self, capacity: items.count)
+        }
+        var imageInstances = [Instance]()
+        // Same single pass as v0.6. Banding never reorders items of one pipeline, so each pipeline's
+        // instances can be written in z order here and partitioned into bands afterwards.
+        for item in items {
+            switch item.kind {
+            case .sparklineSlot:
+                nextSlots.append(item)
+            case .image:
+                imageInstances.append(Instance(item))
+                imageTextures.append(item.streamID)
+            default:
+                shapeDestination![shapeCount] = Instance(item)
+                shapeCount += 1
             }
+        }
+        if runs.isEmpty && imageInstances.isEmpty && nextSlots.isEmpty {
+            if shapeCount > 0 { bands.append(DrawBand(shapes: 0..<shapeCount, images: 0..<0, sparks: 0..<0, runs: 0..<0)) }
+        } else {
+            computeBands(items, runs)
+        }
+        imageCount = imageInstances.count
+        if !imageInstances.isEmpty {
+            if !isKnownUniquelyReferenced(&images) { images = DynamicBuffer() }
+            _ = try images.upload(imageInstances, device: device)
         }
         if nextSlots != sparkSlots {
             sparkSlots = nextSlots
@@ -121,18 +179,19 @@ final class FrameBuffers {
         if scene.textRuns.isEmpty {
             glyphCount = 0
             lastRuns = []
+            runGlyphEnds = []
             current = nil
             context.clearScale(owner)
         } else if let existing = current, existing.scale == scene.scale, lastRuns == scene.textRuns {
             batchReuseCount &+= 1
         } else {
-            let runs = ordered(scene.textRuns, by: \.zIndex)
             let batch = try context.prepare(runs, scale: scene.scale, owner: owner)
             if !batch.quads.isEmpty {
                 if !isKnownUniquelyReferenced(&glyphs) { glyphs = DynamicBuffer() }
                 _ = try glyphs.upload(batch.quads, device: device)
             }
             glyphCount = batch.quads.count
+            runGlyphEnds = batch.runEnds
             lastRuns = scene.textRuns
             current = batch.page
             batchReuseCount &+= batch.reuses
@@ -143,6 +202,46 @@ final class FrameBuffers {
         page = current
         self.serial = serial
         return (true, current)
+    }
+
+    /// Merge-walks primitives and text in z order (primitives first on ties, matching v0.6 where text always
+    /// painted last). Pipeline stages: 0 shapes, 1 images, 2 sparklines, 3 glyphs. A band closes whenever an
+    /// item must paint under a stage the current band already used.
+    private func computeBands(_ items: [RenderPrimitive], _ runs: [TextRun]) {
+        var counts = (shapes: 0, images: 0, sparks: 0, runs: 0)
+        var start = counts
+        var stage = -1
+        func close() {
+            let band = DrawBand(shapes: start.shapes..<counts.shapes, images: start.images..<counts.images,
+                                sparks: start.sparks..<counts.sparks, runs: start.runs..<counts.runs)
+            if !band.shapes.isEmpty || !band.images.isEmpty || !band.sparks.isEmpty || !band.runs.isEmpty {
+                bands.append(band)
+            }
+            start = counts
+        }
+        var i = 0
+        while i < items.count || counts.runs < runs.count {
+            let j = counts.runs
+            if j >= runs.count || (i < items.count && items[i].zIndex <= runs[j].zIndex) {
+                let next: Int = switch items[i].kind {
+                case .image: 1
+                case .sparklineSlot: 2
+                default: 0
+                }
+                if next < stage { close() }
+                stage = next
+                switch next {
+                case 1: counts.images += 1
+                case 2: counts.sparks += 1
+                default: counts.shapes += 1
+                }
+                i += 1
+            } else {
+                stage = 3
+                counts.runs += 1
+            }
+        }
+        close()
     }
 
     // Stable sort preserves paint order for equal z indices.
@@ -169,6 +268,8 @@ final class SparklinePipeline {
     private var prepared = [PreparedStream]()
     private var indices = [UInt32: Int]()
     private var slots = [Instance]()
+    /// `slotEnds[k]` = drawable slots for primitives `0...k` (empty sparklines draw nothing).
+    private var slotEnds = [Int]()
     private var needsLayout = true
     private var needsInstances = true
     private(set) var uploadBytes = 0
@@ -179,8 +280,8 @@ final class SparklinePipeline {
         needsLayout = true
     }
 
-    func encode(_ primitives: [RenderPrimitive], streams: [UInt32: GPURingStream],
-                encoder: MTLRenderCommandEncoder, state: MTLRenderPipelineState) throws -> Int {
+    /// Uploads changed ring-buffer samples and, when needed, the slot instances. Call once per frame.
+    func update(_ primitives: [RenderPrimitive], streams: [UInt32: GPURingStream], device: MTLDevice) throws {
         uploadBytes = 0
         if needsLayout || prepared.contains(where: { streams[$0.streamID] !== $0.source }) {
             needsLayout = true
@@ -194,11 +295,15 @@ final class SparklinePipeline {
                                                sampleOffset: capacity, capacity: source?.capacity ?? 0))
                 capacity += source?.capacity ?? 0
             }
-            if capacity > 0 { _ = try samples.reserve(capacity * MemoryLayout<Float>.stride, device: encoder.device) }
+            if capacity > 0 { _ = try samples.reserve(capacity * MemoryLayout<Float>.stride, device: device) }
             needsLayout = false
             needsInstances = true
         }
-        guard let buffer = samples.storage else { return 0 }
+        guard let buffer = samples.storage else {
+            slots.removeAll(keepingCapacity: true)
+            slotEnds = Array(repeating: 0, count: primitives.count)
+            return
+        }
         let base = buffer.contents().assumingMemoryBound(to: Float.self)
         for i in prepared.indices {
             let entry = prepared[i]
@@ -212,7 +317,10 @@ final class SparklinePipeline {
         }
         if needsInstances {
             slots.removeAll(keepingCapacity: true)
-            for p in primitives where p.frame.width > 0 && p.frame.height > 0 {
+            slotEnds.removeAll(keepingCapacity: true)
+            for p in primitives {
+                defer { slotEnds.append(slots.count) }
+                guard p.frame.width > 0 && p.frame.height > 0 else { continue }
                 let entry = prepared[indices[p.streamID]!]
                 guard entry.sampleCount >= 2 else { continue }
                 var slot = Instance(p)
@@ -226,23 +334,33 @@ final class SparklinePipeline {
                 slots.append(slot)
             }
             if !slots.isEmpty {
-                _ = try instances.upload(slots, device: encoder.device)
+                _ = try instances.upload(slots, device: device)
                 uploadBytes += slots.count * MemoryLayout<Instance>.stride
             }
             needsInstances = false
         }
-        guard !slots.isEmpty, let storage = instances.storage else { return 0 }
-        encoder.setFragmentBuffer(buffer, offset: 0, index: 1)
-        encoder.drawBatch(state, storage, count: slots.count)
+    }
+
+    /// Draws the slots of primitives `range` (indices into the primitives passed to `update`).
+    func draw(_ range: Range<Int>, encoder: MTLRenderCommandEncoder, state: MTLRenderPipelineState) -> Int {
+        guard !range.isEmpty, range.upperBound <= slotEnds.count,
+              let storage = instances.storage, let values = samples.storage else { return 0 }
+        let start = range.lowerBound == 0 ? 0 : slotEnds[range.lowerBound - 1]
+        let end = slotEnds[range.upperBound - 1]
+        guard end > start else { return 0 }
+        encoder.setFragmentBuffer(values, offset: 0, index: 1)
+        encoder.drawBatch(state, storage, from: start, count: end - start)
         return 1
     }
 }
 
 extension MTLRenderCommandEncoder {
-    func drawBatch(_ state: MTLRenderPipelineState, _ buffer: MTLBuffer, count: Int) {
+    func drawBatch(_ state: MTLRenderPipelineState, _ buffer: MTLBuffer, from first: Int = 0, count: Int,
+                   stride: Int = MemoryLayout<Instance>.stride) {
+        let offset = first * stride
         setRenderPipelineState(state)
-        setVertexBuffer(buffer, offset: 0, index: 0)
-        setFragmentBuffer(buffer, offset: 0, index: 0)
+        setVertexBuffer(buffer, offset: offset, index: 0)
+        setFragmentBuffer(buffer, offset: offset, index: 0)
         drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: count)
     }
 }

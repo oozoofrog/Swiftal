@@ -83,11 +83,40 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var lastPresentation = 0.0
     }
     private let timing = OSAllocatedUnfairLock(initialState: Timing())
+    struct TransformOverride: Sendable, Equatable {
+        var value: GroupTransform
+        /// Declared transform the override was set against; a relayout that changes it drops the override.
+        var declared: GroupTransform?
+    }
+
     private struct Presentation: Sendable {
+        /// Vertical offset of the primary scroll region (legacy single-offset API).
         var offset: Float = 0
         var scroll: ScrollTransition?
         var transition: CRTTransition?
         var focus: AccessibilityNode?
+        /// Offsets of every scroll region by `ScrollRegionInfo.id`. The primary region's y lives in `offset`.
+        var offsets = [String: Point2D]()
+        var transforms = [String: TransformOverride]()
+
+        func offset(of region: ScrollRegionInfo, primary: String?, at time: Double) -> Point2D {
+            var point = offsets[region.id] ?? .zero
+            if region.id == primary { point.y = scroll?.offset(at: time) ?? offset }
+            return point
+        }
+
+        func transform(of region: TransformRegionInfo) -> GroupTransform {
+            if let o = transforms[region.id], o.declared == nil || o.declared == region.declared { return o.value }
+            return region.declared
+        }
+
+        /// Content -> view mapping of every coordinate space at `time` (index = group id).
+        func spaces(for scene: RenderScene, at time: Double) -> [SpaceTransform] {
+            guard scene.hasCoordinateSpaces else { return [.identity] }
+            let primary = scene.primaryScrollRegion?.id
+            return scene.resolveSpaces(scrollOffset: { offset(of: $0, primary: primary, at: time) },
+                                       transform: { transform(of: $0) })
+        }
 
         func uniforms(at time: Double, clockDriven: Bool) -> PresentationUniforms {
             let epoch = floor(time / GPUMotionClock.wrapPeriod)
@@ -128,6 +157,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var streams = [UInt32: GPURingStream]()
         var wake: (@Sendable () -> Void)?
         var scheduled = false
+        var textureToken: UUID?
     }
     private let input = OSAllocatedUnfairLock(initialState: Input())
     // Confined to renderQueue.
@@ -166,6 +196,67 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             state.presentation.scroll = transition.clamped(to: limit)
             return state.wake
         }?()
+    }
+
+    /// Offset of the scroll region `id` (the primary region includes a running `playScrollTransition`).
+    public func scrollOffset(forRegion id: String) -> Point2D {
+        let time = GPUMotionClock.now()
+        return input.withLock { state in
+            guard let region = state.scene?.effectiveScrollRegions.first(where: { $0.id == id }) else {
+                return state.presentation.offsets[id] ?? .zero
+            }
+            return state.presentation.offset(of: region, primary: state.scene?.primaryScrollRegion?.id, at: time)
+        }
+    }
+
+    /// Scrolls region `id` without a layout pass. Offsets are clamped to the region's content.
+    public func setScrollOffset(_ offset: Point2D, forRegion id: String) {
+        input.withLock { state in
+            let region = state.scene?.effectiveScrollRegions.first { $0.id == id }
+            let value = region?.clamp(offset) ?? Point2D(x: max(0, offset.x), y: max(0, offset.y))
+            state.presentation.offsets[id] = value
+            if let region, region.id == state.scene?.primaryScrollRegion?.id {
+                state.presentation.scroll = nil
+                state.presentation.offset = value.y
+            }
+            return state.wake
+        }?()
+    }
+
+    /// Current pan / zoom of transform group `id` (runtime override or the declared value).
+    public func transform(forGroup id: String) -> GroupTransform {
+        input.withLock { state in
+            if let region = state.scene?.transformRegions.first(where: { $0.id == id }) {
+                return state.presentation.transform(of: region)
+            }
+            return state.presentation.transforms[id]?.value ?? .identity
+        }
+    }
+
+    /// Pans / zooms transform group `id` on the GPU with zero layout passes.
+    public func setTransform(_ transform: GroupTransform, forGroup id: String) {
+        input.withLock { state in
+            let declared = state.scene?.transformRegions.first { $0.id == id }?.declared
+            state.presentation.transforms[id] = TransformOverride(value: transform, declared: declared)
+            return state.wake
+        }?()
+    }
+
+    /// Resolved coordinate spaces of the submitted scene at the current time.
+    public func currentSpaces() -> [SpaceTransform] {
+        let time = GPUMotionClock.now()
+        return input.withLock { state in
+            state.scene.map { state.presentation.spaces(for: $0, at: time) } ?? [.identity]
+        }
+    }
+
+    /// Topmost hit region under `point` (view coordinates) with every scroll / transform space applied.
+    public func hitRegion(at point: Point2D) -> HitRegion? {
+        let time = GPUMotionClock.now()
+        let (scene, spaces): (RenderScene?, [SpaceTransform]) = input.withLock { state in
+            (state.scene, state.scene.map { state.presentation.spaces(for: $0, at: time) } ?? [.identity])
+        }
+        return scene?.hitRegion(at: point, spaces: spaces)
     }
 
     public func setFocus(id: String?) {
@@ -216,12 +307,21 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         device = context.device
         shaders = context.shaders
         context.update(ObjectIdentifier(self), resources: MetalResourceSnapshot())
+        let token = context.textures.addObserver { [weak self] in
+            self?.input.withLock { $0.wake }?()
+        }
+        input.withLock { $0.textureToken = token }
     }
 
+    /// Texture registry shared by every renderer on `context`.
+    public var textures: SwiftalTextureRegistry { context.textures }
+
     deinit {
-        input.withLock { state in
+        let textureToken = input.withLock { state in
             for (id, token) in state.subscriptions { state.streams[id]?.removeObserver(token) }
+            return state.textureToken
         }
+        if let textureToken { context.textures.removeObserver(textureToken) }
         context.clearScale(ObjectIdentifier(self))
         context.update(ObjectIdentifier(self), resources: nil)
     }
@@ -271,6 +371,20 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             state.animationEnd = end
             state.presentation.offset = min(state.presentation.offset, scene.scrollOverflow)
             state.presentation.scroll = state.presentation.scroll?.clamped(to: scene.scrollOverflow)
+            for region in scene.effectiveScrollRegions {
+                if let offset = state.presentation.offsets[region.id] {
+                    state.presentation.offsets[region.id] = region.clamp(offset)
+                }
+            }
+            for region in scene.transformRegions {
+                guard var o = state.presentation.transforms[region.id] else { continue }
+                if o.declared == nil {
+                    o.declared = region.declared
+                    state.presentation.transforms[region.id] = o
+                } else if o.declared != region.declared {
+                    state.presentation.transforms[region.id] = nil
+                }
+            }
             if let id = state.presentation.focus?.focusID {
                 state.presentation.focus = scene.accessibilityNodes.first { $0.focusID == id && $0.isEnabled }
             }
@@ -452,7 +566,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let start = CACurrentMediaTime()
         let isGPUOnly = serial != nil && serial == lastEncodedSerial
         let needsSlot = serial != nil && serial != frame.serial
-        let peer = needsSlot && scene.scrollOverflow > 0 ? frames.first { $0.serial == serial } : nil
+        let movable = scene.scrollOverflow > 0 || !scene.scrollRegions.isEmpty || !scene.transformRegions.isEmpty
+        let peer = needsSlot && movable ? frames.first { $0.serial == serial } : nil
         let (rebuilt, page) = try frame.prepare(scene, serial: serial, context: context,
                                                 owner: ObjectIdentifier(self), sharing: peer)
         var presentation = presentation
@@ -504,6 +619,21 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             encoder.setFragmentBytes(&animation, length: MemoryLayout<PresentationUniforms>.stride, index: 3)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+            // Scroll offsets and transform groups are resolved on the CPU once per frame into a tiny table.
+            let spaceTable = scene.hasCoordinateSpaces
+                ? presentation.spaces(for: scene, at: animationClock).map(SpaceGPU.init) : Self.identitySpaces
+            let spaceBytes = spaceTable.count * MemoryLayout<SpaceGPU>.stride
+            // Vertices map content to view space; fragments of non-root spaces fold in the space clip.
+            if spaceBytes <= 4096 {
+                spaceTable.withUnsafeBytes {
+                    encoder.setVertexBytes($0.baseAddress!, length: spaceBytes, index: 4)
+                    encoder.setFragmentBytes($0.baseAddress!, length: spaceBytes, index: 4)
+                }
+            } else {
+                let table = try frame.spaces.upload(spaceTable, device: device)
+                encoder.setVertexBuffer(table, offset: 0, index: 4)
+                encoder.setFragmentBuffer(table, offset: 0, index: 4)
+            }
             func drawOverlay(_ primitive: RenderPrimitive) {
                 var instance = Instance(primitive)
                 encoder.setRenderPipelineState(shaders.shapes)
@@ -515,19 +645,43 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             if power && c.a > 0 {
                 drawOverlay(RenderPrimitive(frame: Rect2D(origin: .zero, size: scene.viewport), kind: .roundedRect, fill: c))
             }
-            if frame.shapeCount > 0, let shapes = frame.shapes.storage {
-                encoder.drawBatch(shaders.shapes, shapes, count: frame.shapeCount)
-                stats.drawCallCount += 1
-            }
             if !frame.sparkSlots.isEmpty {
-                stats.drawCallCount += try frame.spark.encode(frame.sparkSlots, streams: streams,
-                                                              encoder: encoder, state: shaders.spark)
+                try frame.spark.update(frame.sparkSlots, streams: streams, device: device)
             }
+            let textures = frame.imageCount > 0
+                ? context.textures.textures(for: Set(frame.imageTextures)) : [:]
             stats.glyphCount = frame.glyphCount
-            if frame.glyphCount > 0, let glyphs = frame.glyphs.storage {
-                encoder.setFragmentTexture(page?.texture, index: 0)
-                encoder.drawBatch(shaders.text, glyphs, count: frame.glyphCount)
-                stats.drawCallCount += 1
+            // Z bands: each band paints shapes, images, sparklines, then glyphs. One band = v0.6 draw calls.
+            for band in frame.bands {
+                if !band.shapes.isEmpty, let shapes = frame.shapes.storage {
+                    encoder.drawBatch(shaders.shapes, shapes, from: band.shapes.lowerBound, count: band.shapes.count)
+                    stats.drawCallCount += 1
+                }
+                if !band.images.isEmpty, let images = frame.images.storage {
+                    let pipeline = try shaders.image.get()
+                    var k = band.images.lowerBound
+                    while k < band.images.upperBound {
+                        let id = frame.imageTextures[k]
+                        var end = k + 1
+                        while end < band.images.upperBound && frame.imageTextures[end] == id { end += 1 }
+                        if let texture = textures[id] {
+                            encoder.setFragmentTexture(texture, index: 0)
+                            encoder.drawBatch(pipeline, images, from: k, count: end - k)
+                            stats.drawCallCount += 1
+                        }
+                        k = end
+                    }
+                }
+                if !band.sparks.isEmpty {
+                    stats.drawCallCount += frame.spark.draw(band.sparks, encoder: encoder, state: shaders.spark)
+                }
+                let glyphRange = frame.glyphRange(band.runs)
+                if !glyphRange.isEmpty, let glyphs = frame.glyphs.storage {
+                    encoder.setFragmentTexture(page?.texture, index: 0)
+                    encoder.drawBatch(shaders.text, glyphs, from: glyphRange.lowerBound, count: glyphRange.count,
+                                      stride: MemoryLayout<GlyphQuad>.stride)
+                    stats.drawCallCount += 1
+                }
             }
             if let focus = presentation.focus {
                 drawOverlay(RenderPrimitive(frame: focus.frame, kind: .roundedRect, borderColor: .cyan,
@@ -621,6 +775,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         return Pending(command: command, cpu: stats)
     }
 
+    private static let identitySpaces = [SpaceGPU(.identity)]
+
     private func presented(at time: Double) {
         timing.withLock { state in
             guard time > state.lastPresentation else { return }
@@ -674,7 +830,9 @@ extension MetalBackgroundRenderer {
                                 scrollTransition: ScrollTransition? = nil,
                                 scrollOffsetY: Float = 0,
                                 focusedID: String? = nil,
-                                animationClock: Double = 0) throws -> CGImage {
+                                animationClock: Double = 0,
+                                scrollOffsets: [String: Point2D] = [:],
+                                transforms: [String: GroupTransform] = [:]) throws -> CGImage {
         try offscreen { [self] in
             var sources = input.withLock { $0.streams }
             for stream in streams { sources[stream.id] = stream }
@@ -682,8 +840,17 @@ extension MetalBackgroundRenderer {
             let limit = scene.scrollOverflow
             let scroll = scrollTransition?.clamped(to: limit)
             let focus = focusedID.flatMap { id in scene.accessibilityNodes.first { $0.focusID == id && $0.isEnabled } }
-            let presentation = Presentation(offset: min(limit, max(0, scrollOffsetY)), scroll: scroll,
+            var presentation = Presentation(offset: min(limit, max(0, scrollOffsetY)), scroll: scroll,
                                             transition: transition, focus: focus)
+            presentation.transforms = transforms.mapValues { TransformOverride(value: $0, declared: nil) }
+            for region in scene.effectiveScrollRegions {
+                guard let offset = scrollOffsets[region.id] else { continue }
+                let clamped = region.clamp(offset)
+                presentation.offsets[region.id] = clamped
+                if region.id == scene.primaryScrollRegion?.id && scrollOffsets[region.id] != nil {
+                    presentation.offset = clamped.y
+                }
+            }
             _ = try encode(scene, streams: sources, target: texture, crtEnvelope: envelope ?? crtEnvelope,
                            presentation: presentation,
                            screenEffect: screenEffect, animationClock: animationClock,
@@ -756,6 +923,11 @@ extension MetalBackgroundRenderer {
 }
 
 private extension RenderScene {
+    /// False for flat scenes: every primitive maps 1:1 to the view (the v0.6 fast path).
+    var hasCoordinateSpaces: Bool {
+        !scrollRegions.isEmpty || !transformRegions.isEmpty || scrollViewport.height > 0 || scrollContentHeight > 0
+    }
+
     var animatedPrimitiveCount: Int {
         primitives.reduce(0) { $0 + ($1.motion.isAnimated || ($1.effect?.needsAnimationFrames ?? false) ? 1 : 0) }
     }

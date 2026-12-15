@@ -18,6 +18,7 @@ let package = Package(
         .target(
             name: "SwiftalCore",
             linkerSettings: [
+                .linkedFramework("AppKit"),
                 .linkedFramework("CoreText"),
                 .linkedFramework("CoreGraphics")
             ]

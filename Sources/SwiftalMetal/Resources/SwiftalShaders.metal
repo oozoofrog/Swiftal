@@ -1,11 +1,22 @@
 #include <metal_stdlib>
 using namespace metal;
+// info.x packs kind (bits 0-7), flags (bit 8: linear gradient) and the coordinate-space id (bits 16-31).
+// A gradient keeps its end colour in `motion` and its angle bits in info.z (both unused without an effect).
 struct Instance {
     float4 frame, clip, fill, border, style, params;
     uint4 info;
     float4 motion;
 };
 static_assert(sizeof(Instance) == 128, "Instance stride must stay 128 bytes");
+uint kindOf(Instance s) { return s.info.x & 0xFFu; }
+uint spaceOf(Instance s) { return s.info.x >> 16; }
+// Per-frame content -> view mapping of every scroll / transform group (index 0 = the view).
+struct Space {
+    float4 clip;      // visible region in view points
+    float2 translate;
+    float scale, pad;
+};
+static_assert(sizeof(Space) == 32, "Space stride must match SpaceGPU");
 struct Uniforms {
     float2 viewport;
     float pixel, flash;
@@ -29,9 +40,6 @@ float progress(float clock, float4 timeline) {
     if (timeline.z == 1) return t*t*(3-2*t);
     if (timeline.z == 2) return 1-(1-t)*(1-t)*(1-t);
     return t;
-}
-float scroll(float clock, constant Presentation &a) {
-    return mix(a.state.y, a.state.z, progress(clock, a.scrollTime));
 }
 Uniforms envelope(Uniforms u, constant Presentation &a) {
     if (a.crt.x == 1 || a.crt.x == 2) {
@@ -59,11 +67,10 @@ Uniforms envelope(Uniforms u, constant Presentation &a) {
 }
 struct Vertex {
     float4 position [[position]];
-    float2 point;
+    float2 point;   // content space of the primitive's group
     float4 line [[flat]];
     uint index [[flat]];
-    float pixel [[flat]];
-    float offset [[flat]];
+    float pixel [[flat]]; // one device pixel in content units
 };
 float2 corner(uint v) { return float2(v & 1, v >> 1); }
 float2 spin(float2 p, float4 m, float t) {
@@ -85,15 +92,26 @@ float4 phosphor(float4 color, Uniforms u) {
 bool outside(float2 p, float4 rect) {
     return any(p < rect.xy) || any(p >= rect.xy + rect.zw);
 }
+// Maps the space's view-space clip into content space (an axis-aligned scale + translate) and intersects it
+// with the primitive's content clip, so one rect test covers both.
+float4 contentClip(float4 clip, Space sp) {
+    float scale = max(sp.scale, 1e-6f);
+    float2 lo = max(clip.xy, (sp.clip.xy - sp.translate) / scale);
+    float2 hi = min(clip.xy + clip.zw, (sp.clip.xy + sp.clip.zw - sp.translate) / scale);
+    return float4(lo, max(hi - lo, 0.f));
+}
 vertex Vertex shapeVertex(uint v [[vertex_id]], uint i [[instance_id]],
                    device const Instance *items [[buffer(0)]], constant Uniforms &base [[buffer(1)]],
-                   constant Presentation &a [[buffer(3)]]) {
+                   constant Presentation &a [[buffer(3)]], constant Space *spaces [[buffer(4)]]) {
     Uniforms u = envelope(base,a);
     Instance s = items[i];
+    Space sp = spaces[spaceOf(s)];
+    uint kind = kindOf(s);
+    float px = u.pixel / sp.scale;
     float2 lo = s.frame.xy, hi = lo + s.frame.zw;
     float4 seg = s.params;
-    float pad = u.pixel + 3 * max(0.f,s.style.z);
-    if (s.info.x == 4) {
+    float pad = px + 3 * max(0.f,s.style.z);
+    if (kind == 4) {
         if (s.motion.z != 0.f || s.motion.w != 0.f) {
             seg.xy = spin(seg.xy, s.motion, u.clock);
             seg.zw = spin(seg.zw, s.motion, u.clock);
@@ -102,11 +120,10 @@ vertex Vertex shapeVertex(uint v [[vertex_id]], uint i [[instance_id]],
         hi = max(seg.xy, seg.zw);
         pad += s.style.y * .5f;
     }
-    if (s.info.x == 6) pad = 0;
+    if (kind == 6 || kind == 7) pad = 0;
     else if (s.info.y >= 7) pad += 2; // Jittered outlines and bloom tails reach past the frame.
     float2 p = mix(lo-pad,hi+pad,corner(v));
-    float offset = (s.info.w & 1) ? scroll(u.clock,a) : 0;
-    return {project(p-float2(0,offset),u),p,seg,i,u.pixel,offset};
+    return {project(p * sp.scale + sp.translate,u),p,seg,i,px};
 }
 float segment(float2 p, float2 a, float2 b) {
     float2 ab = b-a;
@@ -472,21 +489,43 @@ float4 vfx(Instance s, float2 p, float2 size, Uniforms u, float epoch, float px)
     }
     return vfxShade(light * intensity, alpha * min(intensity, 1.f), saturate(s.style.w), u);
 }
+// Root-space primitives (the flat v0.6 case) skip the space lookup: their clip is already in view space, and
+// keeping the space clip out of `Vertex` holds the per-vertex output at v0.6 size.
+bool clipped(Vertex in, Instance s, constant Space *spaces) {
+    uint space = spaceOf(s);
+    return outside(in.point, space == 0 ? s.clip : contentClip(s.clip, spaces[space]));
+}
+// Two-stop linear gradient across the primitive (0 rad = leading -> trailing, pi/2 = top -> bottom).
+float4 shade(Instance s, float2 p, float2 size) {
+    if ((s.info.x & 0x100u) == 0) return s.fill;
+    float angle = as_type<float>(s.info.z);
+    float2 dir = float2(cos(angle), sin(angle));
+    float extent = max(dot(abs(dir), size), 1e-4f);
+    return mix(s.fill, s.motion, saturate(dot(p, dir) / extent * .5f + .5f));
+}
 fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
                       constant Uniforms &base [[buffer(2)]],
-                      constant Presentation &anim [[buffer(3)]]) {
+                      constant Presentation &anim [[buffer(3)]], constant Space *spaces [[buffer(4)]]) {
     Uniforms u = envelope(base,anim);
     Instance s = items[in.index];
-    if (outside(in.point-float2(0,in.offset),s.clip)) discard_fragment();
+    if (clipped(in,s,spaces)) discard_fragment();
     float2 size = s.frame.zw*.5f, p = in.point-s.frame.xy-size;
     float2 q = abs(p)-size;
     float radius = min(size.x,size.y);
     float r = clamp(s.style.x,0.f,max(radius,0.f)), stroke = max(0.f,s.style.y);
     float d = box(q+r)-r;
-    float4 color = s.fill, b = s.border, a = s.params;
+    float4 color = shade(s,p,size), b = s.border, a = s.params;
     float px = in.pixel;
     if (s.info.y >= 7) return vfx(s, p, size, u, anim.state.x, px);
-    switch (s.info.x) {
+    uint kind = kindOf(s);
+    if (kind == 8) {
+        // Drop shadow of a rounded rect (0), chamfer (1) or circle (2).
+        float sd = a.x == 2 ? length(p)-radius : (a.x == 1 ? chamfer(q,r) : d);
+        float blur = max(s.style.z,0.f);
+        float alpha = blur > 0 ? 1-smoothstep(-blur,blur,sd) : coverage(sd,px);
+        return phosphor(premul(s.fill)*alpha*saturate(s.style.w), u);
+    }
+    switch (kind) {
     case 1: d = chamfer(q,r); break;
     case 2:
         d = length(p)-radius;
@@ -523,11 +562,11 @@ fragment float4 shape(Vertex in [[stage_in]], device const Instance *items [[buf
         color.a *= saturate(a.y);
         break;
     }
-    if (s.info.y > 0) color.a *= pattern(s,p,size,u.clock,anim.state.x,px);
+    if (s.info.y > 0 && kind <= 1) color.a *= pattern(s,p,size,u.clock,anim.state.x,px);
     float outer = coverage(d,px);
     float inner = coverage(d+stroke,px);
     float4 body = premul(color)*inner + premul(b)*(outer-inner);
-    if (s.info.x == 5) {
+    if (kind == 5) {
         float2 uv = p/max(size,px);
         float rim = saturate(.5f-.38f*(uv.x+uv.y))*saturate(a.x)*exp(-abs(d+px)*.6f/px);
         body = mix(body,float4(outer),rim);
@@ -545,12 +584,12 @@ struct GlyphVertex {
 };
 vertex GlyphVertex glyphVertex(uint v [[vertex_id]], uint i [[instance_id]],
                                device const Glyph *items [[buffer(0)]], constant Uniforms &base [[buffer(1)]],
-                   constant Presentation &a [[buffer(3)]]) {
+                   constant Presentation &a [[buffer(3)]], constant Space *spaces [[buffer(4)]]) {
     Uniforms u = envelope(base,a);
     Glyph g = items[i];
+    Space sp = spaces[g.scrollGroup];
     float2 point = g.frame.xy+corner(v)*g.frame.zw;
-    if (g.scrollGroup) point.y -= scroll(u.clock,a);
-    return {project(point,u),point,g.uv.xy+corner(v)*g.uv.zw,g.clip,g.color};
+    return {project(point * sp.scale + sp.translate,u),point,g.uv.xy+corner(v)*g.uv.zw,contentClip(g.clip,sp),g.color};
 }
 fragment float4 ink(GlyphVertex in [[stage_in]], texture2d<float> atlas [[texture(0)]],
                     constant Uniforms &base [[buffer(2)]],
@@ -564,10 +603,10 @@ fragment float4 ink(GlyphVertex in [[stage_in]], texture2d<float> atlas [[textur
 fragment float4 wave(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
                      device const float *values [[buffer(1)]],
                      constant Uniforms &base [[buffer(2)]],
-                      constant Presentation &anim [[buffer(3)]]) {
+                      constant Presentation &anim [[buffer(3)]], constant Space *spaces [[buffer(4)]]) {
     Uniforms u = envelope(base,anim);
     Instance s = items[in.index];
-    if (outside(in.point-float2(0,in.offset),s.clip)) discard_fragment();
+    if (clipped(in,s,spaces)) discard_fragment();
     float2 p = in.point-s.frame.xy;
     int last = int(s.info.z)-1;
     float dx = s.frame.z/last, height = s.frame.w;
@@ -590,4 +629,42 @@ fragment float4 wave(Vertex in [[stage_in]], device const Instance *items [[buff
     float stroke = coverage(d,in.pixel);
     float alpha = mix(max(area,halo(d,s.style.z)),1.f,stroke);
     return phosphor(premul(s.fill)*alpha*saturate(s.style.w), u);
+}
+
+// RGBA (premultiplied) texture quad with rounded corners, optional border, tint and fit / fill modes.
+fragment float4 image(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
+                      texture2d<float> tex [[texture(0)]],
+                      constant Uniforms &base [[buffer(2)]],
+                      constant Presentation &anim [[buffer(3)]], constant Space *spaces [[buffer(4)]]) {
+    Uniforms u = envelope(base,anim);
+    Instance s = items[in.index];
+    if (clipped(in,s,spaces)) discard_fragment();
+    float2 size = s.frame.zw*.5f, p = in.point-s.frame.xy-size;
+    float2 q = abs(p)-size;
+    float r = clamp(s.style.x,0.f,max(min(size.x,size.y),0.f));
+    float d = box(q+r)-r;
+    float px = in.pixel;
+    float outer = coverage(d,px);
+    if (outer <= 0) discard_fragment();
+    float2 local = (in.point-s.frame.xy)/max(s.frame.zw,float2(1e-4f));
+    float2 window = max(s.params.zw,float2(1e-6f));
+    float2 texSize = float2(tex.get_width(),tex.get_height())*window;
+    float frameAspect = s.frame.z/max(s.frame.w,1e-4f);
+    float texAspect = texSize.x/max(texSize.y,1e-4f);
+    float2 uv = local;
+    float inside = 1;
+    if (s.info.y == 1) {
+        if (texAspect > frameAspect) uv.y = (local.y-.5f)*(texAspect/frameAspect)+.5f;
+        else uv.x = (local.x-.5f)*(frameAspect/texAspect)+.5f;
+        inside = all(uv >= 0.f) && all(uv <= 1.f) ? 1 : 0;
+    } else if (s.info.y == 2) {
+        if (texAspect > frameAspect) uv.x = (local.x-.5f)*(frameAspect/texAspect)+.5f;
+        else uv.y = (local.y-.5f)*(texAspect/frameAspect)+.5f;
+    }
+    constexpr sampler linearClamp(filter::linear, address::clamp_to_edge);
+    float4 texel = tex.sample(linearClamp, s.params.xy+saturate(uv)*window)*inside;
+    float stroke = max(0.f,s.style.y);
+    float inner = coverage(d+stroke,px);
+    float4 body = texel*premul(s.fill)*inner + premul(s.border)*(outer-inner);
+    return phosphor(body*saturate(s.style.w), u);
 }

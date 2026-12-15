@@ -1,8 +1,16 @@
 public enum AccessibilityRole: Sendable, Hashable {
     case button, checkBox, radioButton, staticText, header, group, slider
+    /// Native popup menu button (`PickerButton`).
+    case popUpButton
+    /// Editable text (`TextField` / `TextArea`).
+    case textField
 }
 
-public enum PointerCursor: Sendable, Hashable { case arrow, pointingHand }
+/// Pointer cursor shown while hovering (or dragging) a hit region. Mapped to `NSCursor` by `SwiftalMetalView`.
+public enum PointerCursor: Sendable, Hashable {
+    case arrow, pointingHand
+    case crosshair, iBeam, openHand, closedHand, resizeLeftRight, resizeUpDown
+}
 
 public struct AccessibilityNode: Sendable, Equatable {
     public var id: UInt64
@@ -46,6 +54,8 @@ public struct AccessibilityNode: Sendable, Equatable {
             && (a.adjustAction == nil) == (b.adjustAction == nil)
     }
 
+    /// Legacy single-region visible frame (primary scroll region only). Prefer
+    /// `RenderScene.visibleRect(_:clipRect:group:spaces:)`, which also applies the region viewport.
     public func visibleFrame(scrollOffsetY: Float) -> Rect2D {
         var rect = frame
         if scrollGroup > 0 { rect.y -= scrollOffsetY }

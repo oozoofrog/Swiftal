@@ -17,23 +17,81 @@ public struct Canvas: SwiftalView {
     }
 }
 
+/// Local `PrimitiveEmitter.transformed` scope (mapped to a global GPU transform group at emit time).
+struct CanvasSpace: Sendable {
+    let id: String
+    let frame: Rect2D
+    let declared: GroupTransform
+    let parent: UInt32
+    let clips: Bool
+}
+
 /// Collects primitives / text runs / streams drawn by a `Canvas`.
 public struct PrimitiveEmitter: Sendable {
     public let bounds: Rect2D
     public private(set) var primitives: [RenderPrimitive] = []
     public private(set) var textRuns: [TextRun] = []
     public private(set) var streams: [GPURingStream] = []
+    private(set) var transformSpaces: [CanvasSpace] = []
+    /// 1-based index into `transformSpaces` of the innermost open `transformed` scope (0 = none).
+    private var localSpace: UInt32 = 0
 
     public init(bounds: Rect2D) {
         self.bounds = bounds
     }
 
+    /// Appends `primitive`. Inside `transformed`, its `scrollGroup` is replaced by the scope's space.
     public mutating func emit(_ primitive: RenderPrimitive) {
+        var primitive = primitive
+        if localSpace > 0 { primitive.scrollGroup = localSpace }
         primitives.append(primitive)
     }
 
     public mutating func emit(_ run: TextRun) {
+        var run = run
+        if localSpace > 0 { run.scrollGroup = localSpace }
         textRuns.append(run)
+    }
+
+    /// Emits `body` inside a GPU transform group: `origin + (p - origin) * scale + offset`, with
+    /// `origin = clip?.origin ?? bounds.origin`, clipped to `clip ?? bounds`. Update it at runtime with
+    /// `SwiftalEngine.setTransform(_:forGroup:)` / `SwiftalHostView.setTransform(id:offset:scale:)` —
+    /// pan and zoom then cost zero layout passes and zero geometry rebuilds.
+    public mutating func transformed(id: String, offset: Point2D = .zero, scale: Float = 1, clip: Rect2D? = nil,
+                                     _ body: (inout PrimitiveEmitter) -> Void) {
+        transformSpaces.append(CanvasSpace(id: id, frame: clip ?? bounds,
+                                           declared: GroupTransform(offset: offset, scale: scale),
+                                           parent: localSpace, clips: true))
+        let saved = localSpace
+        localSpace = UInt32(transformSpaces.count)
+        body(&self)
+        localSpace = saved
+    }
+
+    /// RGBA texture quad bound to a `SwiftalTextureRegistry` entry (`uvRect` is normalized).
+    public mutating func image(rect: Rect2D, textureKey: TextureKey,
+                               uvRect: Rect2D = Rect2D(x: 0, y: 0, width: 1, height: 1),
+                               cornerRadius: Float = 0, opacity: Float = 1,
+                               contentMode: ImageContentMode = .stretch, tint: ColorRGBA = .white) {
+        emit(RenderPrimitive(frame: rect, kind: .image, fill: tint, cornerRadius: cornerRadius, opacity: opacity,
+                             param0: uvRect.x, param1: uvRect.y, param2: uvRect.width, param3: uvRect.height,
+                             streamID: textureKey.id).with(contentMode: contentMode))
+    }
+
+    /// Soft drop shadow for a shape occupying `frame` (`shape`: `.roundedRect`, `.chamferRect` or `.circle`).
+    public mutating func shadow(_ frame: Rect2D, cornerRadius: Float = 0, shape: PrimitiveKind = .roundedRect,
+                                color: ColorRGBA = ColorRGBA.black.opacity(0.35), radius: Float = 8,
+                                offsetX: Float = 0, offsetY: Float = 2) {
+        emit(.shadow(for: frame, kind: shape, cornerRadius: cornerRadius, color: color, radius: radius,
+                     offsetX: offsetX, offsetY: offsetY))
+    }
+
+    /// Rounded rectangle filled with a two-stop linear gradient.
+    public mutating func linearGradient(_ frame: Rect2D, startColor: ColorRGBA, endColor: ColorRGBA,
+                                        angleRadians: Float = 0, cornerRadius: Float = 0) {
+        emit(RenderPrimitive(frame: frame, kind: .roundedRect, fill: startColor, cornerRadius: cornerRadius,
+                             ).with(gradient: LinearGradient(startColor: startColor, endColor: endColor,
+                                                             angleRadians: angleRadians)))
     }
 
     /// Emits a GPU procedural effect. Non-nil `secondary`, `glow`, `intensity` and
@@ -59,10 +117,11 @@ public struct PrimitiveEmitter: Sendable {
         cornerRadius: Float = 0,
         border: ColorRGBA = .clear,
         borderWidth: Float = 0,
-        glow: Float = 0
+        glow: Float = 0,
+        gradient: LinearGradient? = nil
     ) {
-        emit(RenderPrimitive(frame: frame, kind: .roundedRect, fill: fill, borderColor: border,
-                             borderWidth: borderWidth, cornerRadius: cornerRadius, glowRadius: glow))
+        emit(RenderPrimitive(frame: frame, kind: .roundedRect, fill: gradient?.startColor ?? fill, borderColor: border,
+                             borderWidth: borderWidth, cornerRadius: cornerRadius, glowRadius: glow).with(gradient: gradient))
     }
 
     public mutating func chamferRect(
@@ -71,14 +130,17 @@ public struct PrimitiveEmitter: Sendable {
         fill: ColorRGBA,
         border: ColorRGBA = .clear,
         borderWidth: Float = 0,
-        glow: Float = 0
+        glow: Float = 0,
+        gradient: LinearGradient? = nil
     ) {
-        emit(RenderPrimitive(frame: frame, kind: .chamferRect, fill: fill, borderColor: border,
-                             borderWidth: borderWidth, cornerRadius: cut, glowRadius: glow))
+        emit(RenderPrimitive(frame: frame, kind: .chamferRect, fill: gradient?.startColor ?? fill, borderColor: border,
+                             borderWidth: borderWidth, cornerRadius: cut, glowRadius: glow).with(gradient: gradient))
     }
 
-    public mutating func circle(_ frame: Rect2D, fill: ColorRGBA, ringWidth: Float = 0, sweep: Float = 1) {
-        emit(RenderPrimitive(frame: frame, kind: .circle, fill: fill, borderColor: fill, param0: ringWidth, param1: sweep))
+    public mutating func circle(_ frame: Rect2D, fill: ColorRGBA, ringWidth: Float = 0, sweep: Float = 1,
+                                gradient: LinearGradient? = nil) {
+        emit(RenderPrimitive(frame: frame, kind: .circle, fill: gradient?.startColor ?? fill, borderColor: fill,
+                             param0: ringWidth, param1: sweep).with(gradient: gradient))
     }
 
     public mutating func line(from: Point2D, to: Point2D, color: ColorRGBA, width: Float = 1.5, glow: Float = 4) {
@@ -145,5 +207,37 @@ public struct PrimitiveEmitter: Sendable {
 extension Canvas: ResolvableView {
     func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
         nodes.append(CanvasNode(id: context.nodeID(.canvas), size: size, draw: draw))
+    }
+}
+
+extension RenderPrimitive {
+    /// Drop-shadow primitive cast by a `kind` shape at `frame` (offset applied to the returned frame).
+    public static func shadow(for frame: Rect2D, kind: PrimitiveKind = .roundedRect, cornerRadius: Float = 0,
+                              color: ColorRGBA = ColorRGBA.black.opacity(0.35), radius: Float = 8,
+                              offsetX: Float = 0, offsetY: Float = 2) -> RenderPrimitive {
+        let shape: Float = switch kind {
+        case .chamferRect: 1
+        case .circle: 2
+        default: 0
+        }
+        var moved = frame
+        moved.x += offsetX
+        moved.y += offsetY
+        return RenderPrimitive(frame: moved, kind: .shadow, fill: color, cornerRadius: cornerRadius,
+                               glowRadius: max(0, radius), param0: shape)
+    }
+}
+
+extension RenderPrimitive {
+    fileprivate func with(gradient: LinearGradient?) -> RenderPrimitive {
+        var copy = self
+        if let gradient { copy.gradient = gradient }
+        return copy
+    }
+
+    fileprivate func with(contentMode: ImageContentMode) -> RenderPrimitive {
+        var copy = self
+        copy.contentMode = contentMode
+        return copy
     }
 }

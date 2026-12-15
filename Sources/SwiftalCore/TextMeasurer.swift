@@ -2,6 +2,9 @@ import CoreGraphics
 import CoreText
 import Foundation
 import os
+#if canImport(AppKit)
+import AppKit
+#endif
 
 public enum TextTruncationMode: Sendable, Hashable { case none, tail, middle }
 
@@ -72,6 +75,7 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
         var offset = 0
         var height: CGFloat = 0, widest: CGFloat = 0
         var constrained = false
+        let spacing = CGFloat(font.lineSpacing.isFinite ? max(0, font.lineSpacing) : 0)
         repeat {
             let remaining = source.length - offset
             var count = CTTypesetterSuggestLineBreak(typesetter, offset, maxWidth)
@@ -93,6 +97,7 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
             var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
             let advance = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
             let rowHeight = ceil(max(ascent + descent + leading, CGFloat(font.size * 1.2)))
+            if !rows.isEmpty { height += spacing }
             rows.append(Row(line: line, width: advance, baseline: height + (rowHeight + ascent - descent) / 2))
             height += rowHeight
             widest = max(widest, advance)
@@ -123,6 +128,8 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
         let weight: FontWeight
         let monospaced: Bool
         let monospacedDigits: Bool
+        let design: FontDesign
+        let italic: Bool
     }
 
     private struct CachedFont: @unchecked Sendable {
@@ -143,7 +150,9 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
             sizeBits: normalizedSize.bitPattern,
             weight: spec.weight,
             monospaced: spec.monospaced,
-            monospacedDigits: spec.monospacedDigits
+            monospacedDigits: spec.monospacedDigits,
+            design: spec.design,
+            italic: spec.italic
         )
         if let hit = fontCache.withLock({ $0[key] }) {
             return (hit.font, true)
@@ -180,12 +189,25 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
                 kCTFontFeatureSelectorIdentifierKey: 0 // kMonospacedNumbersSelector
             ]]
         }
-        let resolved: CTFont
+        var resolved: CTFont
         if descAttrs.isEmpty {
             resolved = base
         } else {
             let descriptor = CTFontDescriptorCreateCopyWithAttributes(CTFontCopyFontDescriptor(base), descAttrs as CFDictionary)
             resolved = CTFontCreateCopyWithAttributes(base, size, nil, descriptor)
+        }
+        if spec.family?.isEmpty ?? true, spec.design != .default {
+            resolved = applyDesign(spec.design, to: resolved, size: size)
+        }
+        if spec.italic {
+            if let italic = CTFontCreateCopyWithSymbolicTraits(resolved, size, nil, .traitItalic, .traitItalic),
+               CTFontGetSymbolicTraits(italic).contains(.traitItalic) {
+                resolved = italic
+            } else {
+                // Faces without an italic get a synthesized 12° oblique.
+                var skew = CGAffineTransform(a: 1, b: 0, c: 0.21, d: 1, tx: 0, ty: 0)
+                resolved = CTFontCreateCopyWithAttributes(resolved, size, &skew, nil)
+            }
         }
         // Avoid poisoning the cache with a fallback if a custom font hasn't been registered yet.
         let shouldCache: Bool
@@ -205,5 +227,23 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
             }
         }
         return (resolved, shouldCache)
+    }
+
+    /// System design variants are only exposed through `NSFontDescriptor.withDesign(_:)`, which is
+    /// toll-free bridged to `CTFontDescriptor` and safe to use off the main thread.
+    private static func applyDesign(_ design: FontDesign, to font: CTFont, size: CGFloat) -> CTFont {
+        #if canImport(AppKit)
+        let system: NSFontDescriptor.SystemDesign = switch design {
+        case .default: .default
+        case .rounded: .rounded
+        case .serif: .serif
+        case .monospaced: .monospaced
+        }
+        let descriptor = CTFontCopyFontDescriptor(font) as NSFontDescriptor
+        guard let designed = descriptor.withDesign(system) else { return font }
+        return CTFontCreateWithFontDescriptor(designed as CTFontDescriptor, size, nil)
+        #else
+        return font
+        #endif
     }
 }

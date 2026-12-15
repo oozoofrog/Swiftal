@@ -9,6 +9,7 @@ public enum ResourceReleasePolicy: Sendable {
 struct GlyphBatch {
     let page: GlyphPage
     let quads: [GlyphQuad]
+    let runEnds: [Int]
     let reuses, hits, misses, rasters: UInt64
 }
 
@@ -30,12 +31,15 @@ public final class SwiftalMetalContext: @unchecked Sendable {
     public let device: MTLDevice
     let commands: MTLCommandQueue
     let shaders: SwiftalShaders
+    /// Textures for `ImageView` / `PrimitiveEmitter.image`, shared by every renderer on this context.
+    public let textures: SwiftalTextureRegistry
 
     public init(device: MTLDevice) throws {
         guard let queue = device.makeCommandQueue() else { throw MetalRenderError.allocation }
         self.device = device
         commands = queue
         shaders = try SwiftalShaders(device: device)
+        textures = SwiftalTextureRegistry(device: device)
     }
 
     private struct Retired {
@@ -75,7 +79,7 @@ public final class SwiftalMetalContext: @unchecked Sendable {
             }
             let result = try atlas.prepare(runs, scale: scale, device: device)
             guard let page = atlas.page else { throw MetalRenderError.allocation }
-            return GlyphBatch(page: page, quads: result.quads, reuses: result.changed ? 0 : 1,
+            return GlyphBatch(page: page, quads: result.quads, runEnds: result.runEnds, reuses: result.changed ? 0 : 1,
                               hits: atlas.shapedHitCount &- hits, misses: atlas.shapeMissCount &- misses,
                               rasters: atlas.glyphRasterMissCount &- rasters)
         }
@@ -126,7 +130,8 @@ public final class SwiftalMetalContext: @unchecked Sendable {
             }
             return total
         }
-        total.pipelineCount = 5
+        // The image pipeline compiles on first use.
+        total.pipelineCount = 5 + (shaders.image.isLoaded ? 1 : 0)
         total.usedPrecompiledLibrary = shaders.usedPrecompiledLibrary
         text.withLockUnchecked { storage in
             func count(_ page: GlyphPage?) {

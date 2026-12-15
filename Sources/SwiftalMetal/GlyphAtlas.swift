@@ -65,6 +65,7 @@ final class GlyphAtlas {
     private var x = 0, y = 0, shelf = 0
     private var scale: CGFloat = 0
     private var quads = [GlyphQuad]()
+    private var runEnds = [Int]()
     private var lastRuns = [TextRun]()
     private(set) var batchReuseCount: UInt64 = 0
     private(set) var shapedHitCount: UInt64 = 0
@@ -103,10 +104,12 @@ final class GlyphAtlas {
         return next
     }
 
-    func prepare(_ runs: [TextRun], scale: Float, device: MTLDevice) throws -> (quads: [GlyphQuad], changed: Bool) {
+    /// `runEnds[i]` is the number of quads emitted for `runs[0...i]`, used to draw text in z bands.
+    func prepare(_ runs: [TextRun], scale: Float, device: MTLDevice)
+        throws -> (quads: [GlyphQuad], runEnds: [Int], changed: Bool) {
         if texture != nil, self.scale == CGFloat(scale), runs == lastRuns {
             batchReuseCount &+= 1
-            return (quads, false)
+            return (quads, runEnds, false)
         }
         // Invalidate lastRuns before mutating quads so a mid-batch allocation error never leaves a stale hit.
         lastRuns.removeAll(keepingCapacity: true)
@@ -117,11 +120,15 @@ final class GlyphAtlas {
         var retryEmpty = !entries.isEmpty
         while true {
             quads.removeAll(keepingCapacity: true)
+            runEnds.removeAll(keepingCapacity: true)
             do {
-                for run in runs { try append(run, device: device) }
+                for run in runs {
+                    try append(run, device: device)
+                    runEnds.append(quads.count)
+                }
                 if page == nil { page = GlyphPage(try writableTexture(device: device), scale: scale) }
                 lastRuns = runs
-                return (quads, true)
+                return (quads, runEnds, true)
             } catch Packing.full {
                 // Rebuild the entire batch so no previously emitted UVs become stale.
                 clear()

@@ -1,8 +1,12 @@
 import Foundation
 import Metal
 import SwiftalCore
+import os
 
-// Each field has the same 16-byte alignment and stride in Swift and Metal.
+// Each field has the same 16-byte alignment and stride in Swift and Metal (128 bytes).
+// `info.x` packs kind (bits 0-7), flags (bit 8 = linear gradient) and the coordinate-space id (bits 16-31).
+// A gradient stores its end colour in `motion` and its angle bits in `info.z`; procedural effects use those
+// fields too, so a primitive with a GPU effect ignores its gradient.
 struct Instance {
     var frame: SIMD4<Float>
     var clip: SIMD4<Float>
@@ -13,6 +17,11 @@ struct Instance {
     var info: SIMD4<UInt32>
     var motion: SIMD4<Float>
 
+    static let gradientFlag: UInt32 = 1 << 8
+
+    // Inlined into the encode loop so it writes straight into the instance buffer; outlined, it went
+    // through a stack temporary and cost ~25% more CPU encode on 10k-shape scenes.
+    @inline(__always)
     init(_ p: RenderPrimitive) {
         frame = p.frame.vector
         clip = p.clipRect.vector
@@ -20,8 +29,26 @@ struct Instance {
         border = p.borderColor.simd
         style = .init(p.cornerRadius, p.borderWidth, p.glowRadius, p.opacity)
         params = .init(p.param0, p.param1, p.param2, p.param3)
-        info = .init(p.kind.rawValue, 0, 0, p.scrollGroup == 0 ? 0 : 1)
+        info = .init(p.kind.rawValue | min(p.scrollGroup, 0xFFFF) << 16, 0, 0, p.scrollGroup == 0 ? 0 : 1)
         motion = .init(p.motion.pivot.x, p.motion.pivot.y, p.motion.rate, p.motion.phase)
+        // Plain shapes take only the straight-line path above (the 10k-instance encode loop); gradients,
+        // images and effects are rare and handled out of line so they don't bloat it.
+        if p.styleFlags != 0 || p.kind == .image || p.effect != nil { applyStyle(p) }
+    }
+
+    @inline(never)
+    private mutating func applyStyle(_ p: RenderPrimitive) {
+        if p.styleFlags & 0x80 != 0, p.kind == .circle || p.kind == .glassPanel
+            || (p.effect == nil && (p.kind == .roundedRect || p.kind == .chamferRect)) {
+            motion = LinearGradient.unpackColor(p.gradientEndRGBA).simd
+            info.x |= Self.gradientFlag
+            info.z = LinearGradient.unpackAngle(p.gradientAngleBits).bitPattern
+        }
+        if p.kind == .image {
+            info.y = UInt32(p.styleFlags & 0x3)
+            info.z = p.streamID
+            if params.z <= 0 || params.w <= 0 { params = .init(0, 0, 1, 1) }
+        }
         // Effects reuse the rectangle's unused params and rotation fields. Split
         // start time into 256s epochs and a remainder to preserve subframe precision.
         if let fx = p.effect, p.kind == .roundedRect || p.kind == .chamferRect {
@@ -57,10 +84,41 @@ extension Rect2D {
     var vector: SIMD4<Float> { .init(x, y, width, height) }
 }
 
+/// Matches `Space` in SwiftalShaders.metal (32 bytes).
+struct SpaceGPU {
+    var clip: SIMD4<Float>
+    var translate: SIMD2<Float>
+    var scale: Float
+    var pad: Float = 0
+
+    init(_ s: SpaceTransform) {
+        clip = s.clip.vector
+        translate = SIMD2(s.translation.x, s.translation.y)
+        scale = s.scale
+    }
+}
+
 struct SwiftalShaders {
     private final class BundleLocator {}
 
+    /// Compiled on first use so scenes without images keep the v0.6 pipeline set.
+    final class LazyPipeline: @unchecked Sendable {
+        private let make: () throws -> MTLRenderPipelineState
+        private let state = OSAllocatedUnfairLock<MTLRenderPipelineState?>(uncheckedState: nil)
+        init(_ make: @escaping () throws -> MTLRenderPipelineState) { self.make = make }
+        var isLoaded: Bool { state.withLockUnchecked { $0 != nil } }
+        func get() throws -> MTLRenderPipelineState {
+            try state.withLockUnchecked { cached in
+                if let cached { return cached }
+                let made = try make()
+                cached = made
+                return made
+            }
+        }
+    }
+
     let shapes, text, spark, emission: MTLRenderPipelineState
+    let image: LazyPipeline
 
     let library: MTLLibrary
     let crt: MTLRenderPipelineState
@@ -114,5 +172,6 @@ struct SwiftalShaders {
         text = try pipeline("glyphVertex", "ink")
         emission = try pipeline("screenVertex", "emission")
         spark = try pipeline("shapeVertex", "wave")
+        image = LazyPipeline { try pipeline("shapeVertex", "image") }
     }
 }

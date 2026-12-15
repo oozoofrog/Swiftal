@@ -18,6 +18,9 @@ extension SwiftalView where Body == Never {
 
 extension Never: SwiftalView {
     public typealias Body = Never
+    public var body: Never {
+        fatalError("Never is a primitive SwiftalView; its body must never be evaluated.")
+    }
 }
 
 /// A view that produces nothing (no layout slot, no spacing, no primitives).

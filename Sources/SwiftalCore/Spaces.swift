@@ -505,8 +505,8 @@ extension RenderScene {
                     interactive: outer.interactive && t.interactive, layerSlot: slots,
                     center: Point2D(x: flat.midX, y: flat.midY))
                 table[Int(layer.groupId)] = SpaceTransform(scale: host.scale, translation: host.translation,
-                                                           clip: layer.clipRect == .infinite ? .infinite
-                                                               : host.toFlat(layer.clipRect),
+                                                           clip: layer.clipRect == .infinite ? host.clip
+                                                               : host.flatVisible(layer.clipRect),
                                                            projection: projection)
             }
         }

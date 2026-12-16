@@ -2,14 +2,14 @@
 
 **Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
 
-[Swiftal 0.13.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+[Swiftal 0.13.1 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
-## Install Swiftal 0.13.0
+## Install Swiftal 0.13.1
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.0+ and add this dependency to your package.
 
 ```swift
-.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.13.0")
+.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.13.1")
 ```
 
 Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the Metal resource bundle with the app.
@@ -23,7 +23,7 @@ Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the
 
 UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. AppKit menus and text editing, process metrics and experimental external window composition are macOS features. Ordinary Release builds exclude the private QuartzCore backend.
 
-Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.13.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.13.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
+Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.13.1 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.13.1). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
 
 ![Swiftal HUD rendered by SwiftalMetal](docs/swiftal-hud-preview.png)
 
@@ -188,11 +188,13 @@ With no `backdrop`, the Metal pass samples only earlier Swiftal content. Empty r
 
 #### Experimental macOS window composition
 
-Run `swift run SwiftalDemo --glass` for a local Debug build. On a compatible macOS 26+ system, the demo starts with the sample window off. WindowServer can blur and refract the desktop and other windows beneath the first root-space lens. Swiftal never receives those pixels. No screen recording permission or system glass view is used. Set `host.usesWindowCompositor = true` on a layer-backed `SwiftalHostView` to opt in. Read it back to check backend availability. Disable it for shared texture backdrops. The compositor skips Reduce Transparency and Increase Contrast.
+Run `swift run SwiftalDemo --glass` for a local Debug build. A demo app bundled as `local.swiftal.GlassDemo` opens the same window without a command-line argument. On a compatible macOS 26+ system, the demo starts with the sample window off. WindowServer can blur and refract the desktop and other windows beneath the first root-space lens. Swiftal never receives those pixels. No screen recording permission or system glass view is used. Set `host.usesWindowCompositor = true` on a layer-backed `SwiftalHostView` to opt in. Read it back to check backend availability. Disable it for shared texture backdrops. The compositor skips Reduce Transparency and Increase Contrast.
 
 This backend uses **private QuartzCore APIs**. It was tested on macOS 27.2.1, can break with OS changes, and is unsuitable for App Store distribution. The default Release build excludes it. Only local experiments should set `SWIFTAL_EXPERIMENTAL_COMPOSITOR`. The compositor uses a minimum blur kernel to prevent black fringes and approximates the geometry of one rounded rectangle. Grouped controls, tint and pointer highlights are still rendered by SwiftalMetal.
 
 An independent grid process behind the demo shows [regular](docs/window-glass/external-regular.png) and [clear](docs/window-glass/external-clear.png) composition. Compare the same corner at [index 1.00](docs/window-glass/corner-flat.png) and [index 2.50](docs/window-glass/corner-intense.png). For background on the compositor, see [Oskar Groth’s notes](https://oskargroth.com/blog/reverse-engineering-nsvisualeffectview).
+
+Compare the demo with the effect [off](docs/window-glass/off.png), [blurred](docs/window-glass/blur.png), [clear](docs/window-glass/clear.png), [half](docs/window-glass/half.png) and [regular](docs/window-glass/regular.png). The separate grid window shows [flat](docs/window-glass/external-flat.png), [half](docs/window-glass/external-half.png) and [intense](docs/window-glass/external-intense.png) settings.
 
 [Shared texture regular](docs/window-glass/grid-regular.png) · [Clear](docs/window-glass/grid-clear.png) · [After moving the window](docs/window-glass/grid-moved.png) · [Window example](Sources/SwiftalDemo/GlassDemoWindow.swift) · [Metal glass animation](docs/swiftal-glass.mp4)
 

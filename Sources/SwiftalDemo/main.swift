@@ -333,7 +333,7 @@ final class DemoAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            if CommandLine.arguments.contains("--glass") {
+            if CommandLine.arguments.contains("--glass") || Bundle.main.bundleIdentifier == "local.swiftal.GlassDemo" {
                 window = try GlassDemo.window()
                 return
             }

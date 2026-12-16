@@ -42,7 +42,7 @@ public struct RenderPrimitive: Equatable, Sendable {
     // 10k-node scenes copy every primitive through layout, emit and upload.
     public var frame: Rect2D
     public var kind: PrimitiveKind
-    /// Bits 0-1: `ImageContentMode`; bits 2-4: glass profile; bit 5: dark glass; bit 7: linear gradient present.
+    /// Bits 0-1: `ImageContentMode`; bits 2-4: glass profile; bit 5: dark glass; bit 6: window glass; bit 7: linear gradient present.
     package var styleFlags: UInt8
     /// Gradient angle as a fraction of a full turn (`LinearGradient.packAngle`).
     package var gradientAngleBits: UInt16
@@ -58,6 +58,10 @@ public struct RenderPrimitive: Equatable, Sendable {
     public var param3: Float
     public var clipRect: Rect2D
     public var zIndex: Int32
+    package static let windowGlassBit: UInt8 = 0x40
+    /// Window surfaces use param2 for blur in points and param3 for the profile displacement multiplier.
+    public var isWindowGlass: Bool { glassProfile != nil && styleFlags & Self.windowGlassBit != 0 }
+
     /// A profile supplies size-dependent blur and refraction in place of param2/3.
     /// Set to nil to return to explicit point values.
     public var glassProfile: GlassProfile? {

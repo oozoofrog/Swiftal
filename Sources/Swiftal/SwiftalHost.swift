@@ -18,6 +18,30 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
     public let metalView: SwiftalMetalView
     public let engine: SwiftalEngine
 
+    private var compositor: WindowGlassCompositor?
+
+    /// Opt into the experimental WindowServer pass for the first root window
+    /// lens in a transparent scene. Leave disabled for shared texture backdrops.
+    public var usesWindowCompositor: Bool {
+        get { compositor != nil }
+        set {
+            guard newValue != usesWindowCompositor else { return }
+            if newValue {
+                compositor = WindowGlassCompositor()
+                if compositor != nil { wantsLayer = true; updateWindowGlass() }
+            } else {
+                compositor?.remove()
+                compositor = nil
+            }
+        }
+    }
+
+    private func updateWindowGlass() {
+        guard let compositor else { return }
+        let face = engine.latestScene?.primitives.first { $0.isWindowGlass && $0.scrollGroup == 0 }
+        compositor.update(in: self, face: face)
+    }
+
     public var allowsKeyboardFocus: Bool {
         get { metalView.allowsKeyboardFocus }
         set { metalView.allowsKeyboardFocus = newValue }
@@ -292,7 +316,10 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
             Self.onMain { self?.hideEditor(id) }
         }
         engine.onGeometryChange = { [weak self] in
-            Self.onMain { self?.repositionEditor() }
+            Self.onMain {
+                self?.repositionEditor()
+                self?.updateWindowGlass()
+            }
         }
     }
 
@@ -311,6 +338,7 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
 
     public override func layout() {
         super.layout()
+        updateWindowGlass()
         repositionEditor()
     }
 

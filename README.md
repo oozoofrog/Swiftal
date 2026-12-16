@@ -2,6 +2,8 @@
 
 **Metal-backed, background-thread declarative UI kit for macOS (Apple Silicon) with a SwiftUI-style DSL.**
 
+[Swiftal 0.11 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+
 ![Swiftal HUD rendered by SwiftalMetal](docs/swiftal-hud-preview.png)
 
 Swiftal moves view evaluation, layout math, diffing, hit-region indexing, and Metal command encoding **off the main thread**, batches ordinary shapes in **instanced SDF draw calls**, and streams live telemetry directly to GPU buffers via `GPURingStream` with **zero view-tree or layout invalidation**.
@@ -107,6 +109,7 @@ struct TelemetryCard: SwiftalView {
 }
 
 // Drop into any AppKit NSWindow:
+let model = TelemetryModel()
 let hostView = try SwiftalHostView(root: TelemetryCard(model: model), clearColor: .ground)
 ```
 
@@ -147,7 +150,30 @@ HStack(spacing: 8) {
 }
 ```
 
-Run `swift run SwiftalDemo --glass` and drag the circles horizontally. [Watch the four-second Metal preview](docs/swiftal-glass.mp4).
+### Window glass
+
+Run `swift run -c release SwiftalDemo --glass` for the shared texture demo. Drag the front window across the background window or drag the circles together. Both windows share one texture in a `SwiftalMetalContext`. **샘플 배경** toggles the rear window. **사진 열기…** loads a local image. **강도**, **굴절률** and **흐림** control strength, simulated index and blur in points.
+
+Set the front window’s `isOpaque` to `false`, its background color and the Swiftal clear color to `.clear`. Emit the material before text and controls. For an image stretched across another view, calculate its position on the main actor with `WindowBackdrop(key:source:receiver:)` whenever either window moves or resizes. Pass that value into the scene.
+
+```swift
+Canvas { rect, out in
+    out.windowGlass(WindowGlass(.clear, strength: 0.9, refractiveIndex: 1.5, blurRadius: 2),
+                    in: rect, cornerRadius: 24, backdrop: backdrop)
+}
+```
+
+With no `backdrop`, the Metal pass samples only earlier Swiftal content. Empty regions show the desktop through the tint and edge highlights. For an opaque accessibility fallback, emit a solid rounded rectangle instead.
+
+#### Experimental macOS window composition
+
+Run `swift run SwiftalDemo --glass` for a local Debug build. On a compatible macOS 26+ system, the demo starts with the sample window off. WindowServer can blur and refract the desktop and other windows beneath the first root-space lens. Swiftal never receives those pixels. No screen recording permission or system glass view is used. Set `host.usesWindowCompositor = true` on a layer-backed `SwiftalHostView` to opt in. Read it back to check backend availability. Disable it for shared texture backdrops. The compositor skips Reduce Transparency and Increase Contrast.
+
+This backend uses **private QuartzCore APIs**. It was tested on macOS 27.2.1, can break with OS changes, and is unsuitable for App Store distribution. The default Release build excludes it. Only local experiments should set `SWIFTAL_EXPERIMENTAL_COMPOSITOR`. The compositor uses a minimum blur kernel to prevent black fringes and approximates the geometry of one rounded rectangle. Grouped controls, tint and pointer highlights are still rendered by SwiftalMetal.
+
+An independent grid process behind the demo shows [regular](docs/window-glass/external-regular.png) and [clear](docs/window-glass/external-clear.png) composition. Compare the same corner at [index 1.00](docs/window-glass/corner-flat.png) and [index 2.50](docs/window-glass/corner-intense.png). For background on the compositor, see [Oskar Groth’s notes](https://oskargroth.com/blog/reverse-engineering-nsvisualeffectview).
+
+[Shared texture regular](docs/window-glass/grid-regular.png) · [Clear](docs/window-glass/grid-clear.png) · [After moving the window](docs/window-glass/grid-moved.png) · [Window example](Sources/SwiftalDemo/GlassDemoWindow.swift) · [Metal glass animation](docs/swiftal-glass.mp4)
 
 ![Three glass controls with a shared outline](docs/swiftal-glass.png)
 

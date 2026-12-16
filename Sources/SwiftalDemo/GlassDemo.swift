@@ -2,12 +2,17 @@ import AppKit
 import Swiftal
 
 enum GlassDemo {
+    static let backdropSize = NSSize(width: 1120, height: 800)
     static let size = Size2D(width: 800, height: 480)
     static let initial: [Float] = [214, 400, 586]
 
-    // Draw a static, high-contrast backdrop once so the lens distortion is easy to see.
     static func renderer() throws -> MetalBackgroundRenderer {
         let renderer = try MetalBackgroundRenderer()
+        try renderer.textures.register(background(.waves), for: "glass.background")
+        return renderer
+    }
+
+    static func background(_ preset: Backdrop) throws -> CGImage {
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
         guard let ctx = CGContext(data: nil, width: 1600, height: 960, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
@@ -22,6 +27,43 @@ enum GlassDemo {
             let gradient = CGGradient(colorsSpace: space, colors: stops as CFArray, locations: nil)!
             ctx.drawLinearGradient(gradient, start: start, end: end, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
         }
+        switch preset {
+        case .waves:
+            drawWaves(in: ctx, gradient: gradient)
+        case .sunset:
+            gradient([0x301740, 0xdd4962, 0xffbd76], .zero, CGPoint(x: 0, y: 320))
+            ctx.setFillColor(CGColor(red: 1, green: 0.91, blue: 0.66, alpha: 1))
+            ctx.fillEllipse(in: CGRect(x: 455, y: 128, width: 178, height: 178))
+            for layer in 0..<5 {
+                let f = CGFloat(layer)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: 0, y: 480))
+                for x in stride(from: CGFloat(0), through: 800, by: 2) {
+                    let y = 228 + f*41 + 49*sin(x/121 + f) + 16*cos(x/47 - f)
+                    ctx.addLine(to: CGPoint(x: x, y: y))
+                }
+                ctx.addLine(to: CGPoint(x: 800, y: 480))
+                ctx.setFillColor(CGColor(red: 0.63 - f*0.14, green: 0.16 - f*0.02,
+                                        blue: 0.29 - f*0.03, alpha: 1))
+                ctx.fillPath()
+            }
+        case .grid:
+            gradient([0x05273c, 0x008e91, 0x062541], .zero, CGPoint(x: 800, y: 480))
+            for i in 0...40 {
+                ctx.setStrokeColor(CGColor(gray: 1, alpha: i.isMultiple(of: 5) ? 0.75 : 0.26))
+                let p = CGFloat(i * 20)
+                ctx.strokeLineSegments(between: [.init(x: p, y: 0), .init(x: p, y: 480),
+                                                 .init(x: 0, y: p), .init(x: 800, y: p)])
+            }
+        case .midnight:
+            ctx.setFillColor(CGColor(red: 0.07, green: 0.09, blue: 0.16, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 800, height: 480))
+        }
+        guard let image = ctx.makeImage() else { throw MetalRenderError.allocation }
+        return image
+    }
+
+    private static func drawWaves(in ctx: CGContext, gradient: ([UInt32], CGPoint, CGPoint) -> Void) {
         gradient([0x0e1132, 0x4235a5, 0xbf68df, 0xff987a], .zero, CGPoint(x: 70, y: 365))
         for (offset, colors) in [[0xffc196, 0xfb619c, 0x7625de], [0x66efff, 0x196cea, 0x221569],
                                  [0x8d75ff, 0x4222a2, 0x14123c], [0x3951ce, 0x18154b, 0x090c27]].enumerated() {
@@ -46,19 +88,25 @@ enum GlassDemo {
                          control2: .init(x: 460, y: 440 - f*4))
             ctx.strokePath()
         }
-        guard let image = ctx.makeImage() else { throw MetalRenderError.allocation }
-        _ = try renderer.textures.register(image, for: "glass.waves")
-        return renderer
     }
 
-    static func scene(_ centers: [Float], scale: Float = 2) -> RenderScene {
-        var canvas = PrimitiveEmitter(bounds: .init(origin: .zero, size: size))
-        canvas.image(rect: canvas.bounds, textureKey: "glass.waves")
+    static func scene(_ centers: [Float], scale: Float = 2,
+                      optics: GlassOptics = .init(strength: 100, index: 1.5, blur: 10),
+                      windowSize: Size2D? = nil, backdrop: WindowBackdrop? = nil) -> RenderScene {
+        let viewport = windowSize ?? size
+        var canvas = PrimitiveEmitter(bounds: .init(origin: .zero, size: viewport))
+        if windowSize != nil {
+            canvas.windowGlass(optics.material, in: canvas.bounds, cornerRadius: 24, backdrop: backdrop)
+        } else {
+            canvas.image(rect: canvas.bounds, textureKey: "glass.background")
+        }
+        let opacity = optics.strength / 100
         for x in centers {
             let frame = Rect2D(x: x - 62, y: 184, width: 124, height: 124)
             var panel = RenderPrimitive(frame: frame, kind: .glassPanel, fill: ColorRGBA(hex: 0x162058),
                                         borderColor: .white.opacity(0.66), borderWidth: 1.3, cornerRadius: 62,
-                                        param0: 1, param1: 0.23, param2: 10, param3: 13)
+                                        opacity: opacity, param0: 1, param1: 0.23,
+                                        param2: optics.blur, param3: optics.displacement)
             panel.glassGroup = 1
             canvas.emit(panel)
         }
@@ -83,7 +131,7 @@ enum GlassDemo {
                     font: .init(size: 46, weight: .semibold, tracking: -1.5), color: .white, alignment: .center)
         canvas.text("Drag the circles together or apart", frame: .init(y: 409, width: 800, height: 28),
                     font: .init(size: 16, weight: .medium), color: .white.opacity(0.9), alignment: .center)
-        return RenderScene(viewport: size, scale: scale, primitives: canvas.primitives, textRuns: canvas.textRuns)
+        return RenderScene(viewport: viewport, scale: scale, clearColor: .clear, primitives: canvas.primitives, textRuns: canvas.textRuns)
     }
 
     /// Identical source, geometry and foreground in every cell for optical comparisons.
@@ -98,7 +146,7 @@ enum GlassDemo {
         for (i, cell) in cells.enumerated() {
             let (profile, label) = cell
             let x = 400 * Float(i % 2), y = 270 * Float(i / 2)
-            canvas.image(rect: .init(x: x, y: y, width: 400, height: 270), textureKey: "glass.waves")
+            canvas.image(rect: .init(x: x, y: y, width: 400, height: 270), textureKey: "glass.background")
             canvas.text(label, frame: .init(x: x + 24, y: y + 16, width: 350, height: 24),
                         font: .init(size: 14, weight: .semibold), color: .white)
             var panel = RenderPrimitive(frame: .init(x: x + 68, y: y + 74, width: 264, height: 140),
@@ -131,41 +179,6 @@ enum GlassDemo {
     }
 
     @MainActor static func window() throws -> NSWindow {
-        let renderer = try renderer()
-        let view = SwiftalMetalView(frame: NSRect(x: 0, y: 0, width: 800, height: 480), renderer: renderer)
-        var centers = initial
-        var selected: Int?
-        var scale: Float = 2
-        view.onViewportChange = { _, s in
-            scale = s
-            renderer.submit(scene: scene(centers, scale: s))
-        }
-        view.onPointerEvent = { event in
-            switch event.phase {
-            case .began:
-                selected = centers.indices.first { hypot(centers[$0] - event.location.x, 246 - event.location.y) <= 62 }
-                return selected != nil
-            case .changed:
-                guard let i = selected else { return false }
-                let lo = i == 0 ? 68 : centers[i-1] + 88
-                let hi = i == 2 ? 732 : centers[i+1] - 88
-                centers[i] = min(hi, max(lo, centers[i] + event.delta.x))
-                // Mirror the outer controls while the center stays anchored.
-                if i != 1 && centers[1] == size.width / 2 {
-                    centers[2-i] = size.width - centers[i]
-                }
-                renderer.submit(scene: scene(centers, scale: scale))
-            case .ended, .cancelled: selected = nil
-            }
-            return true
-        }
-        let window = NSWindow(contentRect: view.bounds, styleMask: [.titled, .closable, .miniaturizable],
-                              backing: .buffered, defer: false)
-        window.title = "Swiftal — Liquid Glass"
-        window.contentView = view
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        return window
+        try GlassDemoWindow(context: .shared())
     }
 }

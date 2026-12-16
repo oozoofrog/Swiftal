@@ -1,6 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
-// info.x packs kind (bits 0-7), flags (bit 8: linear gradient, bits 9-11: glass profile, bit 12: dark) and the coordinate-space id (bits 16-31).
+// info.x packs kind (bits 0-7), flags (bit 8: linear gradient, bits 9-11: glass profile, bit 12: dark, bit 13: window glass) and the coordinate-space id (bits 16-31).
 // A gradient keeps its end colour in `motion` and its angle bits in info.z (both unused without an effect).
 struct Instance {
     float4 frame, clip, fill, border, style, params;
@@ -746,12 +746,17 @@ fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *ite
     float hover = pointer.z < 0 ? 0 : exp(-dot(delta,delta) / 4200.f);
     float press = max(pointer.z,0.f) * hover;
     float offset = glassDisplacement(profile, dark, inset, side, s.params.w);
+    bool windowGlass = (s.info.x & 0x2000u) != 0;
     float2 lens = normal * (offset / px) + delta * (.22f * press / base.pixel);
+    if (windowGlass) lens *= s.params.w;
     float2 uv = (in.position.xy - lens) * texel;
     constexpr sampler linearSampler(address::clamp_to_edge, filter::linear);
     float4 original = scene.read(uint2(in.position.xy));
     float4 blurred;
-    if (profile != 0) {
+    if (windowGlass) {
+        blurred = s.params.z > 0 ? glassBlur(scene, uv, texel, s.params.z / px)
+                                 : scene.sample(linearSampler, uv, level(0));
+    } else if (profile != 0) {
         blurred = glassFace(scene, uv, texel, profile, dark, side, px);
     } else {
         blurred = scene.sample(linearSampler, uv, level(0));
@@ -777,7 +782,19 @@ fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *ite
     if (profile != 0) coating.params.x = 0;
     float4 surface = dim(shapeColor(in,coating,px,u,anim,d,true) * fade, light);
     float4 result = surface + back * (1 - surface.a);
-    if (profile != 0 && inset < 3.f) {
+    if (windowGlass) {
+        // Add premultiplied light even over an empty scene. A normal color
+        // mix against result.a alone would lose the highlight at zero alpha.
+        float key = dot(normal, float2(-.6f, -.8f));
+        float fresnel = pow(abs(key), 3.f);
+        float lip = glassCap(inset, max(1.6f, px));
+        float bevel = glassCap(inset, min(side * .4f, 22.f));
+        float reflection = lip * (.17f + .64f * fresnel)
+                         + bevel * (.045f + .13f * max(key, 0.f)) * s.params.w;
+        float lightAlpha = saturate(reflection * strength * s.params.x * u.alpha);
+        float3 lightColor = mix(float3(.54f, .79f, 1.f), float3(1.f), saturate(key + .5f));
+        result = mix(result, float4(lightColor, 1.f), lightAlpha);
+    } else if (profile != 0 && inset < 3.f) {
         float key = dot(normal, float2(-.6f, -.8f));
         float rim = glassCap(inset, max(1.f, px));
         float2 bleedUV = uv + normal * (.45f * offset / px) * texel;

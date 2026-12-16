@@ -115,7 +115,7 @@ final class MetalFrameDriver: NSObject, @unchecked Sendable {
                   state.dirty || (continuous && state.policy.fps > 0) else { return }
             SwiftalSignpost.event("VsyncTick")
             if Thread.isMainThread { renderer.recordMainThreadTick() }
-            state.dirty = !renderer.render(to: layer, at: sender.targetTimestamp)
+            state.dirty = !renderer.render(to: layer, at: GPUMotionClock.displayTime(sender.targetTimestamp))
         }
         reconcile()
     }

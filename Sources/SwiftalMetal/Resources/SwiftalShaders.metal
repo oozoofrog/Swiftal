@@ -1,6 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
-// info.x packs kind (bits 0-7), flags (bit 8: linear gradient, bits 9-11: glass profile, bit 12: dark, bit 13: window glass) and the coordinate-space id (bits 16-31).
+// info.x packs kind (bits 0-7), flags (bit 8: linear gradient, bits 9-11: glass profile, bit 12: dark, bit 13: window glass, bit 14: spinning point) and the coordinate-space id (bits 16-31).
 // A gradient keeps its end colour in `motion` and its angle bits in info.z (both unused without an effect).
 struct Instance {
     float4 frame, clip, fill, border, style, params;
@@ -153,12 +153,28 @@ vertex Vertex shapeVertex(uint v [[vertex_id]], uint i [[instance_id]],
     float4 seg = s.params;
     float pad = px + 3 * max(0.f,s.style.z);
     if (kind == 4) {
-        if (s.motion.z != 0.f || s.motion.w != 0.f) {
-            seg.xy = spin(seg.xy, s.motion, u.clock);
-            seg.zw = spin(seg.zw, s.motion, u.clock);
+        if ((s.info.x & (1u<<14)) != 0) {
+            // Rodrigues' rotation, followed by perspective. Every point on an
+            // edge uses the same rotation, so the twelve edges stay rigid.
+            float3 p = float3(seg.xy - s.motion.xy,s.style.x);
+            float3 n = s.border.xyz;
+            float angle = 2*M_PI_F*fract(s.motion.w+s.motion.z*u.clock);
+            float c = cos(angle);
+            float3 q = p*c+cross(n,p)*sin(angle)+n*dot(n,p)*(1-c);
+            float z = clamp(q.z/s.border.w,-.8f,.8f);
+            seg.xy = s.motion.xy + q.xy/(1-z);
+            // The point has only one endpoint. Carry near/far shading in
+            // the spare endpoint once the raster bounds have been computed.
+            lo = hi = seg.xy;
+            seg.zw = float2(z, saturate(.68f+2.7f*z));
+        } else {
+            if (s.motion.z != 0.f || s.motion.w != 0.f) {
+                seg.xy = spin(seg.xy, s.motion, u.clock);
+                seg.zw = spin(seg.zw, s.motion, u.clock);
+            }
+            lo = min(seg.xy, seg.zw);
+            hi = max(seg.xy, seg.zw);
         }
-        lo = min(seg.xy, seg.zw);
-        hi = max(seg.xy, seg.zw);
         pad += s.style.y * .5f;
     }
     if (kind == 6 || kind == 7) pad = 0;
@@ -200,8 +216,365 @@ float crtHash(float2 p) {
     q += dot(q, q.yzx + 33.33f);
     return fract((q.x + q.y) * q.z);
 }
+// Measured at 25 fps. The raster on a cold start pulls up from below,
+// pinches briefly, then re-locks. Rows are (visible height, centre y).
+constant float2 warmup[] = {
+    {0,.85f},{.25f,.85f},{.27f,.83f},{.17f,.69f},{.14f,.63f},
+    {.35f,.52f},{.57f,.45f},{.61f,.53f},{.60f,.56f},{.57f,.57f},
+    {.70f,.53f},{.87f,.51f},{.92f,.48f},{.92f,.48f},{.89f,.49f},{.94f,.51f},{1,.50f}
+};
+
+// Map the assembled scene once. This keeps the same beam across glass, glyphs
+// and nested viewports. The returned emission is independent of source alpha.
+float4 tubeRaster(thread float2 &uv, thread float &coverage, float2 texel,
+                  float t, bool starting, float intensity) {
+    float2 p = uv - .5f;
+    float x = abs(p.x) * 2;
+    float3 ice = float3(.46f,.73f,1);
+    if (starting) {
+        float frame = t * 16;
+        int i = min(15, int(frame));
+        float2 raster = mix(warmup[i], warmup[i+1], frame - float(i));
+        float settle = 1 - smoothstep(9.f,16.f,frame);
+        float v = (uv.y-raster.y) / max(raster.x,.001f);
+        uv.y = v + .5f;
+        uv.x += settle * (.014f * v + .004f * sin(75*v + 4*frame));
+        float energy = smoothstep(0.f,.95f,frame);
+        coverage = energy * mix(.22f,1.f,smoothstep(3.f,16.f,frame));
+        float edge = 1 - smoothstep(.465f,.50f,abs(v));
+        float sweep = exp(-sq((v + .43f - fract(frame*.15f))/.09f));
+        float grain = crtHash(floor(p/texel) + floor(frame*2));
+        float light = energy * edge * (1 - t) * (.32f + .29f*grain + .43f*sweep);
+        float line = exp(-sq((abs(v)-.47f)/.024f)) * energy * settle;
+        float alpha = saturate(light + .55f*line) * intensity;
+        return float4(mix(float3(.50f,1,.91f),float3(1),saturate(sweep+line))*alpha,alpha);
+    }
+
+    // Hot switch-off: vertical flyback, a short white filament, then the
+    // blue phosphor spot decays while all source geometry is already dark.
+    float f = t*11;
+    float h = 1 - smoothstep(.48f,2.25f,f);
+    float taper = smoothstep(0.f,1.1f,f) * (1 - smoothstep(1.1f,2.2f,f));
+    float v = (p.y+.09f*taper)/max(h,.001f);
+    uv = float2(p.x / max(.5f,1-.30f*taper*(v+.5f)),v)+.5f;
+    coverage = 1-smoothstep(.7f,2.1f,f);
+    float y = p.y - .018f*smoothstep(0.f,2.f,f);
+    float width = 1-smoothstep(.1f,3.75f,f);
+    float radius = max(texel.y*.72f, mix(.038f,.0021f,smoothstep(.8f,2.f,f)));
+    float wire = (1-smoothstep(.8f,1.f,x/max(.001f,width))) * smoothstep(.1f,1.f,f)
+                * (1-smoothstep(2.8f,3.75f,f));
+    float beam = wire * (exp(-sq(y/radius)) + .28f*exp(-sq(y/(radius*4))));
+    float aspect = texel.x/texel.y;
+    float r = length(float2(p.x,y*aspect));
+    float dotSize = max(1.1f*texel.x,mix(.018f,.003f,smoothstep(3.f,10.f,f)));
+    float spot = smoothstep(1.2f,3.f,f) * (1-smoothstep(8.f,11.f,f));
+    float core = exp(-sq(r/dotSize)) * spot;
+    float halo = exp(-sq(r/(.012f+3*dotSize))) * .6f*spot*(1-smoothstep(3.f,9.f,f));
+    float alpha = saturate(beam + core + halo)*intensity;
+    return float4(mix(ice,float3(1),saturate(beam+1.4f*core))*alpha,alpha);
+}
+
+// Both passes use the same departure time and source rectangle. A fragment
+// in flight replaces its cells in the live raster instead of adding a copy.
+struct ParticleControls {
+    float4 field; // attractor.xy, exclusion radius, strength (0 = off)
+    float4 grid;  // pitch, columns, phase in seconds, CRT curvature
+    float4 keep;  // fixed controls, in viewport points
+    float4 limits; // bottom of active area, cycle (0 holds), reach in points, height
+    float4 pointer;
+    float4 focus;
+    float4 segment;
+    float4 disk; // major axis, inclination, angular sweep
+    float4 orbit; // zoom (-1 on arrival), clock turns, seconds from release, radius
+    float4 lens;
+};
+
+float readable(float2 p, constant ParticleControls &flow) {
+    float fade = flow.limits.x < flow.limits.w ? smoothstep(0.f,28.f,flow.limits.x-p.y) : 1.f;
+    if (flow.keep.z > flow.keep.x) {
+        float2 delta = max(max(flow.keep.xy-p, p-flow.keep.zw),float2(0));
+        fade *= smoothstep(0.f,26.f,length(delta));
+    }
+    if (all(p >= flow.focus.xy) && all(p <= flow.focus.zw)) return 0;
+    if (flow.pointer.w == 0) return fade;
+    // A soft reading area follows the existing hardware pointer, without a layout.
+    float2 d = (p-flow.pointer.xy)*float2(1,1.65f);
+    return fade * smoothstep(72.f,126.f,length(d));
+}
+
+struct ParticleCell {
+    float2 source;
+    float age;
+    float weight;
+    float vacancy;
+    float core;
+};
+
+// A short vertical sink keeps the package and the figure's face intact.
+// Measure both the release and the arrival from this same surface.
+float2 sinkOffset(float2 d, constant ParticleControls &flow) {
+    // A lateral support keeps the flow converging to a single point. As
+    // it folds into the center, the sink lengthens along the upright axis.
+    float span = max(0.f,flow.field.z-.25f*length(flow.segment.xy));
+    return float2(d.x, d.y - clamp(d.y, -1.32f*span, 1.46f*span));
+}
+
+ParticleCell particleCell(float2 id, constant ParticleControls &flow, bool sourcePass) {
+    float2 p = (id + .5f)*flow.grid.x;
+    float radius = flow.field.z;
+    float2 d = p-flow.field.xy;
+    float distance = length(sinkOffset(d,flow));
+    float active = readable(p,flow);
+    if (active <= 0) return {p,0,0,0,0};
+    float protectedDistance = distance;
+    float2 axis = flow.segment.zw-flow.segment.xy;
+    float norm = dot(axis,axis);
+    if (norm > .01f) {
+        float2 q = d-flow.segment.xy;
+        float2 local = q-axis*saturate(dot(q,axis)/norm);
+        // Taper the support before the bottom lip of a compact surface.
+        float margin = smoothstep(.88f*radius,1.36f*radius,flow.limits.w-p.y);
+        protectedDistance = mix(distance,min(distance,length(local)*1.15f),margin);
+    }
+    float edge = smoothstep(.94f,1.40f,protectedDistance/radius);
+    bool repeats = flow.limits.y > 0;
+    float core = (1-edge)*active*flow.field.w * smoothstep(0.f,3.f,flow.grid.z);
+    if (repeats) core *= smoothstep(0.f,3.f,flow.limits.y-flow.grid.z);
+    if (edge <= 0) return {p,0,0,0,core};
+    // All cells have detached by 11s. Keep their holes without recomputing
+    // fracture noise on every pixel while the foreground is waiting.
+    if (sourcePass && !repeats && flow.grid.z >= 11.f && flow.field.w == 1.f)
+        return {p,1,0,edge*active,core};
+    // Loosen the closest material first. The pressure front spreads out,
+    // while every released fragment travels inward.
+    float gap = max(0.f,distance-radius);
+    float reach = saturate(1.5f*gap/(gap+.5f*flow.limits.z));
+    // Adjacent chips take a piece of the same letter with them. Local fractures
+    // spread out afterwards, with different release times for individual grains.
+    float2 patch = floor((id+1.4f*sin(id.yx*.38f))/float2(5,3));
+    float region = crtHash(patch + 16.f);
+    float grain = crtHash(id + 271.f);
+    float drift = .34f*sin(p.y*.041f + p.x*.023f) + .23f*sin(p.x*.09f - p.y*.03f);
+    float departure = max(0.f, 8.3f*reach + drift + .92f*region + .46f*grain - .38f);
+    float age = saturate((flow.grid.z-departure)/(5.2f + 4.6f*reach + .79f*region + .34f*grain));
+    // Keep the inner channel vacant for the next shells to flow through.
+    // Outer cells can refill while their fragments are still in flight.
+    float refill = flow.limits.y - 3.6f - reach*(6.4f-reach) + .9f*region + .27f*grain;
+    float threshold = mix(-.055f,1.055f,flow.field.w);
+    float selected = smoothstep(grain-.055f,grain+.055f,threshold) * min(1.f,flow.field.w*2);
+    float weight = edge * active * smoothstep(0.f,.073f,age) * selected;
+    float vacancy = repeats ? weight * (1-smoothstep(refill,refill+2.25f,flow.grid.z)) : weight;
+    return {p,age,weight,vacancy,core};
+}
+
+struct ParticleVertex {
+    float4 position [[position]];
+    float size [[point_size]];
+    float2 source;
+    float texelSpan;
+    float weight;
+    float age;
+    float2 squeeze;
+    float3 glow;
+};
+
+// Each chip leaves the same point, then settles exactly on the new frame's
+// texture coordinates. The raster uses the identical landing time.
+float arrival(float2 cell, constant ParticleControls &flow) {
+    float2 d = (cell+.5f)*flow.grid.x-flow.field.xy;
+    float reach = saturate(length(d)/(flow.limits.z+flow.field.z));
+    float jitter = crtHash(cell+73.f);
+    float lag = jitter*.26f + .15f*crtHash(floor(cell/4.f));
+    return (flow.orbit.z - lag)/(.85f + 1.52f*sqrt(reach) + .37f*jitter);
+}
+
+float3 orbitPosition(float2 cell, float turns) {
+    // Inclined orbits with independent speeds and a slow latitude drift.
+    // Integer turns keep the clock wrap continuous.
+    float seed = crtHash(cell+311.f);
+    float a = 6.2831853f * (seed + turns * (22.f + floor(17.f*crtHash(cell+6.f))));
+    float b = 6.2831853f * (crtHash(cell+90.f) + 7.f*turns);
+    float y = (2.f*crtHash(cell+41.f)-1)*.91f + .085f*sin(b);
+    float r = sqrt(max(0.f,1-y*y));
+    float3 p = float3(r*cos(a), y, r*sin(a));
+    p.yz = float2(.94f*p.y-.341f*p.z, .341f*p.y+.94f*p.z);
+    return p * (.82f+.18f*crtHash(cell+11.f));
+}
+
+// A chip starts exactly at the sampled texel, then falls into a tilted disk.
+// Local X follows the line of nodes. Positive camera Z is towards the viewer.
+struct Infall {
+    float2 offset;
+    float2 tangent;
+    float depth;
+    float scale;
+};
+
+Infall infall(float2 d, float2 cell, float t, float4 disk, float2 room) {
+    float2 major = disk.xy;
+    float2 minor = float2(-major.y,major.x);
+    float2 initial = float2(dot(d,major),dot(d,minor));
+    float r0 = max(.01f,length(initial));
+    float gather = smoothstep(.015f,.46f,t);
+    float pitch = crtHash(cell+53.f)-.5f;
+    float stream = crtHash(floor(cell/5.f)+117.f)-.5f;
+    float sweep = disk.w*(1 + .16f*stream + .048f*pitch);
+    float angle = sweep*t*t*(.78f+.22f*t);
+    float c = cos(angle), s = sin(angle);
+    float2 radial = float2(c*initial.x-s*initial.y, s*initial.x+c*initial.y)/r0;
+
+    // Keep the disk inside a narrow HUD. On a tall panel the distant rows
+    // join from outside the disk instead of circling outside the window.
+    float inclination = disk.z + pitch*.20f + stream*.14f;
+    float si = sin(inclination), co = cos(inclination);
+    float2 extent = sqrt(major*major + minor*minor*co*co);
+    float limit = max(1.f,.92f*min(room.x/extent.x,room.y/extent.y));
+    float remaining = (1-t)*(1+.48f*t);
+    float radius = r0*remaining;
+    float compression = rsqrt(1+sq(radius/limit));
+    float r = radius*compression;
+    float height = (.16f*pitch+.085f*stream)*r*(1-t);
+    float3 p = float3(r*radial.x,r*radial.y*co-height*si,r*radial.y*si+height*co);
+    float focal = limit*2.28f;
+    float perspective = focal/(focal-p.z);
+    float2 flat = p.xy*perspective;
+    float2 projected = major*flat.x+minor*flat.y;
+    float depth = gather*p.z/max(.22f*limit,r);
+    float2 offset = mix(d*remaining,projected,gather);
+
+    // Differentiate the projected trajectory so streaks follow the curve.
+    float dr = -r0*(.52f+.96f*t)*compression*compression*compression;
+    float omega = sweep*t*(1.56f+.66f*t);
+    float2 v = radial*dr+float2(-radial.y,radial.x)*(r*omega);
+    float2 speed = (float2(v.x,v.y*co)+flat*(v.y*si/focal))*perspective;
+    float2 tangent = mix(-d*(.52f+.96f*t),major*speed.x+minor*speed.y,gather);
+    float u = saturate((t-.015f)/.445f);
+    tangent += (projected-d*remaining)*(6*u*(1-u)/.445f);
+    return {offset,tangent,depth,mix(1.f,perspective,gather)*(1+.43f*depth)};
+}
+
+vertex ParticleVertex particleVertex(uint id [[vertex_id]],
+                                      constant ParticleControls &flow [[buffer(1)]],
+                                      constant Uniforms &u [[buffer(2)]]) {
+    uint cols = uint(flow.grid.y);
+    float2 cell = float2(id % cols, id / cols);
+    ParticleVertex v = {float4(-3,-3,0,1),1,float2(0),0,0,0,float2(0),float3(0)};
+    bool inward = flow.orbit.x > 0;
+    bool outward = flow.orbit.x < 0;
+    float pitch = flow.grid.x/u.pixel;
+    float2 pos;
+    if (outward) {
+        float t = arrival(cell,flow);
+        if (t <= 0 || t >= 1) return v;
+        float2 target = (cell+.5f)*flow.grid.x;
+        float2 d = target-flow.field.xy;
+        float r = crtHash(cell+103.f);
+        float energy = (1-t)*(1-t);
+        float twist = (r-.5f)*1.3f*energy;
+        float2 normal = float2(-d.y,d.x);
+        pos = flow.field.xy+(d+twist*normal)*(1-energy*(1-t));
+        pos += d * sin(t*3.14159f)*(.24f*r);
+        v.source = target/u.viewport;
+        v.texelSpan = pitch;
+        v.age = 1-smoothstep(.53f,.98f,t);
+        v.size = mix(pitch,max(1.2f,pitch*.64f),v.age);
+        v.squeeze = normal/max(1.f,length(d)) * (1.1f*v.age);
+        v.glow = mix(float3(.13f,.85f,1),float3(1,.10f,.26f),step(.76f,r))*energy;
+        v.weight = (1-smoothstep(.83f,1.f,t))*mix(.38f,1.f,smoothstep(.1f,.8f,t));
+    } else {
+        float seed = crtHash(cell+183.f);
+        float population = max(1.f,flow.grid.y*ceil(u.viewport.y/flow.grid.x));
+        bool captured = inward && seed < min(.46f,(52.f+6.f*flow.orbit.w)/population);
+        if (inward && flow.grid.z >= 21 && !captured) return v;
+        ParticleCell part = particleCell(cell,flow,false);
+        if (part.weight < .002f || (part.age >= 1 && !captured)) return v;
+        float t = part.age;
+        float2 d = part.source-flow.field.xy;
+        float2 travel = sinkOffset(d,flow);
+        float scale = 1, gate;
+        if (flow.disk.w != 0 && t < 1) {
+            float2 room = min(flow.field.xy,u.viewport-flow.field.xy);
+            Infall arc = infall(d,cell,t,flow.disk,room);
+            pos = flow.field.xy+arc.offset;
+            scale = arc.scale;
+            travel = arc.tangent;
+            // Darken the far sheet behind the retained figure. Let the near
+            // sheet sweep over the hand while protecting the luminous cube.
+            float cube = max(.38f*flow.field.z,.5f*flow.lens.x*flow.lens.y*max(1.f,flow.orbit.x));
+            float front = smoothstep(-.25f,.5f,arc.depth);
+            float clear = smoothstep(.40f,1.12f,length(sinkOffset(arc.offset,flow))/flow.field.z);
+            gate = smoothstep(.64f*cube,1.14f*cube,length(arc.offset));
+            gate *= mix(.33f+.45f*clear,1.f,front)*mix(clear,1.f,front);
+        } else {
+            // In a planar sink, radial speed rises as 1/r. Drain the squared
+            // radius, starting gently, and soften the center to bound the speed.
+            float drained = t*(.26f+.74f*t);
+            float core = .30f;
+            float remaining = (sqrt(1.f + core*core - drained)-core)/(sqrt(1.f + core*core)-core);
+            float fall = 1-remaining;
+            float eddy = .045f*sin(dot(part.source,float2(.041f,.058f))) + .085f*(crtHash(cell+19.f)-.5f);
+            pos = part.source - travel*fall + float2(-travel.y,travel.x)*eddy*(4*remaining*fall);
+            gate = smoothstep(.45f,1.02f,length(sinkOffset(pos-flow.field.xy,flow))/flow.field.z);
+        }
+        gate *= readable(pos,flow);
+        float orbitMix = captured ? smoothstep(.82f,1.f,t) : 0;
+        float diameter = 0;
+        if (orbitMix > 0) {
+            float e = flow.orbit.z;
+            float3 p = orbitPosition(cell,flow.orbit.y);
+            float depth = .5f+.5f*p.z;
+            float perspective = .968f/(1-.25f*p.z);
+            float radius = flow.orbit.w*(1-.98f*smoothstep(-.59f,.04f,e));
+            radius += (1-pow(1-saturate(e*1.6f),2.f)) * length(u.viewport) * (.30f+.8f*crtHash(cell+72.f));
+            float2 offset = p.xy*radius*perspective;
+            pos = mix(pos,flow.field.xy+offset,orbitMix);
+            float occlusion = smoothstep(.35f,.62f,length(offset)/max(radius,1.f));
+            float opacity = (.12f+.70f*depth)*(.035f+.965f*occlusion)*(1-smoothstep(.12f,.62f,e));
+            gate = mix(gate,opacity,orbitMix);
+            diameter = max(1.1f,(.32f+.73f*depth)*perspective/u.pixel);
+            float hue = crtHash(cell+202.f);
+            v.glow = mix(float3(.10f,.76f,1), float3(1,.055f,.24f), step(.69f,hue)) * orbitMix;
+        }
+        if (gate <= 0) return v;
+        v.source = part.source/u.viewport;
+        v.texelSpan = flow.grid.x / u.pixel;
+        v.weight = gate * part.weight;
+        v.age = t;
+        // Pull each chip into a thin grain along its own direction of travel.
+        float width = max(1.f,pitch * scale * (1-.70f*smoothstep(.04f,.9f,t)));
+        v.size = mix(width + pitch*scale*.72f*smoothstep(.26f,.95f,t),diameter,orbitMix);
+        v.squeeze = float2(-travel.y,travel.x)/max(1.f,length(travel))*sqrt(max(0.f,v.size/width-1))*(1-orbitMix);
+    }
+    // Match the inverse CRT lens at the exact point of departure and landing.
+    float2 flat = pos / u.viewport * 2 - 1;
+    float2 ndc = flat;
+    for (int i = 0; i < 3; ++i) ndc = flat / (1 + flow.grid.w * dot(ndc, ndc));
+    v.position = float4(ndc.x,-ndc.y,0,1);
+    return v;
+}
+
+fragment float4 particleInk(ParticleVertex v [[stage_in]], float2 at [[point_coord]],
+                            texture2d<float> scene [[texture(0)]]) {
+    // Keep the original sub-texels of a glyph or border. Each textured chip
+    // rounds into a speck only after it has moved away from the surface.
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 texel = 1.f/float2(scene.get_width(),scene.get_height());
+    float2 q = at-.5f;
+    q += v.squeeze * dot(q,v.squeeze);
+    if (any(abs(q)>.5f)) return 0;
+    float2 uv = v.source + q * v.texelSpan * texel;
+    float4 ink = scene.sample(s,uv);
+    ink = max(ink,float4(v.glow,max3(v.glow.r,v.glow.g,v.glow.b)));
+    float roundness = smoothstep(.04f,.52f,v.age);
+    float mask = mix(1.f,1-smoothstep(.31f,.54f,length(q)),roundness);
+    float light = max3(ink.r,ink.g,ink.b);
+    float alpha = mask * v.weight * mix(1.f,smoothstep(.10f,.26f,light),smoothstep(.02f,.18f,v.age));
+    return float4(min(ink.rgb * (1 + roundness*.83f),float3(ink.a)),ink.a) * alpha;
+}
+
 fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene [[texture(0)]],
                                constant CRTControls &controls [[buffer(0)]],
+                               constant ParticleControls &flow [[buffer(1)]],
                                constant Uniforms &u [[buffer(2)]],
                                constant Presentation &a [[buffer(3)]]) {
     CRTControls fx = controls;
@@ -220,6 +593,42 @@ fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene
     if (any(abs(c) > 1.f)) return 0;
     float2 uv = c * .5f + .5f;
     float2 screenUV = uv;
+    float coverage = 1;
+    float4 light = 0;
+    if (!still && (a.crt.x == 1 || a.crt.x == 2)) {
+        light = tubeRaster(uv,coverage,texel,progress(u.clock,a.crtTime),a.crt.x == 1,saturate(a.crt.y));
+        if (coverage == 0 || any(uv<0) || any(uv>1)) return light;
+    }
+    float2 ray = uv*u.viewport-flow.field.xy;
+    float focusLight = 0;
+    if (flow.orbit.x > 0) {
+        float spread = smoothstep(-1.25f,.08f,flow.orbit.z);
+        // Grow the retained silhouette, not the surrounding UI. Chips at the
+        // far edge must start from the same texels as the undistorted raster.
+        float extent = max(3.f*flow.field.z,length(flow.segment.xy)+1.5f*flow.field.z);
+        float outer = smoothstep(1.f,1.65f,length(ray)/(extent*flow.orbit.x));
+        float2 local = ray / mix(flow.orbit.x,1.f,outer);
+        float dist = length(local)/max(.1f,flow.lens.x*flow.lens.y);
+        float focus = 1-smoothstep(.55f,1.04f,dist);
+        local /= mix(1.f,flow.lens.y,focus);
+        focusLight = (flow.lens.z-1)*focus;
+        float halo = .24f*focusLight*exp(-dist*dist*3.8f)*(1-spread);
+        light += float4(.05f,.8f,1,1)*halo;
+        float grain = crtHash(floor(local / 1.5f));
+        local += (grain-.5f)*spread*(.33f*local+float2(-local.y,local.x));
+        uv = (flow.field.xy+local)/u.viewport;
+        coverage *= 1-smoothstep(.35f+.48f*grain,1.f,spread);
+    } else if (flow.orbit.x < 0) {
+        float e = flow.orbit.z;
+        if (e < 0) return 0;
+        float r = length(ray);
+        float spark = exp(-r/(9.f+165.f*e))*exp(-e*5.f);
+        float shock = exp(-sq((r-480.f*e)/(3.f+23.f*e)))*exp(-e*3.f);
+        float flash = saturate(1.8f*spark+.45f*shock);
+        light = float4(mix(float3(.19f,.88f,1),float3(1),spark)*flash,flash);
+        coverage *= smoothstep(.79f,1.f,arrival(floor(uv*u.viewport/flow.grid.x),flow));
+        if (coverage == 0) return light;
+    }
     float g = still ? 0.f : saturate(fx.glitch);
     // A tear rect confines the full glitch to a feathered region. Outside it, the glitch
     // is capped so numeric readouts never shear.
@@ -258,7 +667,7 @@ fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene
     float pixelSnap = saturate(max(fx.scanlines, fx.grille)) * .28f * (1.f - g);
     float2 sampleUV = mix(uv, snappedUV, pixelSnap);
     float4 center = scene.sample(linearClamp, sampleUV);
-    if (center.a == 0) return 0;
+    if (center.a == 0) return light;
     float2 ab = float2(fx.aberration * (.35f + length(c)) + .011f * g, 0);
     float4 red = scene.sample(linearClamp, sampleUV + ab);
     float4 blue = scene.sample(linearClamp, sampleUV - ab);
@@ -319,7 +728,15 @@ fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene
         float3 ink = mix(float3(0), float3(.55f, 0, .06f), n);
         rgb = mix(rgb, ink, fx.blackwall * depth * smoothstep(.2f, .8f, n));
     }
-    return float4(saturate(rgb) * center.a, center.a);
+    if (flow.field.w > 0 && flow.orbit.x >= 0) {
+        ParticleCell cell = particleCell(floor(uv*u.viewport/flow.grid.x),flow,true);
+        // Clear premultiplied color and alpha together. Even inside the
+        // sink, lift the dark backing beneath the luminous focal detail.
+        float backing = 1-smoothstep(.09f,.32f,max3(rgb.r,rgb.g,rgb.b));
+        rgb *= 1+focusLight*(1-backing);
+        coverage *= saturate(1-cell.vacancy-cell.core*backing);
+    }
+    return light + float4(saturate(rgb), 1) * (center.a * coverage * (1 - light.a));
 }
 
 // Compose in viewport points so a collapsed or invisible scene still emits light.
@@ -590,8 +1007,14 @@ float4 shapeColor(Vertex in, Instance s, float px, Uniforms u, constant Presenta
         break;
     }
     case 4:
-        d = segment(in.point,in.line.xy,in.line.zw)-stroke*.5f;
-        if (color.a == 0) color = b;
+        if ((s.info.x & (1u<<14)) != 0) {
+            d = length(in.point-in.line.xy)-stroke*.5f/(1-in.line.z);
+            color.a *= in.line.w;
+            b = float4(0);
+        } else {
+            d = segment(in.point,in.line.xy,in.line.zw)-stroke*.5f;
+            if (color.a == 0) color = b;
+        }
         stroke = 0;
         break;
     case 5:

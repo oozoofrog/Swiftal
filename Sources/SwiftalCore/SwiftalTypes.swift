@@ -1,7 +1,7 @@
 import Foundation
 import simd
 
-public struct Point2D: Equatable, Hashable, Sendable {
+public struct Point2D: Equatable, Hashable, Sendable, Codable {
     public var x: Float
     public var y: Float
 
@@ -96,7 +96,7 @@ public struct EdgeInsets: Equatable, Hashable, Sendable {
     public var verticalTotal: Float { top + bottom }
 }
 
-public struct ColorRGBA: Equatable, Hashable, Sendable {
+public struct ColorRGBA: Equatable, Hashable, Sendable, Codable {
     public var r: Float
     public var g: Float
     public var b: Float

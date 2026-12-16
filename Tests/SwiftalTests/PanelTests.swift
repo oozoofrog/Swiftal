@@ -103,6 +103,36 @@ struct PanelTests {
         #expect(engine.layoutPassCount == 1)
     }
 
+    @Test func tubeRasterLocksFromBelowAndDecaysToASpot() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let engine = SwiftalEngine(root: BodyRows(), consumer: renderer, viewport: size, scale: 1)
+        let scene = engine.buildSceneSync()
+        let effect = CRTScreenEffect(curvature: 0)
+        func frame(_ kind: CRTTransitionKind, _ t: Double) throws -> NSBitmapImageRep {
+            let power = CRTTransition(kind: kind, timeline: .init(startTime: 255.75, duration: 1))
+            let image = try renderer.renderOffscreen(scene: scene, screenEffect: effect,
+                                                     transition: power, animationClock: 255.75 + t)
+            return NSBitmapImageRep(cgImage: image)
+        }
+        func alpha(_ image: NSBitmapImageRep, _ x: Int, _ y: Int) -> CGFloat {
+            image.colorAt(x: x, y: y)!.alphaComponent
+        }
+        let ignition = try frame(.powerOn, 1.0 / 16)
+        #expect(alpha(ignition, 60, 119) > 0.3)
+        #expect(alpha(ignition, 60, 70) == 0)
+        let locked = try frame(.powerOn, 1)
+        #expect(alpha(locked, 60, 70) == 1)
+        let beam = try frame(.powerOff, 2.0 / 11)
+        #expect(alpha(beam, 42, 72) > 0.3)
+        #expect(alpha(beam, 60, 10) == 0)
+        let spot = try frame(.powerOff, 0.5)
+        #expect(alpha(spot, 60, 72) > 0.5)
+        #expect(alpha(spot, 42, 72) == 0)
+        let dark = try frame(.powerOff, 1)
+        #expect(alpha(dark, 60, 72) == 0)
+        #expect(engine.layoutPassCount == 1)
+    }
+
     @Test @MainActor func completionAndDemand() async throws {
         let renderer = try MetalBackgroundRenderer()
         var completions = [String]()

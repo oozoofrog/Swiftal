@@ -5,7 +5,7 @@ import os
 import simd
 
 // Each field has the same 16-byte alignment and stride in Swift and Metal (128 bytes).
-// `info.x` packs kind (bits 0-7), flags (bit 8 = linear gradient, bits 9-11 = glass profile, bit 12 = dark, bit 13 = window glass) and the coordinate-space id (bits 16-31).
+// `info.x` packs kind (bits 0-7), flags (bit 8 = linear gradient, bits 9-11 = glass profile, bit 12 = dark, bit 13 = window glass, bit 14 = spinning point) and the coordinate-space id (bits 16-31).
 // A gradient stores its end colour in `motion` and its angle bits in `info.z`; procedural effects use those
 // fields too, so a primitive with a GPU effect ignores its gradient.
 struct Instance {
@@ -39,6 +39,7 @@ struct Instance {
 
     @inline(never)
     private mutating func applyStyle(_ p: RenderPrimitive) {
+        if p.isSpinningPoint { info.x |= 1 << 14 }
         if let profile = p.glassProfile {
             info.x |= UInt32(profile.rawValue) << 9
             if p.isWindowGlass { info.x |= 1 << 13 }
@@ -209,7 +210,7 @@ struct SwiftalShaders {
     }
 
     let shapes, text, spark, emission: MTLRenderPipelineState
-    let glass, glassDepth, copyScene: LazyPipeline
+    let glass, glassDepth, copyScene, attraction: LazyPipeline
     let image: LazyPipeline
     let spatial: Lazy<Spatial>
     let flatSpatial: Lazy<FlatSpatial>
@@ -277,6 +278,7 @@ struct SwiftalShaders {
         crt = try pipeline("screenVertex", "crtPostProcess", blend: false)
         glass = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false) }
         glassDepth = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false, depth: true) }
+        attraction = LazyPipeline { try pipeline("particleVertex", "particleInk") }
         copyScene = LazyPipeline { try pipeline("screenVertex", "copyScene", blend: false) }
         shapes = try pipeline("shapeVertex", "shape")
         text = try pipeline("glyphVertex", "ink")

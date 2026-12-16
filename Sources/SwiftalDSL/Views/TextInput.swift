@@ -124,14 +124,14 @@ final class TextInputNode: LayoutNode {
         region.frame = frame
         region.clipRect = emitter.clip
         region.scrollGroup = emitter.space
-        emitter.textInputRegions.append(region)
+        if !emitter.inert { emitter.textInputRegions.append(region) }
         emitter.primitives.append(RenderPrimitive(
             frame: frame, kind: .roundedRect, fill: region.backgroundColor, borderColor: region.borderColor,
             borderWidth: region.borderColor.a > 0 ? 1 : 0, cornerRadius: region.cornerRadius,
             opacity: emitter.opacity, clipRect: emitter.clip, zIndex: emitter.zIndex, nodeID: id,
             scrollGroup: emitter.space))
         let inner = frame.inset(by: EdgeInsets(horizontal: region.padding.width, vertical: region.padding.height))
-        if emitter.editingTextInputID != region.id {
+        if emitter.inert || emitter.editingTextInputID != region.id {
             let empty = region.text.isEmpty
             let display = empty ? region.placeholder
                 : region.isSecure ? String(repeating: "•", count: region.text.count) : region.text

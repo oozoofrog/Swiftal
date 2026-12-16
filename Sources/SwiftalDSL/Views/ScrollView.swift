@@ -81,7 +81,7 @@ final class ScrollNode: LayoutNode {
         let groupId = emitter.allocateSpace()
         let content = child.frame.size
         emitter.scrollRegions.append(ScrollRegionInfo(
-            id: regionID, groupId: groupId, viewport: frame, contentSize: content, axes: axes,
+            id: regionID, groupId: groupId, viewport: frame, contentSize: content, axes: emitter.inert ? [] : axes,
             parentGroup: UInt16(truncatingIfNeeded: emitter.space), clipRect: emitter.clip,
             zIndex: emitter.zIndex, order: emitter.scrollRegions.count))
         if emitter.scrollRegions.count == 1 {

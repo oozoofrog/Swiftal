@@ -434,7 +434,8 @@ public final class SwiftalEngine: @unchecked Sendable {
             textInputRegions: emitter.textInputRegions,
             viewports3D: emitter.viewports3D,
             spatialLayers: emitter.spatialLayers,
-            meshes3D: emitter.meshes3D
+            meshes3D: emitter.meshes3D,
+            particleAttraction: emitter.particleAttraction
         )
         return PassOutput(scene: scene, handlers: emitter.handlers, streams: emitter.streams, textInputs: textInputs)
     }

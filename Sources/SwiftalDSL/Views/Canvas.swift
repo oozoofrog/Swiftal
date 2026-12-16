@@ -36,6 +36,16 @@ public struct PrimitiveEmitter: Sendable {
     /// 1-based index into `transformSpaces` of the innermost open `transformed` scope (0 = none).
     private var localSpace: UInt32 = 0
 
+    private(set) var particleAttraction: ParticleAttraction?
+
+    /// Attract particles from the whole composited viewport to this canvas.
+    /// The last visible declaration in scene traversal owns the effect.
+    public mutating func attractParticles(_ effect: ParticleAttraction) {
+        var value = effect
+        value.scrollGroup = localSpace
+        particleAttraction = value
+    }
+
     public init(bounds: Rect2D) {
         self.bounds = bounds
     }
@@ -153,6 +163,28 @@ public struct PrimitiveEmitter: Sendable {
         )
         emit(RenderPrimitive(frame: frame, kind: .lineSegment, fill: color, borderColor: color, borderWidth: width,
                              glowRadius: glow, param0: from.x, param1: from.y, param2: to.x, param3: to.y))
+    }
+
+    /// One point in a rigid cloud rotating around a shared axis. The position is
+    /// local to the pivot, in points, with positive Z toward the viewer.
+    public mutating func spinningPoint(_ position: SIMD3<Float>, about pivot: Point2D,
+                                       axis: SIMD3<Float>, rate: Double, phase: Float = 0,
+                                       focalDistance: Float, color: ColorRGBA, diameter: Float, glow: Float = 0) {
+        let norm = (axis.x * axis.x + axis.y * axis.y + axis.z * axis.z).squareRoot()
+        guard norm.isFinite, norm > 0, focalDistance.isFinite, focalDistance > 0 else { return }
+        let n = axis / norm
+        let x = pivot.x + position.x, y = pivot.y + position.y
+        let pad = diameter * 0.5 + glow
+        // A point is a zero-length line. Its unused stroke color and corner
+        // radius carry the axis, focal distance and Z without a larger instance.
+        var point = RenderPrimitive(frame: Rect2D(x: x - pad, y: y - pad, width: 2 * pad, height: 2 * pad),
+                                    kind: .lineSegment, fill: color,
+                                    borderColor: ColorRGBA(r: n.x, g: n.y, b: n.z, a: focalDistance),
+                                    borderWidth: diameter, cornerRadius: position.z, glowRadius: glow,
+                                    param0: x, param1: y, param2: x, param3: y,
+                                    motion: PrimitiveMotion(pivot: pivot, rate: GPUMotionClock.quantize(rate: rate), phase: phase))
+        point.styleFlags |= RenderPrimitive.spinningPointBit
+        emit(point)
     }
 
     public mutating func sparkline(

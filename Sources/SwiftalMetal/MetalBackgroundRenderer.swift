@@ -81,8 +81,12 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     private struct Timing {
         var sample = FrameTimingSnapshot()
         var lastPresentation = 0.0
+        var lastPresentedClock = 0.0
     }
     private let timing = OSAllocatedUnfairLock(initialState: Timing())
+    /// Time actually sampled by the last displayed drawable. A queued frame
+    /// can reach the display well after the time it represents.
+    public var lastPresentedClock: Double { timing.withLock { $0.lastPresentedClock } }
     struct TransformOverride: Sendable, Equatable {
         var value: GroupTransform
         /// Declared transform the override was set against; a relayout that changes it drops the override.
@@ -174,6 +178,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let time = GPUMotionClock.now()
         return input.withLock { state in
             state.animationEnd > time || (state.presentation.transition?.timeline.end ?? 0) > time
+                || (!state.screenEffect.reduceMotion && ParticleControls.isMoving(state.scene?.particleAttraction, at: time))
                 || (state.presentation.scroll?.timeline.end ?? 0) > time
                 || (state.screenEffect.enabled && state.screenEffect.clockDriven && state.screenEffect.glitchIntensity > 0)
                 || (state.screenEffect.enabled && state.screenEffect.hasLivingRim)
@@ -471,7 +476,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         input.withLock { state -> (@Sendable () -> Void)? in
             guard state.presentation.glassPointer != value else { return nil }
             state.presentation.glassPointer = value
-            return state.tracksGlass ? state.wake : nil
+            return state.tracksGlass || state.scene?.particleAttraction != nil ? state.wake : nil
         }?()
     }
 
@@ -692,6 +697,97 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var flatDepth: Float = 0
     }
 
+    // Shares the scene and the last render pass with glass / CRT. One point
+    // per source cell, with no particle buffer, history texture or readback.
+    private struct ParticleControls {
+        static let duration = ParticleAttraction.absorptionDuration
+        static func isMoving(_ flow: ParticleAttraction?, at time: Double) -> Bool {
+            guard let flow, flow.strength > 0 else { return false }
+            switch flow.playback {
+            case .repeating: return true
+            case .hold: return time - (flow.pulseStart ?? 0) < duration
+            case .orbit(_, let release): return release.map { time < $0 + 0.65 } ?? true
+            case .burst: return time - (flow.pulseStart ?? 0) < ParticleAttraction.burstDuration
+            }
+        }
+
+        var field = SIMD4<Float>.zero      // focus.xy, protected radius, strength
+        var grid = SIMD4<Float>.zero       // step in points, columns, phase, curvature
+
+        var keep = SIMD4<Float>.zero
+        var limits = SIMD4<Float>.zero
+        var pointer = SIMD4<Float>.zero
+        var focus = SIMD4<Float>.zero
+        var segment = SIMD4<Float>.zero
+        var disk = SIMD4<Float>.zero    // projected major axis, inclination, angular sweep
+        var orbit = SIMD4<Float>.zero   // zoom (-1 for burst), turns, seconds from release, orbit radius
+        var lens = SIMD4<Float>.zero    // focus diameter, local zoom, exposure, reserved
+
+        init(_ scene: RenderScene, _ spaces: [SpaceTransform], _ effect: CRTScreenEffect,
+             presentation: Presentation, at time: Double, active: Bool) {
+            guard active, !effect.reduceMotion, let flow = scene.particleAttraction,
+                  flow.strength.isFinite, flow.strength > 0, flow.protectedRadius.isFinite,
+                  Int(flow.scrollGroup) < spaces.count, flow.clipRect.contains(flow.center) else { return }
+            let space = spaces[Int(flow.scrollGroup)]
+            let center = space.toView(flow.center)
+            let size = scene.viewport
+            let bounds = Rect2D(x: 0, y: 0, width: size.width, height: size.height)
+            guard bounds.contains(center), space.clip.contains(space.toFlat(flow.center)),
+                  (space.projection?.opacity ?? 1) > 0.001 else { return }
+            let keepRect = flow.protectedRegion
+            limits.x = size.height - max(0, flow.protectedBottomInset)
+            keep = SIMD4(keepRect.x, keepRect.y, keepRect.maxX, keepRect.maxY)
+            field = SIMD4(center.x, center.y, max(1, flow.protectedRadius * space.scale), min(1, flow.strength))
+            segment = flow.protectedSegment * space.scale
+            if let v = flow.vortex, v.inclination.isFinite, v.roll.isFinite, v.turns.isFinite {
+                disk = SIMD4(cos(v.roll), sin(v.roll), v.inclination, max(-8, min(8, v.turns))*2*Float.pi)
+            }
+            let repeats = flow.playback == .repeating
+            if repeats { pointer = presentation.glassPointer }
+            if repeats, let node = presentation.focus, Int(node.scrollGroup) < spaces.count {
+                let rect = spaces[Int(node.scrollGroup)].visible(node.frame)
+                if rect.width > 0 && rect.height > 0 {
+                    focus = SIMD4(rect.x - 7, rect.y - 7, rect.maxX + 7, rect.maxY + 7)
+                }
+            }
+            // Round to backing pixels, so no glyph column is lost at the seam.
+            let step = ceil(max(2, sqrt(size.width * size.height / 60_000)) * scene.scale) / scene.scale
+            let elapsed = max(0, time - (flow.pulseStart ?? 0))
+            var phase = repeats ? elapsed.truncatingRemainder(dividingBy: Self.duration) : min(elapsed, Self.duration)
+            switch flow.playback {
+            case let .orbit(commit, release):
+                func ramp(_ t: Double) -> Float {
+                    let x = Float(max(0, min(1, t)))
+                    return x * x * (3 - 2 * x)
+                }
+                let push = commit.map { ramp((time - $0) / ParticleAttraction.compressionDuration) } ?? 0
+                phase += (Self.duration - phase) * Double(push)
+                let delta = release.map { max(-10, min(4, time - $0)) } ?? -10
+                let growth = ramp(phase / 20)
+                let exit = ramp((delta + 1.4) / 1.6)
+                let zoom = 1 + 0.38 * growth + 0.22 * push + 1.35 * exit
+                let diameter = flow.focalDiameter > 0 ? flow.focalDiameter * space.scale : field.z
+                let magnification = 1 + 0.48 * growth + 0.14 * push + 0.28 * exit
+                lens = SIMD4(diameter, magnification, 1 + 0.85 * growth + 0.40 * push + exit, 0)
+                let radius = min(0.39 * min(size.width, size.height), 1.5 * diameter * zoom * magnification)
+                orbit = SIMD4(zoom, GPUMotionClock.wrapped(elapsed) / Float(GPUMotionClock.wrapPeriod), Float(delta), radius)
+            case .burst:
+                let delta = time - (flow.pulseStart ?? 0)
+                if delta >= ParticleAttraction.burstDuration { field.w = 0; return }
+                orbit = SIMD4(-1, 0, Float(max(-1, delta)), 0)
+            default: break
+            }
+            limits.w = size.height
+            limits.y = repeats ? Float(Self.duration) : 0
+            // A single distance scale in every direction, even off center or in a scrolled view.
+            let dx = max(center.x, size.width - center.x)
+            let dy = max(center.y, limits.x - center.y)
+            limits.z = max(1, hypot(dx, dy) - field.z)
+            grid = SIMD4(step, ceil(size.width / step), Float(phase),
+                         effect.enabled ? effect.curvature : 0)
+        }
+    }
+
     private func encode(_ scene: RenderScene, streams: [UInt32: GPURingStream],
                         target: MTLTexture, drawable: CAMetalDrawable? = nil,
                         serial: UInt64? = nil, crtEnvelope: CRTEnvelope = .identity,
@@ -722,7 +818,18 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         // Impact is a pure envelope flash: no black clear, no emission pass, no post-process.
         let impact = presentation.transition?.kind == .impact
         let power = presentation.transition != nil && !glitch && !impact
-        let postProcess = screenEffect.enabled || glitch
+        let spaces = scene.hasCoordinateSpaces ? presentation.spaces(for: scene, at: animationClock) : Self.identityTransforms
+        // A transition must not expose an already vacated screen.
+        let canEmit = !power && !impact
+        var particles = ParticleControls(scene, spaces, screenEffect, presentation: presentation,
+                                         at: animationClock, active: canEmit || scene.particleAttraction?.playback != .repeating)
+        let hasField = particles.field.w > 0
+        let inFlight = canEmit && hasField && ParticleControls.isMoving(scene.particleAttraction, at: animationClock)
+        let attractionPipeline = inFlight ? try shaders.attraction.get() : nil
+        let postProcess = screenEffect.enabled || glitch || hasField
+        // With a CRT post pass the whole raster is deflected there. Keep the
+        // geometry envelope for standalone transitions without a screen effect.
+        let tube = power && screenEffect.enabled && !screenEffect.reduceMotion
         if !postProcess && !frame.hasGlass { dropIntermediateTextures() }
         let hadBackdrop = frame.backdrop
         if !frame.hasGlass { frame.dropBackdrop() }
@@ -735,7 +842,6 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         // 3D: one depth attachment for Pass 1 (opaque meshes, depth write) and Pass 2 (layers, glyphs, VFX and
         // 3D lines, depth-tested without writes). 2D scenes keep the depth-free v0.7 pass and pipelines.
         let spatialScene = scene.has3D
-        let spaces = scene.hasCoordinateSpaces ? presentation.spaces(for: scene, at: animationClock) : Self.identityTransforms
         let meshes = spatialScene ? presentation.spatial.meshes(for: scene, spaces: spaces, at: animationClock) : []
         let depthModes = spatialScene ? scene.viewports3D.map(\.depthBuffer).filter { $0 != .off } : []
         let useDepth = !depthModes.isEmpty
@@ -754,7 +860,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         attachment.loadAction = .clear
         attachment.storeAction = .store
         let c = scene.clearColor
-        attachment.clearColor = power ? MTLClearColorMake(0, 0, 0, 0)
+        attachment.clearColor = power && !tube ? MTLClearColorMake(0, 0, 0, 0)
             : MTLClearColorMake(Double(c.r*c.a), Double(c.g*c.a), Double(c.b*c.a), Double(c.a))
         guard let command = context.commands.makeCommandBuffer(),
               var encoder = command.makeRenderCommandEncoder(descriptor: pass)
@@ -779,6 +885,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             uniforms.raster = SIMD2(fx.scanlineOpacity, fx.bloomOpacity)
         }
         var animation = presentation.uniforms(at: animationClock, clockDriven: screenEffect.clockDriven)
+        let postCRT = animation.crt
+        if tube { animation.crt = .zero }
         do {
             var encoding = true
             defer { if encoding { encoder.endEncoding() } }
@@ -981,7 +1089,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 drawOverlay(RenderPrimitive(frame: focus.frame, kind: .roundedRect, borderColor: .cyan,
                     borderWidth: 2, cornerRadius: 4, clipRect: focus.clipRect, scrollGroup: focus.scrollGroup))
             }
-            if power || crtEnvelope.phosphor != nil {
+            if (power && !tube) || crtEnvelope.phosphor != nil {
                 encoder.setRenderPipelineState(spatial?.emission ?? shaders.emission)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 stats.drawCallCount += 1
@@ -1000,17 +1108,27 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             post.setRenderPipelineState(finalState)
             post.setFragmentTexture(intermediate, index: 0)
             post.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+            animation.crt = postCRT
             post.setFragmentBytes(&animation, length: MemoryLayout<PresentationUniforms>.stride, index: 3)
             var controls = CRTControls(screenEffect)
             post.setFragmentBytes(&controls, length: MemoryLayout<CRTControls>.stride, index: 0)
+            post.setFragmentBytes(&particles, length: MemoryLayout<ParticleControls>.stride, index: 1)
             post.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            if let attractionPipeline {
+                let count = Int(particles.grid.y) * Int(ceil(scene.viewport.height / particles.grid.x))
+                post.setRenderPipelineState(attractionPipeline)
+                post.setVertexBytes(&particles, length: MemoryLayout<ParticleControls>.stride, index: 1)
+                post.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+                post.drawPrimitives(type: .point, vertexStart: 0, vertexCount: count)
+                stats.drawCallCount += 1
+            }
             post.endEncoding()
             stats.drawCallCount += 1
         }
         if let drawable {
             #if !targetEnvironment(simulator)
             drawable.addPresentedHandler { [weak self] presented in
-                self?.presented(at: presented.presentedTime)
+                self?.presented(at: presented.presentedTime, clock: animationClock)
             }
             #endif
             command.present(drawable)
@@ -1062,7 +1180,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         SwiftalSignpost.end("Encode", encodeSignpost)
         stats.cpuEncodeMS = (end - start) * 1000
         telemetry.withLock { [stats] in $0.cpuEncodeMS = stats.cpuEncodeMS }
-        let missed = drawable != nil && end > animationClock
+        let missed = drawable != nil && GPUMotionClock.displayTime(end) > animationClock
         timing.withLock {
             $0.sample.schedulingDelayUS = schedulingDelay
             $0.sample.drawableWaitUS = drawableWaitMS * 1000
@@ -1079,7 +1197,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     private static let identitySpaces = [SpaceGPU(.identity)]
     private static let identityTransforms = [SpaceTransform.identity]
 
-    private func presented(at time: Double) {
+    private func presented(at time: Double, clock: Double) {
         timing.withLock { state in
             guard time > state.lastPresentation else { return }
             if state.lastPresentation > 0 {
@@ -1087,6 +1205,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 context.record(state.sample)
             }
             state.lastPresentation = time
+            state.lastPresentedClock = clock
         }
     }
 

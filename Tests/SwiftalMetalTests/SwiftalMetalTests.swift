@@ -113,6 +113,258 @@ struct SwiftalMetalTests {
         #expect(receiver.clicks == 2)
     }
 
+    @Test func aVacatedBezelLeavesTransparentPixelsAtEveryEdge() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let scene = RenderScene(viewport: .init(width: 160, height: 200), scale: 2, clearColor: .clear,
+            primitives: [
+                RenderPrimitive(frame: .init(x: 0, y: 0, width: 160, height: 200),
+                                kind: .roundedRect, fill: ColorRGBA(hex: 0x090a15), borderColor: .cyan, borderWidth: 2),
+                RenderPrimitive(frame: .init(x: 77, y: 89, width: 6, height: 6),
+                                kind: .roundedRect, fill: .cyan)
+            ], particleAttraction: ParticleAttraction(center: .init(x: 80, y: 92), protectedRadius: 15,
+                                                    strength: 1, pulseStart: 0))
+        let start = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 0))
+        let peak = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 12))
+        let end = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 22))
+        for (x, y) in [(2,200), (318,200), (160,2), (160,398), (150,200)] {
+            #expect(start.rgba(x,y) & 255 == 255)
+            #expect(peak.rgba(x,y) == 0)
+            #expect(end.rgba(x,y) == start.rgba(x,y))
+        }
+        #expect(peak.rgba(160,184) == start.rgba(160,184))
+
+        var held = scene
+        held.particleAttraction?.playback = .hold
+        held.accessibilityNodes = [AccessibilityNode(id: 1, frame: .init(x: 4, y: 15, width: 45, height: 18),
+                                                     focusID: "row")]
+        let waiting = Pixels(try renderer.renderOffscreen(scene: held, animationClock: 21))
+        for time in [22.0, 44, 256, 3600] {
+            let still = Pixels(try renderer.renderOffscreen(scene: held, focusedID: "row", animationClock: time,
+                                                            glassPointer: .init(x: 154, y: 100)))
+            #expect(CFEqual(still.data, waiting.data))
+            #expect(still.rgba(160,184) == start.rgba(160,184))
+            for (x, y) in [(2,200), (318,200), (160,2), (160,398), (150,200), (22,44)] {
+                #expect(still.rgba(x,y) == 0)
+            }
+        }
+        held.particleAttraction?.pulseStart = GPUMotionClock.now() - 23
+        renderer.submit(scene: held)
+        #expect(!renderer.isAnimating)
+    }
+
+    @Test func inclinedInfallSweepsAcrossTheAxisBeforeReachingTheOrbit() throws {
+        let renderer = try MetalBackgroundRenderer()
+        // Start with a single white chip bank entirely to the right of the center line.
+        var flow = ParticleAttraction(center: .init(x: 150, y: 150), protectedRadius: 10, strength: 1, pulseStart: 0)
+        flow.playback = .orbit(commit: nil, release: nil)
+        flow.focalDiameter = 9
+        flow.vortex = .init(inclination: 1.04, roll: -0.24, turns: 1.36)
+        let scene = RenderScene(viewport: .init(width: 300, height: 300), scale: 2, clearColor: .clear,
+            primitives: [RenderPrimitive(frame: .init(x: 246, y: 133, width: 32, height: 34),
+                                         kind: .roundedRect, fill: ColorRGBA(hex: 0xffffff))],
+            particleAttraction: flow)
+        func frame(_ t: Double) throws -> Pixels {
+            Pixels(try renderer.renderOffscreen(scene: scene, animationClock: t))
+        }
+        let first = try frame(0)
+        #expect(first.lit(486..<560, 260..<340) > 3500)
+        #expect(first.lit(0..<280, 0..<600) == 0)
+        let crossing = try [11.0, 12, 13, 14, 15].map(frame)
+        #expect(crossing.map { $0.lit(20..<248, 190..<410) }.max() ?? 0 > 70)
+        let settled = try frame(23)
+        #expect(settled.lit(0..<200, 0..<600) == 0)
+        let resumed = try frame(13)
+        #expect(CFEqual(resumed.data, crossing[2].data))
+    }
+
+    @Test func reversingDiskInclinationExchangesTheNearAndFarArcs() throws {
+        let renderer = try MetalBackgroundRenderer()
+        func coverage(_ inclination: Float) throws -> Int {
+            var flow = ParticleAttraction(center: .init(x: 150, y: 150), protectedRadius: 9, strength: 1, pulseStart: 0)
+            flow.playback = .orbit(commit: nil, release: nil)
+            flow.vortex = .init(inclination: inclination, roll: 0, turns: 1.36)
+            let scene = RenderScene(viewport: .init(width: 300, height: 300), scale: 2, clearColor: .clear,
+                primitives: [RenderPrimitive(frame: .init(x: 244, y: 134, width: 34, height: 32),
+                                             kind: .roundedRect, fill: ColorRGBA(hex: 0xffffff))],
+                particleAttraction: flow)
+            let image = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 10.8))
+            return image.lit(0..<600,0..<600)
+        }
+        let near = try coverage(1.04), far = try coverage(-1.04)
+        #expect(far > 0 && near > 2 * far)
+    }
+
+    @Test func orbitRetainsMotionAndTheBurstLandsOnTheReceivingScene() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let target = RenderScene(viewport: .init(width: 200, height: 200), scale: 2, clearColor: .clear,
+            primitives: [
+                RenderPrimitive(frame: .init(x: 0, y: 0, width: 200, height: 200),
+                                kind: .roundedRect, fill: ColorRGBA(hex: 0x070810), borderColor: .cyan, borderWidth: 2),
+                RenderPrimitive(frame: .init(x: 96, y: 96, width: 8, height: 8),
+                                kind: .roundedRect, fill: ColorRGBA(hex: 0x178999))
+            ])
+        var scene = target
+        var flow = ParticleAttraction(center: .init(x: 100, y: 100), protectedRadius: 12, strength: 1, pulseStart: 0)
+        flow.focalDiameter = 8
+        flow.playback = .orbit(commit: nil, release: nil)
+        func frame(_ time: Double) throws -> Pixels {
+            scene.particleAttraction = flow
+            return Pixels(try renderer.renderOffscreen(scene: scene, animationClock: time))
+        }
+        let first = try frame(0), held = try frame(22), next = try frame(22.5), wrap = try frame(278)
+        #expect(!CFEqual(held.data, next.data))
+        #expect(CFEqual(held.data, wrap.data))
+        #expect(held.lit(174..<226,174..<226) > first.lit(174..<226,174..<226))
+        #expect((held.rgba(200,200) >> 8) & 255 > (first.rgba(200,200) >> 8) & 255)
+        #expect(held.lit(0..<400,0..<400) == held.lit(148..<252,148..<252))
+        #expect(held.lit(148..<252,148..<252) > held.lit(174..<226,174..<226))
+        // A fresh renderer sees the same light field after a reboot. An absolute epoch
+        // must retain the angular precision of the original subsecond time.
+        let epoch = 3_200_000 * GPUMotionClock.wrapPeriod
+        flow.pulseStart = epoch
+        let fresh = try MetalBackgroundRenderer()
+        scene.particleAttraction = flow
+        let restored = Pixels(try fresh.renderOffscreen(scene: scene, animationClock: epoch + 22.5))
+        #expect(CFEqual(next.data, restored.data))
+        let advanced = Pixels(try fresh.renderOffscreen(scene: scene, animationClock: epoch + 22.516))
+        #expect(!CFEqual(advanced.data, restored.data))
+        flow.pulseStart = 0
+        flow.playback = .orbit(commit: 1, release: 4)
+        let compressed = try frame(3)
+        #expect(compressed.rgba(3,3) == 0)
+        let departed = try frame(4.7)
+        #expect(departed.ink(0..<400,0..<400) == 0)
+        flow.playback = .burst
+        flow.pulseStart = 4
+        let before = try frame(3.99), flash = try frame(4), halfway = try frame(5.4)
+        #expect(before.ink(0..<400,0..<400) == 0)
+        #expect(flash.rgba(200,200) & 255 > 190)
+        #expect(halfway.lit(0..<400,0..<400) > 0 && halfway.rgba(2,2) == 0)
+        let finished = try frame(4 + ParticleAttraction.burstDuration + 0.01)
+        let ordinary = Pixels(try renderer.renderOffscreen(scene: target))
+        #expect(CFEqual(finished.data, ordinary.data))
+        flow.pulseStart = epoch + 4
+        let old = try frame(epoch + 86_400)
+        #expect(CFEqual(old.data, ordinary.data))
+    }
+
+    @Test func suctionStartsBesideTheAnchorAndSpeedsUpAsChipsApproach() throws {
+        let renderer = try MetalBackgroundRenderer()
+        // Both patches lie on the same ray from an off-center sink.
+        let scene = RenderScene(viewport: .init(width: 240, height: 160), scale: 2,
+                                clearColor: ColorRGBA(hex: 0x000000), primitives: [
+            RenderPrimitive(frame: .init(x: 120, y: 72, width: 12, height: 16),
+                            kind: .roundedRect, fill: ColorRGBA(hex: 0xff0000)),
+            RenderPrimitive(frame: .init(x: 220, y: 72, width: 12, height: 16),
+                            kind: .roundedRect, fill: ColorRGBA(hex: 0x00ff00))
+        ], particleAttraction: ParticleAttraction(center: .init(x: 83, y: 80), protectedRadius: 10,
+                                                strength: 1, pulseStart: 0))
+        func frame(_ t: Double) throws -> Pixels {
+            Pixels(try renderer.renderOffscreen(scene: scene, animationClock: t))
+        }
+        func nearX(_ p: Pixels) throws -> Double {
+            var sum = 0, count = 0
+            for y in 120..<200 {
+                for x in 166..<310 where p.rgba(x, y) >> 24 > 48 {
+                    sum += x
+                    count += 1
+                }
+            }
+            try #require(count > 40)
+            return Double(sum) / Double(count)
+        }
+        let first = try frame(0), near = try frame(6), both = try frame(11)
+        let x0 = try nearX(first), x4 = try nearX(frame(4))
+        let x6 = try nearX(near), x8 = try nearX(frame(8))
+        #expect(abs(x4 - x0) < 2)
+        #expect(x4 - x6 > 2)
+        #expect(x6 - x8 > x4 - x6)
+        #expect(near.lit(440..<464, 144..<176) == 24 * 32)
+        #expect(both.lit(440..<464, 144..<176) < 24 * 32 / 2)
+        #expect(both.lit(350..<440, 120..<200) > 80)
+        #expect(both.lit(240..<264, 144..<176) == 0)
+    }
+
+    @Test func particlesTransferSceneColorsAndFollowTheVisibleAnchor() async throws {
+        let renderer = try MetalBackgroundRenderer()
+        var scene = RenderScene(viewport: .init(width: 200, height: 120), scale: 2, clearColor: ColorRGBA(hex: 0x000000),
+                                primitives: [
+                                    RenderPrimitive(frame: .init(x: 4, y: 0, width: 40, height: 120),
+                                                    kind: .roundedRect, fill: ColorRGBA(hex: 0xff0000)),
+                                    RenderPrimitive(frame: .init(x: 156, y: 0, width: 40, height: 120),
+                                                    kind: .roundedRect, fill: ColorRGBA(hex: 0x00ff00))
+                                ])
+        var field = ParticleAttraction(center: .init(x: 100, y: 60), protectedRadius: 10,
+                                       strength: 1, pulseStart: 255.5)
+        field.protectedRegion = .init(x: 0, y: 0, width: 50, height: 20)
+        field.protectedBottomInset = 16
+        let baseline = Pixels(try renderer.renderOffscreen(scene: scene))
+        let reduced = CRTScreenEffect.cyberpunkCRT(reduceMotion: true)
+        let still = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: reduced))
+        scene.particleAttraction = field
+        func render(_ t: Double, _ effect: CRTScreenEffect = .off) throws -> Pixels {
+            Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: effect, animationClock: t))
+        }
+        // Start either side of a 256-second clock wrap. A red or green
+        // chip should take several seconds to get into the empty middle.
+        let first = try render(255.5)
+        let early = try render(256.5)
+        let peeling = try render(263.5)
+        let halfway = try render(267.5)
+        let next = try render(277.5)
+        let middle = 100..<300
+        #expect(first.lit(middle, 40..<200) == 0)
+        #expect(early.lit(middle, 40..<200) == 0)
+        #expect(next.lit(middle, 40..<200) == 0)
+        var red = 0, green = 0, missing = 0, initial = 0
+        for y in 80..<164 {
+            for x in 100..<176 where halfway.rgba(x, y) >> 24 > 48 { red += 1 }
+            for x in 224..<300 where (halfway.rgba(x, y) >> 16) & 255 > 48 { green += 1 }
+            for x in 10..<70 {
+                if halfway.rgba(x, y) >> 24 < 40 && halfway.rgba(x, y) & 255 < 140 { missing += 1 }
+                if early.rgba(x, y) >> 24 < 40 { initial += 1 }
+            }
+        }
+        // Require both physical vacancies and transport. A trail painted
+        // over an intact source would leave every source pixel opaque.
+        #expect(red > 250 && green > 250)
+        #expect(missing > 3800 && initial < 500)
+        let part = peeling.lit(10..<80, 80..<164)
+        #expect(part > halfway.lit(10..<80, 80..<164))
+        #expect(part < early.lit(10..<80, 80..<164))
+        #expect(next.lit(10..<80, 80..<164) == first.lit(10..<80, 80..<164))
+        #expect(halfway.lit(196..<204, 116..<124) == 0)
+        #expect(halfway.rgba(18, 12) == baseline.rgba(18, 12))
+        #expect(halfway.rgba(360, 228) == baseline.rgba(360, 228))
+        #expect(try render(267.5, reduced).data as Data == still.data as Data)
+        #expect(try render(267.5, .cyberpunkCRT()).lit(middle, 40..<200) > 50)
+        let pointer = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 267.5,
+                                                          glassPointer: .init(x: 20, y: 60)))
+        scene.accessibilityNodes = [AccessibilityNode(id: 1, frame: .init(x: 6, y: 43, width: 28, height: 32),
+                                                        focusID: "row")]
+        let focused = Pixels(try renderer.renderOffscreen(scene: scene, focusedID: "row", animationClock: 267.5))
+        for image in [pointer, focused] {
+            #expect(image.lit(24..<58, 98..<140) == 34 * 42)
+            #expect(image.lit(336..<386, 88..<148) < 1750)
+        }
+        renderer.submit(scene: scene)
+        #expect(renderer.isAnimating)
+        renderer.setScreenEffect(reduced)
+        #expect(!renderer.isAnimating)
+        field.scrollGroup = 1
+        scene.particleAttraction = field
+        scene.scrollRegions = [.init(id: "device", groupId: 1, viewport: .init(width: 200, height: 100),
+                                     contentSize: .init(width: 200, height: 320))]
+        let away = try renderer.renderOffscreen(scene: scene, animationClock: 267.5,
+                                                scrollOffsets: ["device": .init(x: 0, y: 140)])
+        #expect(Pixels(away).data as Data == baseline.data as Data)
+        scene.primitives = []
+        #expect(try render(267.5).lit(0..<400, 0..<240) == 0)
+        #expect(renderer.resourceSnapshot().intermediateTextureBytes > 0)
+        await renderer.releaseResources(.allRecreatable)
+        #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
+    }
+
     @Test func crtPostProcessCoverageAndBypass() throws {
         let renderer = try MetalBackgroundRenderer()
         let scene = RenderScene(viewport: .init(width: 120, height: 80), scale: 2,

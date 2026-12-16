@@ -44,6 +44,9 @@ public struct RenderPrimitive: Equatable, Sendable {
     public var kind: PrimitiveKind
     /// Bits 0-1: `ImageContentMode`; bits 2-4: glass profile; bit 5: dark glass; bit 6: window glass; bit 7: linear gradient present.
     package var styleFlags: UInt8
+    /// Bit 0 belongs to the content mode on images and to spatial rotation on line segments.
+    package static let spinningPointBit: UInt8 = 1
+    public var isSpinningPoint: Bool { kind == .lineSegment && styleFlags & Self.spinningPointBit != 0 }
     /// Gradient angle as a fraction of a full turn (`LinearGradient.packAngle`).
     package var gradientAngleBits: UInt16
     public var fill: ColorRGBA
@@ -242,6 +245,59 @@ public struct HitRegion: Equatable, Sendable {
     }
 }
 
+/// A GPU-only flow of fragments sampled from the composited scene. The
+/// attractor lives in the declaring canvas's coordinate space, like a shape.
+public struct ParticleAttraction: Equatable, Sendable {
+    public enum Playback: Sendable, Equatable {
+        case repeating
+        /// One inward pass. The source stays dissolved even under the pointer or keyboard focus.
+        case hold
+        /// Collect the fragments in an orbit. An optional commit accelerates
+        /// the remaining inward pass. Release dissolves the focal artwork.
+        case orbit(commit: Double?, release: Double?)
+        /// Emit the receiving scene from the focus at pulseStart.
+        case burst
+    }
+    /// Inclination and roll are radians. Reversing inclination exchanges the near and far arcs.
+    public struct Vortex: Sendable, Equatable {
+        public var inclination, roll, turns: Float
+        public init(inclination: Float, roll: Float, turns: Float) {
+            self.inclination = inclination
+            self.roll = roll
+            self.turns = turns
+        }
+    }
+    public var vortex: Vortex?
+    public static let absorptionDuration = 22.0
+    public static let compressionDuration = 1.8
+    public static let burstDuration = 3.2
+    public var playback: Playback = .repeating
+    /// Visible diameter of the object at the focus, independent of its hit area.
+    public var focalDiameter: Float = 0
+    public var center: Point2D
+    public var protectedRadius: Float
+    /// Optional luminous detail outside the center, given as two endpoints
+    /// (x0, y0, x1, y1) in point offsets from the attractor. The pull stays centered.
+    public var protectedSegment: SIMD4<Float> = .zero
+    public var strength: Float
+    /// Start time of the first inward wave in GPUMotionClock seconds.
+    /// Reuse the start time when replacing a scene to preserve its position in the pass.
+    public var pulseStart: Double?
+    /// Fixed controls in viewport points that must remain legible.
+    public var protectedRegion: Rect2D = .zero
+    /// Preserve a bottom action row even if the source scrolls.
+    public var protectedBottomInset: Float = 0
+    public var scrollGroup: UInt32 = 0
+    public var clipRect: Rect2D = .infinite
+
+    public init(center: Point2D, protectedRadius: Float, strength: Float, pulseStart: Double? = nil) {
+        self.center = center
+        self.protectedRadius = protectedRadius
+        self.strength = strength
+        self.pulseStart = pulseStart
+    }
+}
+
 /// Complete immutable snapshot produced off the main thread by SwiftalDSL and consumed by SwiftalMetal.
 public struct RenderScene: Equatable, Sendable {
     public var accessibilityNodes: [AccessibilityNode]
@@ -267,6 +323,7 @@ public struct RenderScene: Equatable, Sendable {
     public var spatialLayers: [SpatialLayerInfo]
     /// Opaque meshes and 3D lines of every `Scene3D`.
     public var meshes3D: [Mesh3DInstance]
+    public var particleAttraction: ParticleAttraction?
 
     public init(
         viewport: Size2D = .zero,
@@ -285,8 +342,10 @@ public struct RenderScene: Equatable, Sendable {
         textInputRegions: [TextInputRegion] = [],
         viewports3D: [Viewport3DInfo] = [],
         spatialLayers: [SpatialLayerInfo] = [],
-        meshes3D: [Mesh3DInstance] = []
+        meshes3D: [Mesh3DInstance] = [],
+        particleAttraction: ParticleAttraction? = nil
     ) {
+        self.particleAttraction = particleAttraction
         self.viewports3D = viewports3D
         self.spatialLayers = spatialLayers
         self.meshes3D = meshes3D

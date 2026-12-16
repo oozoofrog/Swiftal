@@ -404,6 +404,11 @@ final class CanvasNode: LayoutNode {
             guard local > 0, Int(local) < spaces.count else { return (emitter.space, clip.intersected(with: emitter.clip)) }
             return (spaces[Int(local)], clip)
         }
+        if var flow = canvas.particleAttraction, emitter.opacity > 0 {
+            (flow.scrollGroup, flow.clipRect) = resolve(flow.scrollGroup, clip: flow.clipRect)
+            flow.strength *= emitter.opacity
+            emitter.particleAttraction = flow
+        }
         for var primitive in canvas.primitives {
             (primitive.scrollGroup, primitive.clipRect) = resolve(primitive.scrollGroup, clip: primitive.clipRect)
             primitive.opacity *= emitter.opacity
@@ -554,6 +559,7 @@ final class DecorationNode: LayoutNode {
 /// Pass-through layout that changes inherited emit state (clip / opacity / zIndex).
 final class EffectNode: LayoutNode {
     enum Effect {
+        case inert
         case clip
         case opacity(Float)
         case zIndex(Int32)
@@ -578,6 +584,11 @@ final class EffectNode: LayoutNode {
 
     override func emit(_ emitter: Emitter) {
         switch effect {
+        case .inert:
+            let saved = emitter.inert
+            emitter.inert = true
+            child.emit(emitter)
+            emitter.inert = saved
         case .clip:
             let saved = emitter.clip
             emitter.clip = saved.intersected(with: frame)

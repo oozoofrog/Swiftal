@@ -1,5 +1,6 @@
 import Foundation
 import QuartzCore
+import os
 
 /// Per-primitive GPU animation parameters evaluated directly in the vertex shader
 /// with zero layout passes or scene buffer rebuilds.
@@ -27,8 +28,37 @@ public enum GPUMotionClock {
     /// `rate * wrapPeriod` is an integer, so the phase wraps with zero discontinuity.
     public static let wrapPeriod: Double = 256
 
+    /// An absolute epoch at launch, then a monotonic clock that includes sleep.
+    /// A wall-clock correction cannot move an in-flight animation backwards.
+    public struct PersistentTimeline: Sendable {
+        private let origin: Double
+        private let start: ContinuousClock.Instant
+
+        public init(wall: Date = Date(), start: ContinuousClock.Instant = .now) {
+            origin = wall.timeIntervalSinceReferenceDate
+            self.start = start
+        }
+
+        public func time(at instant: ContinuousClock.Instant = .now) -> Double {
+            let parts = start.duration(to: instant).components
+            return origin + Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+        }
+    }
+
+    private static let persistent = OSAllocatedUnfairLock<PersistentTimeline?>(initialState: nil)
+
+    /// Opt in before creating any scenes or hosts. Repeated calls preserve the original epoch.
+    public static func usePersistentTimeline() {
+        persistent.withLock { if $0 == nil { $0 = PersistentTimeline() } }
+    }
+
     public static func now() -> Double {
-        CACurrentMediaTime()
+        persistent.withLock { $0 }?.time() ?? CACurrentMediaTime()
+    }
+
+    package static func displayTime(_ timestamp: Double) -> Double {
+        guard let clock = persistent.withLock({ $0 }) else { return timestamp }
+        return clock.time() + (timestamp - CACurrentMediaTime())
     }
 
     public static func wrapped(_ time: Double) -> Float {
@@ -47,7 +77,7 @@ public enum GPUMotionClock {
 
 /// Phase-continuous GPU rotor descriptor. Rebase when speed changes or freeze when
 /// motion is shed so visual rotation never jumps across speed or state transitions.
-public struct GPURotor: Equatable, Hashable, Sendable {
+public struct GPURotor: Equatable, Hashable, Sendable, Codable {
     /// Quantized speed in cycles per second (`0` = frozen at `phase`).
     public var rate: Float
     /// Phase in cycles `[0, 1)` at `clock == 0`.

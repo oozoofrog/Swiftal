@@ -61,6 +61,7 @@ final class Emitter {
     var textInputRegions: [TextInputRegion] = []
     var viewports3D: [Viewport3DInfo] = []
     var spatialLayers: [SpatialLayerInfo] = []
+    var particleAttraction: ParticleAttraction?
     var meshes3D: [Mesh3DInstance] = []
     /// Innermost enclosing `Viewport3D` (frame in the content space of its parent group).
     var viewport3D: (id: String, frame: Rect2D)?
@@ -72,6 +73,7 @@ final class Emitter {
     /// Content clip in the coordinate space of `space` (reset to `.infinite` on entering a new space).
     var clip: Rect2D = .infinite
     var opacity: Float = 1
+    var inert = false
     var zIndex: Int32 = 0
     var needsZSort = false
     /// Innermost scroll / transform group id; stamped into every emitted element's `scrollGroup`.
@@ -119,6 +121,7 @@ final class Emitter {
     }
 
     func addHitRegion(nodeID: UInt64, frame: Rect2D, handlers newHandlers: InteractionHandlers) {
+        guard !inert else { return }
         var actions = newHandlers
         if actions.accessibility != nil || actions.focusID != nil {
             var node = actions.accessibility ?? AccessibilityNode(id: nodeID, frame: frame, label: actions.focusID)

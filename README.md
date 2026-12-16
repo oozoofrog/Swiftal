@@ -2,14 +2,14 @@
 
 **Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
 
-[Swiftal 0.12.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+[Swiftal 0.13.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
-## Install Swiftal 0.12.0
+## Install Swiftal 0.13.0
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.0+ and add this dependency to your package.
 
 ```swift
-.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.12.0")
+.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.13.0")
 ```
 
 Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the Metal resource bundle with the app.
@@ -23,7 +23,7 @@ Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the
 
 UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. AppKit menus and text editing, process metrics and experimental external window composition are macOS features. Ordinary Release builds exclude the private QuartzCore backend.
 
-Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.12.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.12.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
+Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.13.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.13.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
 
 ![Swiftal HUD rendered by SwiftalMetal](docs/swiftal-hud-preview.png)
 
@@ -311,6 +311,24 @@ Canvas(size: viewport) { _, out in
 // Control power & frame rate directly on SwiftalHostView / SwiftalMetalView:
 hostView.frameRatePolicy = .adaptive(maximum: 60, lowPower: 15) // or .capped(30), .onDemand
 ```
+
+### Particle flow and motion across launches
+
+Call `GPUMotionClock.usePersistentTimeline()` before creating hosts to include time spent asleep or away. Store the start time and effect parameters in your app, then pass the same start time back as `pulseStart` when restoring a scene.
+
+```swift
+let started = GPUMotionClock.now()
+Canvas(size: viewport) { _, out in
+    var flow = ParticleAttraction(center: Point2D(x: 120, y: 80),
+                                  protectedRadius: 14, strength: 1, pulseStart: started)
+    flow.vortex = .init(inclination: 1.04, roll: -0.24, turns: 1.36)
+    flow.focalDiameter = 24
+    flow.playback = .orbit(commit: nil, release: nil)
+    out.attractParticles(flow)
+}
+```
+
+The canvas sets the focus in its own coordinates. The Metal pass pulls fragments from the composited viewport. Set `commit` to the time of a user action to accelerate the pull, then set `release` to the time the next scene is ready to reveal it in a burst.
 
 ### Observing & Verifying Performance on macOS
 

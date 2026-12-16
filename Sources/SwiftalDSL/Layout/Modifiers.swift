@@ -31,6 +31,7 @@ enum ViewModifierKind: Sendable {
     // Emit-state effects.
     case opacity(Float)
     case clipped
+    case inert(Bool)
     case zIndex(Int32)
     case shadow(color: ColorRGBA, radius: Float, offset: Point2D)
     case gradient(LinearGradient)
@@ -47,6 +48,12 @@ extension SwiftalView {
     }
 
     // MARK: Layout
+
+    /// Keep painting this subtree, but remove its controls, accessibility
+    /// actions, editing portals and scrolling while a modal surface owns input.
+    public func inert(_ value: Bool = true) -> ModifiedContent<Self> {
+        modifier(.inert(value))
+    }
 
     public func padding(_ all: Float) -> ModifiedContent<Self> {
         modifier(.padding(EdgeInsets(all)))
@@ -308,6 +315,8 @@ extension ModifiedContent: ResolvableView {
             return EffectNode(id: id(.opacity), effect: .opacity(value), child: child)
         case .clipped:
             return EffectNode(id: id(.clip), effect: .clip, child: child)
+        case .inert(let value):
+            return value ? EffectNode(id: child.id, effect: .inert, child: child) : child
         case .zIndex(let value):
             return EffectNode(id: id(.zIndex), effect: .zIndex(value), child: child)
         case .shadow(let color, let radius, let offset):

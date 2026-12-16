@@ -1,10 +1,12 @@
-import AppKit
 import CoreGraphics
 import Foundation
 import Metal
 import SwiftalCore
 import SwiftalDSL
 import SwiftalMetal
+
+#if os(macOS)
+import AppKit
 
 /// Drop-in AppKit host view combining `SwiftalEngine` (background DSL/layout) and
 /// `SwiftalMetalView` (background Metal encoding + demand-driven 120 Hz `CADisplayLink`).
@@ -530,6 +532,13 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
     public required init?(coder: NSCoder) { nil }
 }
 
+private extension ColorRGBA {
+    var nsColor: NSColor {
+        NSColor(srgbRed: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: CGFloat(a))
+    }
+}
+#endif
+
 /// Point-in-time performance telemetry snapshot combining Swiftal's layout engine,
 /// Metal renderer counters, and macOS process CPU/instruction accounting.
 public struct SwiftalPerformanceSnapshot: Equatable, Sendable, Codable {
@@ -686,11 +695,5 @@ public enum SwiftalSnapshot {
                                                  cameras: cameras, spatialTransforms: spatialTransforms,
                                                  debugDepthViewports: debugDepthViewports)
         return (image, scene, renderer.metrics)
-    }
-}
-
-private extension ColorRGBA {
-    var nsColor: NSColor {
-        NSColor(srgbRed: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: CGFloat(a))
     }
 }

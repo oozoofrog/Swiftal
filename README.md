@@ -1,8 +1,29 @@
 # Swiftal
 
-**Metal-backed, background-thread declarative UI kit for macOS (Apple Silicon) with a SwiftUI-style DSL.**
+**Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
 
-[Swiftal 0.11 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+[Swiftal 0.12.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+
+## Install Swiftal 0.12.0
+
+Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.0+ and add this dependency to your package.
+
+```swift
+.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.12.0")
+```
+
+Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the Metal resource bundle with the app.
+
+| Platform | Host and input |
+| --- | --- |
+| macOS 14+ | AppKit `NSView` with mouse and keyboard input |
+| iOS and iPadOS 17+ | UIKit `UIView` with touch input |
+| tvOS 17+ | UIKit focus targets and remote selection |
+| visionOS 1+ | Indirect input in a 2D UIKit window |
+
+UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. AppKit menus and text editing, process metrics and experimental external window composition are macOS features. Ordinary Release builds exclude the private QuartzCore backend.
+
+Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.12.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.12.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
 
 ![Swiftal HUD rendered by SwiftalMetal](docs/swiftal-hud-preview.png)
 
@@ -133,7 +154,7 @@ GlassPanel(profile: .macOSRegular, appearance: .dark, cornerRadius: 24) {
 }
 ```
 
-Available profiles are `.macOSRegular`, `.macOSClear`, `.iOSRegular` and `.iOSClear`. Appearance defaults to `.light`. Set `glassProfile` and `glassAppearance` on a raw `.glassPanel` primitive for the same effect. A profile replaces the explicit blur and displacement values. Set `glassProfile` to `nil` to use them again. These profiles filter the current Swiftal scene on macOS. The desktop behind a window is outside that scene.
+Available profiles are `.macOSRegular`, `.macOSClear`, `.iOSRegular` and `.iOSClear`. Appearance defaults to `.light`. Set `glassProfile` and `glassAppearance` on a raw `.glassPanel` primitive for the same effect. A profile replaces the explicit blur and displacement values. Set `glassProfile` to `nil` to use them again. These profiles filter the current Swiftal scene. The desktop behind a window is outside that scene.
 
 [Compare light](docs/glass-profiles.png) · [Compare dark](docs/glass-profiles-dark.png) · [Measurements and limitations](docs/glass-optics.md)
 
@@ -150,7 +171,7 @@ HStack(spacing: 8) {
 }
 ```
 
-### Window glass
+### Window glass on macOS
 
 Run `swift run -c release SwiftalDemo --glass` for the shared texture demo. Drag the front window across the background window or drag the circles together. Both windows share one texture in a `SwiftalMetalContext`. **샘플 배경** toggles the rear window. **사진 열기…** loads a local image. **강도**, **굴절률** and **흐림** control strength, simulated index and blur in points.
 
@@ -182,6 +203,8 @@ Each active panel or group snapshots the full render target before drawing, so o
 ---
 
 ## Spatial 3D Metal Engine (v0.8)
+
+The following host methods and demo commands target macOS.
 
 Swiftal 0.8 adds a full 3D spatial rendering, depth-testing, and raycast interaction layer on top of the existing 2D SDF pipeline with **zero layout passes** during camera or layer animations and **zero bytes** retained after `releaseResources(.allRecreatable)`:
 
@@ -289,7 +312,7 @@ Canvas(size: viewport) { _, out in
 hostView.frameRatePolicy = .adaptive(maximum: 60, lowPower: 15) // or .capped(30), .onDemand
 ```
 
-### Observing & Verifying Performance
+### Observing & Verifying Performance on macOS
 
 Swiftal exposes built-in observability so you can verify zero-layout GPU rendering, text/glyph cache hit rates, and real process CPU/instruction cost without external profilers:
 
@@ -342,10 +365,10 @@ SwiftalView DSL (@Signal, @ViewBuilder, VStack/HStack/ZStack, ForEach, Shapes)
 
 ## Running Locally
 
-Requires macOS 14+ with Apple Silicon / Metal GPU and Swift 6.0+.
+The desktop demo, benchmark and desktop tests require macOS 14+, Apple Silicon and Swift 6.0+.
 
 ```bash
-# Run all 125 unit, layout, Metal GPU, 3D spatial, and end-to-end tests
+# Run unit, layout, Metal GPU, 3D spatial, and end-to-end tests
 swift test
 
 # Run the Release 10,000-node GPU benchmark

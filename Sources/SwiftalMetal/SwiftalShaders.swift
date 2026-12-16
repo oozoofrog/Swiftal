@@ -242,7 +242,14 @@ struct SwiftalShaders {
     init(device: MTLDevice) throws {
         let bundle = Self.locateResourceBundle()
         let library: MTLLibrary
-        if let url = bundle?.url(forResource: "SwiftalShaders", withExtension: "metallib") {
+        // The checked-in metallib targets macOS. Compile the same source with
+        // the destination's Metal compiler on UIKit devices and simulators.
+        #if os(macOS)
+        let binary = bundle?.url(forResource: "SwiftalShaders", withExtension: "metallib")
+        #else
+        let binary: URL? = nil
+        #endif
+        if let url = binary {
             library = try device.makeLibrary(URL: url)
             usedPrecompiledLibrary = true
         } else if let url = bundle?.url(forResource: "SwiftalShaders", withExtension: "metal") {

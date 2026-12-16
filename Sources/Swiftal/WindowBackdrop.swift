@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import SwiftalDSL
 
@@ -15,3 +16,4 @@ extension WindowBackdrop {
                                          width: Float(image.width), height: Float(image.height)))
     }
 }
+#endif

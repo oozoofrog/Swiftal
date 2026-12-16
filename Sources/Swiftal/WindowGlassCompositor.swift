@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import QuartzCore
 import SwiftalCore
@@ -110,3 +111,4 @@ public final class WindowGlassCompositor {
     }
     #endif
 }
+#endif

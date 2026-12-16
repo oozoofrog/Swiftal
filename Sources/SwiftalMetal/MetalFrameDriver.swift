@@ -1,9 +1,13 @@
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import QuartzCore
 import SwiftalCore
 import os
 
-/// AppKit creates the display link. After start, only its worker run loop
+/// The host creates the display link. After start, only its worker run loop
 /// touches the link. The layer is used solely for background drawable acquisition.
 final class MetalFrameDriver: NSObject, @unchecked Sendable {
     struct Policy: Sendable {
@@ -28,11 +32,15 @@ final class MetalFrameDriver: NSObject, @unchecked Sendable {
     private var currentFPS = 0
 
     @MainActor
-    init(view: NSView, renderer: MetalBackgroundRenderer, layer: CAMetalLayer) {
+    init(view: SwiftalMetalView, renderer: MetalBackgroundRenderer, layer: CAMetalLayer) {
         self.renderer = renderer
         self.layer = layer
         super.init()
+        #if os(macOS)
         link = view.displayLink(target: self, selector: #selector(tick(_:)))
+        #else
+        link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        #endif
         renderer.onDemand { [weak self] in self?.wake() }
         let thread = Thread { [self] in run() }
         thread.name = "swiftal.metal.vsync"

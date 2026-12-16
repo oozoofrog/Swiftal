@@ -26,6 +26,7 @@ public enum SwiftalProcessProbe {
     }()
 
     public static func sample(pid: pid_t = getpid()) -> SwiftalProcessMetrics? {
+        #if os(macOS)
         var usage = rusage_info_v4()
         let rc = withUnsafeMutablePointer(to: &usage) { ptr in
             ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
@@ -42,6 +43,10 @@ public enum SwiftalProcessProbe {
             idleWakeups: usage.ri_pkg_idle_wkups,
             physicalFootprintBytes: usage.ri_phys_footprint
         )
+        #else
+        // The public UIKit SDKs do not export proc_pid_rusage.
+        return nil
+        #endif
     }
 }
 

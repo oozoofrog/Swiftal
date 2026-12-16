@@ -1008,9 +1008,11 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             stats.drawCallCount += 1
         }
         if let drawable {
+            #if !targetEnvironment(simulator)
             drawable.addPresentedHandler { [weak self] presented in
                 self?.presented(at: presented.presentedTime)
             }
+            #endif
             command.present(drawable)
         }
         let uploaded = frame.sparkSlots.isEmpty ? 0 : frame.spark.uploadBytes

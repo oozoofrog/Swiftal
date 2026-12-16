@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import QuartzCore
 import SwiftalCore
@@ -469,3 +470,4 @@ private final class PanelElement: NSAccessibilityElement {
     override func accessibilityPerformIncrement() -> Bool { adjust(1) }
     override func accessibilityPerformDecrement() -> Bool { adjust(-1) }
 }
+#endif

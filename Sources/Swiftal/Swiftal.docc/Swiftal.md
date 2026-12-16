@@ -1,14 +1,59 @@
 # ``Swiftal``
 
-Build a macOS window with declarative controls, live GPU data and Metal glass effects.
+Build a Metal scene with declarative controls, live GPU data and glass effects.
 
-## Install Swiftal 0.11
+## Install Swiftal 0.12.0
 
-Use a Metal-capable Mac running macOS 14 or later with Swift 6.0 or later. In Xcode, add
-`https://github.com/oozoofrog/Swiftal.git` as a package dependency and link the
-`Swiftal` product. Keep the SwiftPM resource bundle with the executable. It contains
-the compiled Metal library and shader source. Handle initialization errors such as
-`MetalRenderError.noDevice` by presenting an AppKit alternative.
+Use Swift 6.0+ and Metal on macOS 14+, iOS or iPadOS 17+, tvOS 17+ or visionOS 1+.
+Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.12.0`
+and link the `Swiftal` library. For a SwiftPM manifest, use
+`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.12.0")`
+and add `.product(name: "Swiftal", package: "Swiftal")` to your app target.
+
+Include the SwiftPM resource bundle. macOS uses the precompiled Metal library
+when present. UIKit builds compile the bundled shader source for the current GPU.
+Handle initialization failures such as `MetalRenderError.noDevice` with a native error view.
+
+## Embed a 2D UIKit host
+
+Create `SwiftalHostView` on the main actor. Return it from a SwiftUI
+`UIViewRepresentable` or install it as a view controller's view.
+UIKit supplies the bounds and display scale.
+
+```swift
+import UIKit
+import Swiftal
+
+@MainActor
+func installPanel(in controller: UIViewController) throws {
+    let count = Signal(0)
+    let increment: @Sendable () -> Void = { count.update { $0 += 1 } }
+    controller.view = try SwiftalHostView {
+        VStack {
+            Text("Count \(count.value)")
+            Button("Increment", action: increment)
+                .focusable(id: "increment", action: increment)
+                .accessibility(identifier: "increment", label: "Increment")
+        }
+    }
+}
+```
+
+Use stable focus IDs and labeled actions. iPhone and iPad use touch.
+Apple TV uses remote focus and Select. Apple Vision Pro uses indirect input in a
+2D window. Immersive spaces are outside the scope of this host.
+The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.12.0/Samples/Orbit/README.md)
+is a standalone SwiftPM client in the source release. From `Samples/Orbit`,
+run `./verify.sh ios "$UDID"` for a booted iPhone or iPad simulator.
+Replace `ios` with `tvos` or `visionos` and use the matching simulator ID.
+
+AppKit menus, native text editing bridges, external window composition and
+process measurements are macOS-specific. `SwiftalProcessProbe.sample()` returns
+nil on UIKit platforms. Simulator builds omit drawable presentation timing.
+Use `host.engine` for scene state and `host.metalView.renderer` for renderer
+metrics. The UIKit view pauses drawing when its scene deactivates.
+
+## Set up a standalone macOS executable
 
 For a standalone example, create an empty directory containing this `Package.swift`.
 The exact version keeps the examples reproducible.
@@ -21,7 +66,7 @@ let package = Package(
     name: "Lens",
     platforms: [.macOS(.v14)],
     dependencies: [
-        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.11.0")
+        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.12.0")
     ],
     targets: [
         .executableTarget(name: "Lens", dependencies: [
@@ -31,7 +76,7 @@ let package = Package(
 )
 ```
 
-## Open a transparent window
+## Open a transparent macOS window
 
 Save this as `Sources/Lens/main.swift` and run `swift run -c release Lens`.
 Click the button to change the label. The cyan stripe gives the lens something
@@ -96,19 +141,19 @@ individual products, import each module whose types you use.
 
 | Product | Main entry points | Responsibility |
 | --- | --- | --- |
-| Swiftal | `SwiftalHostView`, `SwiftalSnapshot`, `WindowGlassCompositor` | Connect AppKit to layout and rendering, or render a snapshot. |
+| Swiftal | `SwiftalHostView`, `SwiftalSnapshot`, `WindowGlassCompositor` | Connect AppKit or UIKit to layout and rendering, or render a snapshot. |
 | SwiftalCore | `Point2D`, `Size2D`, `Rect2D`, `ColorRGBA`, `RenderPrimitive`, `RenderScene`, `GPURingStream` | Describe geometry, paint, text, interaction regions and sample data. |
 | SwiftalDSL | `SwiftalView`, `ViewBuilder`, `Signal`, `SwiftalEngine`, `Canvas`, `PrimitiveEmitter`, `WindowGlass`, `WindowBackdrop` | Build and lay out a tree or emit primitives directly. |
 | SwiftalMetal | `SwiftalMetalContext`, `SwiftalTextureRegistry`, `MetalBackgroundRenderer`, `SwiftalMetalView` | Share GPU resources, present scenes or render into images. |
 
-The repository also includes two executables. From a checkout, run
+The repository also includes two macOS executables. From the source directory, run
 `swift run -c release SwiftalDemo --glass` for the two-window demo or
 `swift run -c release SwiftalBench` for benchmarks.
 
 ## Layout, state and input
 
 Create `SwiftalHostView(root:clearColor:context:)` on the main actor. Pass a shared
-context when using textures across hosts. The initializer without a context also
+context when using textures across hosts. On macOS the initializer without a context also
 accepts a Metal device. Use `host.engine` to inspect `latestScene` and
 `layoutPassCount`. Use `host.metalView.renderer` for renderer-specific operations.
 
@@ -122,7 +167,7 @@ accepts a Metal device. Use `host.engine` to inspect `latestScene` and
 - For fast samples, keep a `GPURingStream(capacity:minValue:maxValue:)` in the model,
   bind it to `Sparkline(stream:)` and call `push(_:)`. Reading samples into the view
   tree on every tick defeats the stream's layout savings.
-- Address a scroll region with `host.setScrollOffset(_:forRegion:)` or a transform
+- On macOS, address a scroll region with `host.setScrollOffset(_:forRegion:)` or a transform
   group with `host.setTransform(id:offset:scale:)`. For a `Viewport3D` containing
   `Surface3D` layers, use `setCamera3D(_:forViewport:)` and `setSpatialTransform(_:forLayer:)`.
   Keep IDs stable across rebuilds.
@@ -143,7 +188,7 @@ any emitted backdrop image. Blur is clamped to 0–64 pt. The simulated
 `refractiveIndex` ranges from 1 to 2.5. At 1 there is no displacement, at 1.5
 `displacementScale` is 1. Blur, tint and highlights are independent of that setting.
 
-### Align two windows
+### Align two macOS windows
 
 Use the same `SwiftalMetalContext` for both renderers. Register the image once
 with `try context.textures.register(image, for: key)` and stretch it across the
@@ -172,9 +217,9 @@ The initializer returns nil for detached views, a hidden or minimized source win
 a hidden source view or no overlap. Partial overlap clips the image.
 For a known placement, `WindowBackdrop(key:frame:)` takes the entire source
 rectangle in receiver points, including negative origins. It does not copy pixels.
-For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.11.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
+For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.12.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
 
-### Experimental WindowServer composition
+### Experimental macOS WindowServer composition
 
 External refraction uses **private QuartzCore APIs** on compatible macOS 26+
 systems. The implementation compiles only with `DEBUG` or
@@ -219,17 +264,17 @@ print(image.width, image.height)
 For a DSL root, `SwiftalSnapshot.render(root:viewport:scale:)` returns an image,
 scene and metrics. For live manual drawing, create `SwiftalMetalView(frame:renderer:)`,
 rebuild the scene using the size and scale from `onViewportChange` and call
-`submit(scene:)`. Use `renderOffscreen` for synchronous readback outside the live frame loop.
+`renderer.submit(scene:)`. Use `renderOffscreen` for synchronous readback outside the live frame loop.
 
 ## Accessibility and lifetime
 
-- The example checks display settings at launch. For a live app observe
+- The macOS example checks display settings at launch. For a live app observe
   `NSWorkspace.accessibilityDisplayOptionsDidChangeNotification` via the workspace
   notification center and update a signal. When Reduce Transparency or Increase
   Contrast is on, use opaque high-contrast fills and disable the compositor. Its
   update skips those settings, but the Metal lens needs your explicit fallback.
   Respect Reduce Motion by avoiding transitions and suspending decorative animation.
-- Provide keyboard actions with `.focusable(id:action:)` and enable
+- On macOS, provide keyboard actions with `.focusable(id:action:)` and enable
   `allowsKeyboardFocus`. Add `.accessibility(label:role:pressAction:)` to custom
   controls. A painted glyph alone has no action or spoken label. Test with VoiceOver.
 - Retain the window and model. Capture owners weakly in stored callbacks. Stop
@@ -238,7 +283,7 @@ rebuild the scene using the size and scale from `onViewportChange` and call
 - Set `host.animationSuspended` when hidden and resume on return. After hiding,
   `await host.releaseResources(.transient)` frees frame buffers. Use
   `.allRecreatable` to also purge unused context resources. A later submission
-  can rebuild from the retained scene. Inspect `resourceSnapshot()` and `frameTimingSnapshot()`.
+  can rebuild from the retained scene. Inspect `host.metalView.renderer.resourceSnapshot()` and `host.metalView.renderer.frameTimingSnapshot()`.
 - A context shares its texture registry. Older revisions are ignored. Remove
   a key with `context.textures.remove(key)` only after the last consumer finishes.
   Removal affects all revisions of that name.

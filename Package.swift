@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "Swiftal",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v14), .iOS(.v17), .tvOS(.v17), .visionOS(.v1)
     ],
     products: [
         .library(name: "Swiftal", targets: ["Swiftal"]),
@@ -18,7 +18,7 @@ let package = Package(
         .target(
             name: "SwiftalCore",
             linkerSettings: [
-                .linkedFramework("AppKit"),
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
                 .linkedFramework("CoreText"),
                 .linkedFramework("CoreGraphics")
             ]
@@ -38,7 +38,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
-                .linkedFramework("AppKit"),
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
                 .linkedFramework("CoreText"),
                 .linkedFramework("CoreGraphics")
             ]
@@ -47,7 +47,7 @@ let package = Package(
             name: "Swiftal",
             dependencies: ["SwiftalCore", "SwiftalDSL", "SwiftalMetal"],
             linkerSettings: [
-                .linkedFramework("AppKit"),
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
                 .linkedFramework("Metal")
             ]
         ),
@@ -55,7 +55,7 @@ let package = Package(
             name: "SwiftalDemo",
             dependencies: ["Swiftal"],
             linkerSettings: [
-                .linkedFramework("AppKit"),
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
                 .linkedFramework("Metal")
             ]
         ),

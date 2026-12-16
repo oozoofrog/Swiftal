@@ -267,6 +267,39 @@ public struct ParticleAttraction: Equatable, Sendable {
             self.turns = turns
         }
     }
+    /// Two model-space positions relative to the focus. Positive Z points toward the camera.
+    @frozen public struct BurstPoint: Equatable, Sendable {
+        package let start, end, tint: SIMD4<Float>
+
+        public init(from: SIMD3<Float>, to: SIMD3<Float>, diameter: Float, color: ColorRGBA) {
+            start = SIMD4(from, diameter)
+            end = SIMD4(to, 0)
+            tint = SIMD4(color.r, color.g, color.b, color.a)
+        }
+    }
+
+    /// The emitters move to their final vertices before breaking apart. The remaining
+    /// points animate with them but never appear in the restored scene texture.
+    public struct BurstSource: Equatable, Sendable {
+        package let points: [BurstPoint]
+        package let emitterCount: Int
+        package private(set) var scale: Float
+
+        /// Reuse the immutable samples across viewport sizes.
+        public func scaled(by factor: Float) -> Self {
+            var copy = self
+            copy.scale *= factor
+            return copy
+        }
+
+        public init(emitters: [BurstPoint], surrounding: [BurstPoint], scale: Float = 1) {
+            self.points = emitters + surrounding
+            self.emitterCount = emitters.count
+            self.scale = scale
+        }
+    }
+
+    public var burstSource: BurstSource?
     public var vortex: Vortex?
     public static let absorptionDuration = 22.0
     public static let compressionDuration = 1.8

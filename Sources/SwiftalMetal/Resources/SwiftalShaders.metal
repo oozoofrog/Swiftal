@@ -378,14 +378,62 @@ struct ParticleVertex {
     float3 glow;
 };
 
-// Each chip leaves the same point, then settles exactly on the new frame's
-// texture coordinates. The raster uses the identical landing time.
+// Travel times are shared by the moving chips and the live destination raster.
+// Correlated delays fracture the surface into clumps instead of a circular wipe.
 float arrival(float2 cell, constant ParticleControls &flow) {
     float2 d = (cell+.5f)*flow.grid.x-flow.field.xy;
     float reach = saturate(length(d)/(flow.limits.z+flow.field.z));
-    float jitter = crtHash(cell+73.f);
-    float lag = jitter*.26f + .15f*crtHash(floor(cell/4.f));
-    return (flow.orbit.z - lag)/(.85f + 1.52f*sqrt(reach) + .37f*jitter);
+    float2 patch = floor((cell+2.3f*sin(.19f*cell.yx))/float2(8,6));
+    float seam = crtHash(patch+51.f);
+    float grain = crtHash(cell+73.f);
+    float2 n = d/max(1.f,length(d));
+    float plume = .5f+.28f*sin(6.f*n.x+3.8f*n.y+2.f*reach)+.21f*sin(12.f*n.y-3.f*n.x);
+    float lag = .21f*seam*seam + .12f*grain + .15f*plume;
+    float duration = .56f + 1.20f*sqrt(reach) + .60f*plume + .36f*seam + .32f*grain;
+    return (flow.orbit.z-lag)/min(duration,3.12f-lag);
+}
+
+struct BurstPoint {
+    float4 start, end, tint;
+};
+
+float2 projectBurst(float3 p, float scale) {
+    return p.xy * (scale / max(.42f,1.f-p.z/158.f));
+}
+
+// Skin and emitters share the same camera. Only the leading points emit
+// screen cells, so none of the preparatory artwork enters the new texture.
+float2 launchPoint(uint i, BurstPoint point, constant ParticleControls &flow,
+                   constant Uniforms &u, thread ParticleVertex &v) {
+    float e = flow.orbit.z;
+    bool emitter = i < uint(flow.lens.x);
+    float seed = crtHash(float2(i,15.f));
+    float jitter = crtHash(float2(i,182.f));
+    float delay = emitter ? .0f : .07f*seed;
+    float reach = smoothstep(-1.04f+delay,-.16f+delay,e);
+    float growth = smoothstep(-.75f,-.11f,e);
+    float3 p = mix(point.start.xyz,point.end.xyz,emitter ? growth : reach);
+    if (emitter) {
+        float angle = min(0.f,e)*1.64f;
+        p.xz = float2(cos(angle)*p.x+sin(angle)*p.z,cos(angle)*p.z-sin(angle)*p.x);
+    }
+    float scale = flow.lens.y;
+    float2 pos = projectBurst(p,scale);
+    float life = emitter ? .28f+.47f*jitter : .24f+.48f*seed;
+    float age = saturate((e+(emitter ? -.028f*seed : .045f*(seed-.5f)+.025f))/life);
+    float arc = 6.2831853f * jitter + age*(seed-.5f);
+    float2 scatter = float2(cos(arc),sin(arc));
+    float2 kick = pos + (emitter ? 34.f : 14.f)*scale*scatter;
+    pos += kick * (1-sq(1-age)) * (emitter ? 1.1f+3.4f*seed : .22f+.58f*jitter);
+    float appear = smoothstep(-1.08f+.16f*seed,-.57f,e);
+    float light = emitter ? .96f : .87f+.13f*sin(8.f*e+6.28f*seed);
+    v.weight = point.tint.w*light*appear*(1-smoothstep(.02f,1.f,age));
+    v.glow = mix(point.tint.rgb,float3(.94f,1,1),emitter ? .46f*growth : .10f*age);
+    v.age = 1;
+    v.texelSpan = -1;
+    float depth = scale / max(.42f,1.f-p.z/158.f);
+    v.size = clamp(point.start.w*depth*(emitter ? .78f+.96f*growth : 1.f)*(1-.53f*age)/u.pixel,1.f,42.f);
+    return flow.field.xy+pos;
 }
 
 float3 orbitPosition(float2 cell, float turns) {
@@ -454,6 +502,7 @@ Infall infall(float2 d, float2 cell, float t, float4 disk, float2 room) {
 }
 
 vertex ParticleVertex particleVertex(uint id [[vertex_id]],
+                                      const device BurstPoint *points [[buffer(0)]],
                                       constant ParticleControls &flow [[buffer(1)]],
                                       constant Uniforms &u [[buffer(2)]]) {
     uint cols = uint(flow.grid.y);
@@ -463,24 +512,50 @@ vertex ParticleVertex particleVertex(uint id [[vertex_id]],
     bool outward = flow.orbit.x < 0;
     float pitch = flow.grid.x/u.pixel;
     float2 pos;
-    if (outward) {
+    if (outward && flow.lens.x > 0 && id >= uint(flow.lens.w)) {
+        uint index = id - uint(flow.lens.w);
+        pos = launchPoint(index,points[index],flow,u,v);
+        if (v.weight < .003f) return v;
+    } else if (outward) {
+        if (flow.orbit.z <= 0) return v;
         float t = arrival(cell,flow);
         if (t <= 0 || t >= 1) return v;
         float2 target = (cell+.5f)*flow.grid.x;
         float2 d = target-flow.field.xy;
-        float r = crtHash(cell+103.f);
-        float energy = (1-t)*(1-t);
-        float twist = (r-.5f)*1.3f*energy;
-        float2 normal = float2(-d.y,d.x);
-        pos = flow.field.xy+(d+twist*normal)*(1-energy*(1-t));
-        pos += d * sin(t*3.14159f)*(.24f*r);
+        float r = crtHash(cell+103.f), h = crtHash(cell+515.f);
+        float2 source = 0;
+        if (flow.lens.x > 0) {
+            uint i = min(uint(flow.lens.x)-1,uint(crtHash(cell+787.f)*flow.lens.x));
+            source = projectBurst(points[i].end.xyz,flow.lens.y);
+        }
+        // Nearby fragments share a pressure jet. A small fast population
+        // overtakes the slower sheets, then drifts back into registration.
+        float2 n = d/max(length(d),1.f);
+        float2 tangent = float2(-n.y,n.x);
+        float theta = atan2(n.y,n.x);
+        float branch = 5.f*theta+1.14f*sin(2.f*theta+.3f)+.6f*sin(8.f*t);
+        float curl = -.32f*sin(branch)-.098f*sin(12.f*theta+2.1f);
+        float clump = crtHash(floor(cell/6.f)+19.f);
+        float jet = .5f+.5f*cos(branch+.36f*clump);
+        float hot = smoothstep(.81f,.99f,h);
+        float launch = 1-pow(1-t,2.2f+.8f*clump+1.7f*jet+3.f*hot);
+        float settle = smoothstep(.42f,1.f,t);
+        float impulse = launch*(1-settle)*(1-t);
+        float lateral = curl+.11f*(clump-.5f)+.15f*(r-.5f)+.073f*sin(9.f*t+6.28f*clump);
+        float speed = .92f*jet+.45f*(h-.54f)+.72f*hot-.51f;
+        float reach = length(d);
+        float z = (2*r-1)*impulse;
+        float2 path = mix(source,d,launch)+(speed*d+lateral*tangent*(reach+36.f))*impulse;
+        pos = flow.field.xy+mix(path/(1-.38f*z),d,settle);
         v.source = target/u.viewport;
         v.texelSpan = pitch;
-        v.age = 1-smoothstep(.53f,.98f,t);
-        v.size = mix(pitch,max(1.2f,pitch*.64f),v.age);
-        v.squeeze = normal/max(1.f,length(d)) * (1.1f*v.age);
-        v.glow = mix(float3(.13f,.85f,1),float3(1,.10f,.26f),step(.76f,r))*energy;
-        v.weight = (1-smoothstep(.83f,1.f,t))*mix(.38f,1.f,smoothstep(.1f,.8f,t));
+        v.age = 1-smoothstep(.47f,.94f,t);
+        float magnify = (.31f+.62f*r+.56f*hot)/(1-.76f*z);
+        v.size = mix(pitch,max(1.1f,pitch*magnify),v.age);
+        v.squeeze = tangent*(.24f+1.2f*hot+.39f*jet)*v.age;
+        float heat = (1-smoothstep(.02f,.68f,t))*(.08f+.69f*hot+.28f*r+.25f*jet*jet);
+        v.glow = mix(float3(.07f,.76f,1),float3(1,.06f,.23f),step(.79f,clump))*heat;
+        v.weight = (1-smoothstep(.87f,1.f,t))*mix(.28f+.47f*hot,1.f,smoothstep(.1f,.76f,t));
     } else {
         float seed = crtHash(cell+183.f);
         float population = max(1.f,flow.grid.y*ceil(u.viewport.y/flow.grid.x));
@@ -563,6 +638,10 @@ fragment float4 particleInk(ParticleVertex v [[stage_in]], float2 at [[point_coo
     q += v.squeeze * dot(q,v.squeeze);
     if (any(abs(q)>.5f)) return 0;
     float2 uv = v.source + q * v.texelSpan * texel;
+    if (v.texelSpan < 0) {
+        float envelope = 1-smoothstep(.18f,.5f,length(q));
+        return float4(v.glow,1) * (envelope*v.weight);
+    }
     float4 ink = scene.sample(s,uv);
     ink = max(ink,float4(v.glow,max3(v.glow.r,v.glow.g,v.glow.b)));
     float roundness = smoothstep(.04f,.52f,v.age);
@@ -620,11 +699,19 @@ fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene
         coverage *= 1-smoothstep(.35f+.48f*grain,1.f,spread);
     } else if (flow.orbit.x < 0) {
         float e = flow.orbit.z;
-        if (e < 0) return 0;
+        if (e < 0) {
+            if (flow.lens.x <= 0) return 0;
+            float heat = smoothstep(-.69f,.0f,e);
+            float glow = heat*(.12f*exp(-sq(length(ray)/(flow.lens.y*13.f)))
+                             +.34f*exp(-sq(length(ray)/(flow.lens.y*3.9f))));
+            return float4(.12f,.85f,1,1)*glow;
+        }
         float r = length(ray);
         float spark = exp(-r/(9.f+165.f*e))*exp(-e*5.f);
-        float shock = exp(-sq((r-480.f*e)/(3.f+23.f*e)))*exp(-e*3.f);
-        float flash = saturate(1.8f*spark+.45f*shock);
+        float2 n = ray/max(1.f,r);
+        float fracture = sin(4.f*n.x+7.f*n.y)+.49f*sin(14.f*n.x-6.f*n.y);
+        float shock = exp(-sq((r-(430.f+81.f*fracture)*e)/(3.f+29.f*e)))*exp(-e*4.5f);
+        float flash = saturate(1.8f*spark+.32f*shock*smoothstep(-.8f,.65f,fracture));
         light = float4(mix(float3(.19f,.88f,1),float3(1),spark)*flash,flash);
         coverage *= smoothstep(.79f,1.f,arrival(floor(uv*u.viewport/flow.grid.x),flow));
         if (coverage == 0) return light;

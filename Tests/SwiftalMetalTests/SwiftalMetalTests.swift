@@ -194,6 +194,56 @@ struct SwiftalMetalTests {
         #expect(far > 0 && near > 2 * far)
     }
 
+    @Test func burstEmitterMovesBeforeReleaseWithoutLeavingInkInThePanel() async throws {
+        let renderer = try MetalBackgroundRenderer()
+        var scene = RenderScene(viewport: .init(width: 200, height: 200), scale: 2,
+                                clearColor: .clear, primitives: [])
+        var flow = ParticleAttraction(center: .init(x: 100, y: 100), protectedRadius: 1, strength: 1, pulseStart: 256)
+        flow.playback = .burst
+        let point = ParticleAttraction.BurstPoint(from: [0, 4, 0], to: [0, 30, 0], diameter: 4, color: .cyan)
+        flow.burstSource = .init(emitters: [point], surrounding: [])
+        scene.particleAttraction = flow
+        func frame(_ offset: Double) throws -> Pixels {
+            Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 256 + offset))
+        }
+        #expect(try frame(-1.5).ink(0..<400, 0..<400) == 0)
+        #expect(try frame(-0.64).lit(190..<210, 204..<228) > 0)
+        #expect(try frame(-0.05).lit(190..<210, 254..<266) > 0)
+        #expect(try frame(3.16).ink(0..<400, 0..<400) == 0)
+        await renderer.releaseResources(.allRecreatable)
+        #expect(renderer.resourceSnapshot().geometryBufferBytes == 0)
+    }
+
+    @Test func burstHasDirectionalPlumesAndLandsBeforeTheCutoff() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let panel = RenderScene(viewport: .init(width: 360, height: 360), scale: 2, clearColor: .clear, primitives: [
+            RenderPrimitive(frame: .init(x: 0, y: 0, width: 360, height: 360), kind: .roundedRect,
+                            fill: ColorRGBA(hex: 0x426482), borderColor: .cyan, borderWidth: 2)
+        ])
+        var scene = panel
+        var flow = ParticleAttraction(center: .init(x: 180, y: 180), protectedRadius: 1, strength: 1, pulseStart: 4)
+        flow.playback = .burst
+        scene.particleAttraction = flow
+        let shot = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 4.4))
+        // On a uniform square, a circular wave would put nearly equal energy in each sector.
+        var sectors = [Double](repeating: 0, count: 24)
+        for y in 100..<620 {
+            for x in 100..<620 {
+                let dx = Double(x) - 359.5, dy = Double(y) - 359.5
+                guard (112...251).contains(hypot(dx,dy)) else { continue }
+                let angle = atan2(dy,dx) / (2 * Double.pi) + 0.5
+                sectors[Int(angle * 24)] += Double(shot.rgba(x,y) & 255)
+            }
+        }
+        let mean = sectors.reduce(0, +) / 24
+        let variation = sqrt(sectors.reduce(0) { $0 + pow($1 / max(1, mean) - 1, 2) } / 24)
+        #expect(mean > 0)
+        #expect(variation > 0.23)
+        let landed = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 7.15))
+        let target = Pixels(try renderer.renderOffscreen(scene: panel))
+        #expect(CFEqual(landed.data, target.data))
+    }
+
     @Test func orbitRetainsMotionAndTheBurstLandsOnTheReceivingScene() throws {
         let renderer = try MetalBackgroundRenderer()
         let target = RenderScene(viewport: .init(width: 200, height: 200), scale: 2, clearColor: .clear,

@@ -163,6 +163,7 @@ final class FrameBuffers {
         meshDraws = []
     }
 
+    private(set) var burstPoints: MTLBuffer?
     private(set) var shapes = DynamicBuffer()
     private(set) var images = DynamicBuffer()
     private(set) var glyphs = DynamicBuffer()
@@ -187,6 +188,9 @@ final class FrameBuffers {
         }
         if counted.insert(ObjectIdentifier(glyphs)).inserted {
             total.glyphBufferBytes += glyphs.storage?.length ?? 0
+        }
+        if let burstPoints, counted.insert(ObjectIdentifier(burstPoints)).inserted {
+            total.geometryBufferBytes += burstPoints.length
         }
         total.geometryBufferBytes += spaces.storage?.length ?? 0
         total.streamBufferBytes += spark.bufferBytes
@@ -238,6 +242,7 @@ final class FrameBuffers {
         if let serial, let peer, peer !== self, peer.serial == serial {
             let sharedPage = peer.page
             if peer.glyphCount == 0 || sharedPage != nil {
+                burstPoints = peer.burstPoints
                 shapes = peer.shapes
                 images = peer.images
                 glyphs = peer.glyphs
@@ -265,6 +270,11 @@ final class FrameBuffers {
                 self.serial = serial
                 return (false, sharedPage)
             }
+        }
+        burstPoints = nil
+        if let flow = scene.particleAttraction, flow.playback == .burst,
+           let source = flow.burstSource, source.emitterCount > 0, source.scale.isFinite, source.scale > 0 {
+            burstPoints = try DynamicBuffer().upload(source.points, device: device)
         }
         let signpost = SwiftalSignpost.begin("Prepare")
         defer { SwiftalSignpost.end("Prepare", signpost) }

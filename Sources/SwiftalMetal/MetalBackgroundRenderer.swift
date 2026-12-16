@@ -698,7 +698,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     }
 
     // Shares the scene and the last render pass with glass / CRT. One point
-    // per source cell, with no particle buffer, history texture or readback.
+    // per source cell. Only the optional launch geometry needs a vertex buffer.
     private struct ParticleControls {
         static let duration = ParticleAttraction.absorptionDuration
         static func isMoving(_ flow: ParticleAttraction?, at time: Double) -> Bool {
@@ -721,7 +721,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var segment = SIMD4<Float>.zero
         var disk = SIMD4<Float>.zero    // projected major axis, inclination, angular sweep
         var orbit = SIMD4<Float>.zero   // zoom (-1 for burst), turns, seconds from release, orbit radius
-        var lens = SIMD4<Float>.zero    // focus diameter, local zoom, exposure, reserved
+        var lens = SIMD4<Float>.zero    // orbit lens, or emitter count, model scale, reserved, grid count
 
         init(_ scene: RenderScene, _ spaces: [SpaceTransform], _ effect: CRTScreenEffect,
              presentation: Presentation, at time: Double, active: Bool) {
@@ -774,7 +774,11 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             case .burst:
                 let delta = time - (flow.pulseStart ?? 0)
                 if delta >= ParticleAttraction.burstDuration { field.w = 0; return }
-                orbit = SIMD4(-1, 0, Float(max(-1, delta)), 0)
+                orbit = SIMD4(-1, 0, Float(max(-2, delta)), 0)
+                if let source = flow.burstSource, source.emitterCount > 0, source.scale.isFinite, source.scale > 0 {
+                    lens = SIMD4(Float(source.emitterCount), source.scale * space.scale, 0,
+                                 ceil(size.width / step) * ceil(size.height / step))
+                }
             default: break
             }
             limits.w = size.height
@@ -1117,9 +1121,17 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             if let attractionPipeline {
                 let count = Int(particles.grid.y) * Int(ceil(scene.viewport.height / particles.grid.x))
                 post.setRenderPipelineState(attractionPipeline)
+                var vertices = count
+                if particles.orbit.x < 0, let buffer = frame.burstPoints {
+                    post.setVertexBuffer(buffer, offset: 0, index: 0)
+                    if particles.orbit.z < 1 { vertices += scene.particleAttraction?.burstSource?.points.count ?? 0 }
+                } else {
+                    // Bind an unused slot for fields with no source geometry.
+                    post.setVertexBytes(&particles, length: MemoryLayout<ParticleControls>.stride, index: 0)
+                }
                 post.setVertexBytes(&particles, length: MemoryLayout<ParticleControls>.stride, index: 1)
                 post.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
-                post.drawPrimitives(type: .point, vertexStart: 0, vertexCount: count)
+                post.drawPrimitives(type: .point, vertexStart: 0, vertexCount: vertices)
                 stats.drawCallCount += 1
             }
             post.endEncoding()

@@ -2,6 +2,9 @@
 
 Build a Metal scene with declarative controls, live GPU data and glass effects.
 
+The [Swiftal 1.0 roadmap](https://github.com/oozoofrog/Swiftal/blob/main/ROADMAP.md)
+describes the planned SwiftUI integration and source compatibility guarantees.
+
 ## Install Swiftal 0.20.0
 
 Use Swift 6.0+ and Metal on macOS 14+, iOS or iPadOS 17+, tvOS 17+ or visionOS 1+.

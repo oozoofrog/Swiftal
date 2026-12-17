@@ -4,6 +4,10 @@
 
 [Swiftal 0.20.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
+**[Road to Swiftal 1.0](ROADMAP.md)** · Our goal is to let teams ship a real-time screen
+in an existing SwiftUI, AppKit or UIKit app and keep that screen's source compatible
+throughout 1.x. The roadmap defines the planned API guarantees and the checks for release.
+
 ## Install Swiftal 0.20.0
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.0+ and add this dependency to your package.

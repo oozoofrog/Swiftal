@@ -12,6 +12,7 @@ import Swiftal
     #if os(macOS)
     public typealias RootView = NSView
     public typealias Controller = NSViewController
+    private var selectionIsVisible: (@MainActor () -> Bool)?
     #else
     public typealias RootView = UIView
     public typealias Controller = UIViewController
@@ -40,6 +41,17 @@ import Swiftal
     public init() { link = PreviewLiveLink() }
     init(loopbackOnly: Bool) { link = PreviewLiveLink(loopbackOnly: loopbackOnly) }
 
+    #if os(macOS)
+    convenience init(loopbackOnly: Bool, selectionIsVisible: @escaping @MainActor () -> Bool) {
+        self.init(loopbackOnly: loopbackOnly)
+        self.selectionIsVisible = selectionIsVisible
+    }
+    #endif
+
+    static func isAvailable(_ host: SwiftalHostView) -> Bool {
+        !host.subviews.contains(where: { $0 is HostLease })
+    }
+
     public func share(root: RootView, onReady: @escaping PreviewLiveLink.Ready,
                       onConnect: @escaping PreviewLiveLink.Connected) async throws {
         guard !active else { throw PreviewLiveLink.Failure.busy }
@@ -54,7 +66,7 @@ import Swiftal
         }
         let hosts = find(root)
         guard hosts.count == 1, let host = hosts.first, host.window != nil, !host.bounds.isEmpty,
-              !host.subviews.contains(where: { $0 is HostLease }) else { throw Failure.selectOneView }
+              Self.isAvailable(host) else { throw Failure.selectOneView }
         active = true
         failure = nil
         let id = UUID()
@@ -76,7 +88,7 @@ import Swiftal
                 let encoded = LiveFrame.encode(image)
                 Task { @MainActor [weak self] in
                     guard let self, self.token == id, let host = self.source,
-                          host.window != nil, Self.isVisible(host) else { return }
+                          host.window != nil, self.isVisible(host) else { return }
                     guard let encoded else { self.failure = .invalidFrame; self.stop(); return }
                     self.link.send(encoded)
                 }
@@ -84,7 +96,7 @@ import Swiftal
             onConnect()
         }, onMessage: { [weak self] data in
             guard let self, self.token == id, let view = self.source, view.window != nil,
-                  Self.isVisible(view),
+                  self.isVisible(view),
                   let event = try? JSONDecoder().decode(LiveEvent.self, from: data) else { return }
             self.input.apply(event, to: view)
         })
@@ -126,9 +138,10 @@ import Swiftal
         detach()
     }
 
-    private static func isVisible(_ view: SwiftalHostView) -> Bool {
+    private func isVisible(_ view: SwiftalHostView) -> Bool {
         #if os(macOS)
-        !view.isHiddenOrHasHiddenAncestor && !view.visibleRect.isEmpty
+        if let selectionIsVisible { return selectionIsVisible() }
+        return !view.isHiddenOrHasHiddenAncestor && !view.visibleRect.isEmpty
         #else
         guard let window = view.window, window.windowScene?.activationState == .foregroundActive,
               !view.bounds.isEmpty, window.bounds.intersects(view.convert(view.bounds, to: window)) else { return false }

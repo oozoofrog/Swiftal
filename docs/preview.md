@@ -170,3 +170,11 @@ Call the same main-actor APIs from UIKit. An iPhone viewer receives a standard `
 - Hold for 0.4 seconds before moving eight points to drag. Leaving the image, rotating the viewer, adding another finger or interrupting a gesture releases a drag.
 
 The session ends when the viewer detaches, the shared host leaves its window, the active app is interrupted, or the app enters the background. Supply a fresh invitation to reconnect.
+
+### Host-approved sharing on macOS
+
+A development host with its own approval interface may check `LiveApplicationSharing.canShareSingleView` before presenting a request. The check opens no listener and grants no permission. Obtain explicit approval for the visible view and the actions that the recipient may take. Only then call `LiveApplicationSharing.shareApprovedView(onReady:onConnect:)` in a task the host can cancel.
+
+The call requires exactly one visible Swiftal surface and excludes concurrent menu sharing. The ready callback receives a port bound to IPv4 loopback and a private single-use key. Return the invitation only to the approved recipient over your existing authenticated channel. Throw from the callback if the delivery fails or the approval is no longer valid. The sharing menu displays the current state and allows stopping the session without exposing its invitation.
+
+Cancel the task on approval revocation. The invitation expires after two minutes and a connected session ends after 15 minutes at most. Losing the selected view, hiding its window or quitting the app also ends the session. The library does not open an external listener or initiate an outbound connection in this mode.

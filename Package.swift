@@ -8,6 +8,7 @@ let package = Package(
     ],
     products: [
         .library(name: "Swiftal", targets: ["Swiftal"]),
+        .library(name: "SwiftalPreview", targets: ["SwiftalPreview"]),
         .library(name: "SwiftalCore", targets: ["SwiftalCore"]),
         .library(name: "SwiftalDSL", targets: ["SwiftalDSL"]),
         .library(name: "SwiftalMetal", targets: ["SwiftalMetal"]),
@@ -51,6 +52,10 @@ let package = Package(
                 .linkedFramework("Metal")
             ]
         ),
+        .target(
+            name: "SwiftalPreview",
+            dependencies: ["Swiftal"]
+        ),
         .executableTarget(
             name: "SwiftalDemo",
             dependencies: ["Swiftal"],
@@ -70,6 +75,10 @@ let package = Package(
         .testTarget(
             name: "SwiftalMetalTests",
             dependencies: ["SwiftalCore", "SwiftalMetal", "SwiftalDSL"]
+        ),
+        .testTarget(
+            name: "SwiftalPreviewTests",
+            dependencies: ["SwiftalPreview"]
         ),
         .testTarget(
             name: "SwiftalTests",

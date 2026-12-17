@@ -166,6 +166,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var wake: (@Sendable () -> Void)?
         var scheduled = false
         var textureToken: UUID?
+        var preview: PreviewFrameTap?
         /// Bumped per camera / layer id so a newer request cancels an older flight's completion.
         var spatialGenerations = [String: UInt64]()
     }
@@ -444,15 +445,34 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         timing.withLock { $0.sample.mainActorCallbacks += 1 }
     }
 
+    /// Delivers pixels from this renderer's live drawable path only, including
+    /// post-processing. The callback runs on a private serial queue at up to
+    /// 15 fps. Passing nil or releasing the surface ends delivery.
+    public func setPreviewFrameHandler(_ handler: (@Sendable (CGImage) -> Void)?) {
+        let tap = handler.map { handler in
+            PreviewFrameTap(handler: handler) { [weak self] in self?.input.withLock { $0.wake }?() }
+        }
+        let old = input.withLock { state in
+            let previous = state.preview
+            state.preview = tap
+            return previous
+        }
+        old?.cancel()
+        if old != nil { renderQueue.async { [weak self] in self?.publishResources() } }
+        if tap != nil { input.withLock { $0.wake }?() }
+    }
+
     private func publishResources() {
         var resources = MetalResourceSnapshot()
         var counted = Set<ObjectIdentifier>()
         for frame in frames { frame.addResources(to: &resources, counted: &counted) }
+        resources.intermediateTextureBytes += input.withLock { $0.preview }?.bytes ?? 0
         context.update(ObjectIdentifier(self), resources: resources)
     }
 
     /// Call after hiding a surface. A later submission can rebuild from the retained scene.
     public func releaseResources(_ policy: ResourceReleasePolicy = .transient) async {
+        setPreviewFrameHandler(nil)
         await withCheckedContinuation { continuation in
             renderQueue.async { [self] in
                 for _ in frames { flights.wait() }
@@ -638,7 +658,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                                presentation: snapshot.presentation,
                                screenEffect: snapshot.screenEffect, animationClock: timestamp,
                                drawableWaitMS: drawableWaitMS, slotPreacquired: true,
-                               animatedCount: snapshot.animatedPrimitiveCount, schedulingDelay: delay)
+                               animatedCount: snapshot.animatedPrimitiveCount, schedulingDelay: delay,
+                               preview: snapshot.preview)
             } catch {
                 Logger(subsystem: "Swiftal", category: "Metal").error("Encoding failed: \(String(describing: error))")
             }
@@ -798,7 +819,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                         presentation: Presentation = Presentation(),
                         screenEffect: CRTScreenEffect = .off, animationClock: Double = 0,
                         drawableWaitMS: Double = 0, slotPreacquired: Bool = false,
-                        animatedCount: Int, schedulingDelay: Double = 0) throws -> Pending {
+                        animatedCount: Int, schedulingDelay: Double = 0,
+                        preview: PreviewFrameTap? = nil) throws -> Pending {
         if !slotPreacquired { flights.wait() }
         let index = free.withLock { $0.removeLast() }
         let frame = frames[index]
@@ -842,7 +864,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let pass = MTLRenderPassDescriptor()
         let attachment = pass.colorAttachments[0]!
         let intermediate = (postProcess || frame.hasGlass) ? try frame.sceneTexture(for: target) : nil
-        attachment.texture = intermediate ?? target
+        let tapped = preview?.reserve(target) { try shaders.copyScene.get() }
+        defer { if tapped != nil && !committed { preview?.finish() } }
+        let output = tapped?.texture ?? target
+        attachment.texture = intermediate ?? output
         // 3D: one depth attachment for Pass 1 (opaque meshes, depth write) and Pass 2 (layers, glyphs, VFX and
         // 3D lines, depth-tested without writes). 2D scenes keep the depth-free v0.7 pass and pipelines.
         let spatialScene = scene.has3D
@@ -1102,7 +1127,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         if let intermediate {
             let finalState = try postProcess ? shaders.crt : shaders.copyScene.get()
             pass.depthAttachment.texture = nil
-            attachment.texture = target
+            attachment.texture = output
             attachment.loadAction = .dontCare
             guard let post = command.makeRenderCommandEncoder(descriptor: pass)
             else {
@@ -1137,6 +1162,11 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             post.endEncoding()
             stats.drawCallCount += 1
         }
+        if let tapped {
+            try tapped.present(to: target, on: command)
+            preview?.deliver(after: command)
+            stats.drawCallCount += 1
+        }
         if let drawable {
             #if !targetEnvironment(simulator)
             drawable.addPresentedHandler { [weak self] presented in
@@ -1146,7 +1176,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             command.present(drawable)
         }
         let uploaded = frame.sparkSlots.isEmpty ? 0 : frame.spark.uploadBytes
-        if rebuilt || needsSlot || intermediate !== hadIntermediate || frame.backdrop !== hadBackdrop || frame.depth !== hadDepth || uploaded > 0
+        if tapped != nil || rebuilt || needsSlot || intermediate !== hadIntermediate || frame.backdrop !== hadBackdrop || frame.depth !== hadDepth || uploaded > 0
             || frame.layers.storage != nil {
             publishResources()
         }

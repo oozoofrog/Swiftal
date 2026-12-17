@@ -2,14 +2,14 @@
 
 **Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
 
-[Swiftal 0.18.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+[Swiftal 0.19.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
-## Install Swiftal 0.18.0
+## Install Swiftal 0.19.0
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.0+ and add this dependency to your package.
 
 ```swift
-.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.18.0")
+.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.19.0")
 ```
 
 Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the Metal resource bundle with the app.
@@ -17,13 +17,19 @@ Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the
 | Platform | Host and input |
 | --- | --- |
 | macOS 14+ | AppKit `NSView` with mouse and keyboard input |
-| iOS and iPadOS 17+ | UIKit `UIView` with touch input |
+| iOS and iPadOS 17+ | UIKit `UIView` with independent multi-touch capture |
 | tvOS 17+ | UIKit focus targets and remote selection |
 | visionOS 1+ | Indirect input in a 2D UIKit window |
 
 UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. Native text fields use AppKit or UIKit. The rich text editor, AppKit menus, process metrics and experimental external window composition require macOS. Ordinary Release builds exclude the private QuartzCore backend.
 
-Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.18.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.18.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
+Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.19.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.19.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
+
+### New in 0.19.0
+
+- [Multi-touch surfaces](Sources/Swiftal/Swiftal.docc/Swiftal.md#embed-a-metal-surface-with-multi-touch-input) deliver changed contacts in batches. Each finger keeps its original target across layout updates. CRT hit testing follows the displayed geometry.
+- [Particle morphs](#particle-morphs) connect text or ordered points with 36 combinations of split, flight and gathering. Change the trajectory or pause during playback.
+- [Mesh ink](Sources/Swiftal/Swiftal.docc/Swiftal.md#anchored-glyph-particles) adds transparent cutouts, stationary glyphs and independent highlights. Orbit effects can assemble a foreground mesh with optional lighting.
 
 ![Swiftal HUD rendered by SwiftalMetal](docs/swiftal-hud-preview.png)
 
@@ -360,6 +366,30 @@ Canvas(size: viewport) { _, out in
 hostView.frameRatePolicy = .adaptive(maximum: 60, lowPower: 15) // or .capped(30), .onDemand
 ```
 
+### Particle morphs
+
+In SwiftalDemo, choose **Particles → 글자 전환** or run `swift run SwiftalDemo --morph`.
+The default 12-second loop moves from 은하수 to 銀河水 and back.
+Pass two labels to choose your own text, for example `swift run SwiftalDemo --morph "봄" "春"`.
+Choose a split, a path and an arrival independently while the particles move.
+The speed slider pauses at zero. The spread slider changes the flight area.
+
+```swift
+import Swiftal
+
+struct MorphStage: SwiftalView {
+    let effect = ParticleMorph(from: .init(text: "A"), to: .init(text: "B"),
+                               style: .init(split: .wind, motion: .vortex, gather: .spring))
+
+    var body: some SwiftalView {
+        Canvas { frame, out in out.particleMorph(effect, in: frame) }
+    }
+}
+```
+
+Pass ordered samples to `ParticleCloud(points:)` to animate an arbitrary shape.
+See the [API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md#particle-morphs) for timing and live changes.
+
 ### Particle effects
 
 Open **Particles** in the macOS dashboard or run `swift run SwiftalDemo --particles`.
@@ -458,7 +488,7 @@ SwiftalView DSL (@Signal, @ViewBuilder, VStack/HStack/ZStack, ForEach, Shapes)
 | `SwiftalMetal` | Runtime MSL SDF uber-shader, Retina `GlyphAtlas`, triple-buffered `MetalBackgroundRenderer`, `SwiftalMetalView` |
 | `Swiftal` | Public umbrella (`@_exported import`) + `SwiftalHostView` + headless `SwiftalSnapshot.render(...)` |
 | `SwiftalPreview` | [Code on demand and live views](docs/preview.md) for developer tools. Compile Swift on macOS and share a running view with a Mac or iPhone. |
-| `SwiftalDemo` | Interactive hardware HUD + `--text`, `--particles`, `--panel`, `--3d`, `--render-preview <path.png>`, and `--3d-snapshot <dir>` exporters |
+| `SwiftalDemo` | Interactive hardware HUD + `--text`, `--particles`, `--morph`, `--panel`, `--3d`, `--render-preview <path.png>`, and `--3d-snapshot <dir>` exporters |
 | `SwiftalBench` | 10,000-node declarative UI + 8-stream zero-layout benchmark harness |
 
 ---

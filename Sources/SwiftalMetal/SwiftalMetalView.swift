@@ -212,16 +212,16 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
 
     private func point(_ event: NSEvent) -> Point2D {
         let location = convert(event.locationInWindow, from: nil)
-        return Point2D(x: Float(location.x - bounds.minX), y: Float(bounds.maxY - location.y))
+        let display = Point2D(x: Float(location.x - bounds.minX), y: Float(bounds.maxY - location.y))
+        return renderer.scenePoint(fromDisplay: display)
     }
 
     private var lastPointer = Point2D.zero
 
-    private func pointerEvent(_ phase: PointerPhase, _ event: NSEvent, button: PointerButton = .left) -> PointerEvent {
-        let location = point(event)
+    private func pointerEvent(_ phase: PointerPhase, _ event: NSEvent, at location: Point2D) -> PointerEvent {
         let delta = Point2D(x: location.x - lastPointer.x, y: location.y - lastPointer.y)
         lastPointer = location
-        return PointerEvent(phase: phase, location: location, delta: phase == .began ? .zero : delta, button: button,
+        return PointerEvent(phase: phase, location: location, delta: phase == .began ? .zero : delta, button: .left,
                             modifiers: KeyModifiers(event.modifierFlags), clickCount: event.clickCount)
     }
 
@@ -236,7 +236,7 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
         }
         renderer.setGlassPointer(location, pressed: true)
         let tapped = onPointerTap?(location) == true
-        let captured = onPointerEvent?(pointerEvent(.began, event)) == true
+        let captured = onPointerEvent?(pointerEvent(.began, event, at: location)) == true
         pointerCaptured = captured
         if captured { applyCursor(at: location) }
         if !tapped && !captured {
@@ -245,12 +245,13 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     }
 
     public override func mouseDragged(with event: NSEvent) {
+        let location = point(event)
         if pointerCaptured {
-            renderer.setGlassPointer(point(event), pressed: true)
-            _ = onPointerEvent?(pointerEvent(.changed, event))
-            applyCursor(at: point(event))
+            renderer.setGlassPointer(location, pressed: true)
+            _ = onPointerEvent?(pointerEvent(.changed, event, at: location))
+            applyCursor(at: location)
         } else {
-            updatePointer(point(event), pressed: true)
+            updatePointer(location, pressed: true)
         }
     }
 
@@ -261,8 +262,9 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
             return
         }
         pointerCaptured = false
-        _ = onPointerEvent?(pointerEvent(.ended, event))
-        updatePointer(point(event))
+        let location = point(event)
+        _ = onPointerEvent?(pointerEvent(.ended, event, at: location))
+        updatePointer(location)
     }
 
     public override func rightMouseDown(with event: NSEvent) {

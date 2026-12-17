@@ -32,6 +32,9 @@ public final class SwiftalHostView: UIView {
                                clearColor: clearColor, content: content)
         super.init(frame: .zero)
         isOpaque = false
+        #if !os(tvOS)
+        isMultipleTouchEnabled = true
+        #endif
         metalView.isUserInteractionEnabled = false
         addSubview(metalView)
         metalView.onViewportChange = { [weak engine] size, scale in
@@ -83,20 +86,57 @@ public final class SwiftalHostView: UIView {
     }
 
     #if !os(tvOS)
+    private var contactIDs: [ObjectIdentifier: UInt64] = [:]
+    private var nextContactID: UInt64 = 0
+    private var pointerID: UInt64?
     private var origin: Point2D?
     private var dragged = false
     private var captured = false
 
+    public override func willMove(toWindow newWindow: UIWindow?) {
+        if window != nil, window !== newWindow {
+            contactIDs.removeAll()
+            pointerID = nil
+            engine.cancelTouches()
+            if captured { engine.handlePointer(.init(phase: .cancelled, location: origin ?? .zero)) }
+            origin = nil
+            captured = false
+            metalView.renderer.setGlassPointer(nil)
+        }
+        super.willMove(toWindow: newWindow)
+    }
+
     private func route(_ touches: Set<UITouch>, _ phase: PointerPhase) {
-        guard let touch = touches.first else { return }
-        let point = touch.location(in: self)
-        let previous = touch.previousLocation(in: self)
-        let location = Point2D(x: Float(point.x), y: Float(point.y))
-        let delta = Point2D(x: Float(point.x - previous.x), y: Float(point.y - previous.y))
+        func project(_ p: CGPoint) -> Point2D {
+            metalView.renderer.scenePoint(fromDisplay: Point2D(x: Float(p.x), y: Float(p.y)))
+        }
+        var events = [TouchEvent]()
+        var previous = Point2D.zero
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            if phase == .began {
+                nextContactID &+= 1
+                contactIDs[key] = nextContactID
+            }
+            guard let id = contactIDs[key] else { continue }
+            if phase == .ended || phase == .cancelled { contactIDs.removeValue(forKey: key) }
+            if id == pointerID { previous = project(touch.previousLocation(in: self)) }
+            events.append(TouchEvent(id: id, phase: phase, location: project(touch.location(in: self)),
+                                     timestamp: touch.timestamp))
+        }
+        if phase == .began, editor.view != nil { engine.endTextEditing() }
+        let consumed = engine.handleTouches(events)
+        // Keep one unclaimed finger for ordinary tap, drag and scroll. Never
+        // promote a moving finger or let another finger end its gesture.
+        if phase == .began, pointerID == nil {
+            pointerID = events.first { !consumed.contains($0.id) }?.id
+        }
+        guard let pointerID, let contact = events.first(where: { $0.id == pointerID }) else { return }
+        let location = contact.location
+        let delta = Point2D(x: location.x - previous.x, y: location.y - previous.y)
         let event = PointerEvent(phase: phase, location: location, delta: phase == .began ? .zero : delta)
         switch phase {
         case .began:
-            if editor.view != nil { engine.endTextEditing() }
             origin = location
             dragged = false
             captured = engine.handlePointer(event)
@@ -107,6 +147,7 @@ public final class SwiftalHostView: UIView {
             else if dragged { engine.scrollBy(deltaY: -delta.y) }
             metalView.renderer.setGlassPointer(location, pressed: true)
         case .ended, .cancelled:
+            self.pointerID = nil
             if captured { _ = engine.handlePointer(event) }
             else if phase == .ended, !dragged, let origin,
                     engine.hitRegion(at: origin)?.nodeID == engine.hitRegion(at: location)?.nodeID {
@@ -130,6 +171,9 @@ public final class SwiftalHostView: UIView {
     #endif
 
     private func updateElements() {
+        #if !os(tvOS)
+        if !contactIDs.isEmpty { engine.cancelTouches(detachedOnly: true) }
+        #endif
         guard let scene = engine.latestScene else { return }
         let spaces = engine.currentSpaces()
         editor.reposition()

@@ -132,8 +132,9 @@ public final class SwiftalMetalContext: @unchecked Sendable {
             }
             return total
         }
-        // The image and 3D pipelines compile on first use.
+        // The image, morph and 3D pipelines compile on first use.
         total.pipelineCount = 5 + (shaders.image.isLoaded ? 1 : 0) + shaders.spatialPipelineCount
+            + (shaders.morph.isLoaded ? 1 : 0) + (shaders.morphDepth.isLoaded ? 1 : 0)
         total.usedPrecompiledLibrary = shaders.usedPrecompiledLibrary
         text.withLockUnchecked { storage in
             func count(_ page: GlyphPage?) {

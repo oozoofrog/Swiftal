@@ -4,6 +4,7 @@ import Metal
 import QuartzCore
 import SwiftalCore
 import os
+import simd
 
 public enum MetalRenderError: Error {
     case noScene, noDevice, allocation, invalidDimensions, invalidIterations, commandFailed
@@ -188,6 +189,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let time = GPUMotionClock.now()
         return input.withLock { state in
             state.animationEnd > time || (state.presentation.transition?.timeline.end ?? 0) > time
+                || (!state.screenEffect.reduceMotion && state.scene?.particleMorphs.contains { $0.isAnimating(at: time) } == true)
                 || (!state.screenEffect.reduceMotion && state.scene?.particleAttraction?.isAnimating(at: time) == true)
                 || (state.presentation.scroll?.timeline.end ?? 0) > time
                 || (state.screenEffect.enabled && state.screenEffect.clockDriven && state.screenEffect.glitchIntensity > 0)
@@ -528,8 +530,9 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var inkViewports: [String: Bool] = [:]
         for instance in scene.meshes3D where !instance.debugDepth {
             let mesh = instance.mesh
-            guard let ink = mesh.reliefInk, ink.isEnabled, ink.animated, mesh.triangleCount > 0,
-                  inkViewports[instance.viewportID] == nil,
+            guard let ink = mesh.reliefInk, ink.isEnabled, ink.animated, mesh.triangleCount > 0 else { continue }
+            if let glow = ink.anchoredParameters, glow.x == 0 || glow.y == 0 { continue }
+            guard inkViewports[instance.viewportID] == nil,
                   let viewport = scene.viewports3D.first(where: { $0.id == instance.viewportID }),
                   mesh.indices.contains(where: { index in
                       Int(index) < mesh.vertices.count && mesh.vertices[Int(index)].emissive > 0
@@ -578,6 +581,22 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             state.envelope = envelope
             return state.wake
         }?()
+    }
+
+    /// Map a top-left display point to the scene before hit testing, scrolling or
+    /// unprojecting a 3D surface. AppKit and UIKit input already applies this once.
+    /// Like crtPostProcess, sample the source raster at the displayed pixel.
+    /// Leave points outside the raster unclamped so the transparent rim misses.
+    public func scenePoint(fromDisplay point: Point2D) -> Point2D {
+        let (size, curvature) = input.withLock { state in
+            (state.scene?.viewport, state.screenEffect.enabled ? state.screenEffect.curvature : 0)
+        }
+        guard curvature != 0, curvature.isFinite, let size, size.width > 0, size.height > 0 else { return point }
+        let x = point.x * 2 / size.width - 1
+        let y = point.y * 2 / size.height - 1
+        let bend = curvature * (x * x + y * y)
+        return Point2D(x: point.x + x * bend * size.width * 0.5,
+                       y: point.y + y * bend * size.height * 0.5)
     }
 
     public func setScreenEffect(_ effect: CRTScreenEffect) {
@@ -762,6 +781,16 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var path = SIMD4<Float>.zero   // drift.xy, wave amplitude, scatter
         var options = SIMD4<Float>.zero // wave cycles, spin, shape, seed
         var region = SIMD4<Float>.zero
+        var ambient = SIMD4<Float>.zero
+        var emission = SIMD4<Float>.zero
+        var prism = SIMD4<Float>.zero         // half side, camera distance, lift threshold, intensity
+        var rotor = SIMD4<Float>.zero         // normalized axis, quantized cycles per second
+        var orientation = SIMD4<Float>.zero   // unit quaternion, xyzw
+        var afterglow = SIMD4<Float>.zero     // center in points, half length, seconds
+        var convergence = SIMD4<Float>.zero   // center in points, gather radius, half length
+        var event = SIMD4<Float>.zero         // seconds, handedness, first vertex, square width
+
+        init() {}
 
         init(_ scene: RenderScene, _ spaces: [SpaceTransform], _ effect: CRTScreenEffect,
              presentation: Presentation, frame: ParticleAttraction.Frame?, active: Bool) {
@@ -823,14 +852,58 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 let push = ramp(frame.compression)
                 phase += (Self.duration - phase) * Double(push)
                 let delta = frame.release
-                let growth = ramp(phase / 20)
+                // Keep the projected seats fixed while incoming fragments land.
+                let assembling = flow.foregroundMeshID != nil
+                let growth: Float = assembling ? 1 : ramp(phase / 20)
                 let exit = ramp((delta + 1.4) / 1.6)
-                let zoom = 1 + 0.38 * growth + 0.22 * push + 1.35 * exit
+                // A resolved glyph is one device pixel. Keep it at native scale
+                // until launch and apply the resting magnification to the focus only.
+                let zoom: Float = 1 + (assembling ? 0 : 0.38 * growth) + 0.22 * push + 1.35 * exit
                 let diameter = flow.focalDiameter > 0 ? flow.focalDiameter * space.scale : field.z
-                let magnification = 1 + 0.48 * growth + 0.14 * push + 0.28 * exit
+                let magnification: Float = 1 + (assembling ? 1.04 : 0.48) * growth + 0.14 * push + 0.28 * exit
                 lens = SIMD4(diameter, magnification, 1 + 0.85 * growth + 0.40 * push + exit, 0)
                 let radius = min(0.39 * min(size.width, size.height), 1.5 * diameter * zoom * magnification)
                 orbit = SIMD4(zoom, GPUMotionClock.wrapped(frame.orbitTime) / Float(GPUMotionClock.wrapPeriod), Float(delta), radius)
+                if assembling, case .orbit(commit: nil, release: nil) = flow.playback,
+                   let cluster = flow.convergence, let moment = cluster.event(at: frame.orbitTime),
+                   style.y > 0 {
+                    let height = min(size.height, cluster.length * space.scale)
+                    let radius = min(64 / scene.scale, cluster.radius * space.scale)
+                    let location = SIMD2(center.x, center.y) + moment.offset * space.scale
+                    if radius > 0, height > 0, location.x >= 0, location.x < size.width,
+                       location.y >= 0, location.y < size.height {
+                        let y = min(size.height - height/2, max(height/2, location.y))
+                        convergence = SIMD4(location.x, y, radius, height/2)
+                        event = SIMD4(moment.age, moment.spin, 0, 2 * ceil(radius * scene.scale) + 2)
+                    }
+                }
+                if assembling, case .orbit(commit: nil, release: nil) = flow.playback,
+                   style.y > 0, event.w == 0, let glow = flow.afterglow,
+                   let sample = glow.sample(at: frame.orbitTime) {
+                    let p = SIMD2(center.x, center.y) + sample.offset * space.scale
+                    let span = min(size.height, glow.length * space.scale)
+                    if span > 0, p.x >= 0, p.x < size.width, p.y >= 0, p.y < size.height {
+                        afterglow = SIMD4(p.x, p.y, span / 2, sample.age)
+                    }
+                }
+                if assembling, let light = flow.orbitLight {
+                    func rgba(_ c: ColorRGBA) -> SIMD4<Float> {
+                        SIMD4(bounded(c.r, 0...1), bounded(c.g, 0...1), bounded(c.b, 0...1), bounded(c.a, 0...1))
+                    }
+                    ambient = rgba(light.ambient)
+                    emission = rgba(light.emission)
+                    if let glass = light.prism, glass.side.isFinite, glass.side > 0,
+                       glass.focalDistance.isFinite, glass.focalDistance > glass.side,
+                       glass.rate.isFinite, abs(glass.rate) < 100,
+                       simd_length_squared(glass.axis).isNormal,
+                       simd_length_squared(glass.orientation).isNormal {
+                        let lift = glass.liftAbove ?? 0
+                        prism = SIMD4(glass.side * space.scale / 2, glass.focalDistance * space.scale,
+                                      lift.isFinite && lift > 0 ? lift * space.scale : 0, emission.w * style.y)
+                        rotor = SIMD4(simd_normalize(glass.axis), GPUMotionClock.quantize(rate: glass.rate))
+                        orientation = simd_normalize(glass.orientation)
+                    }
+                }
             case .burst:
                 if frame.finished { field.w = 0; return }
                 orbit = SIMD4(-1, 0, Float(frame.burst), 0)
@@ -897,7 +970,9 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let tube = power && screenEffect.enabled && !screenEffect.reduceMotion
         if !postProcess && !frame.hasGlass { dropIntermediateTextures() }
         let hadBackdrop = frame.backdrop
-        if !frame.hasGlass { frame.dropBackdrop() }
+        let foregroundID = particles.orbit.x > 0 ? scene.particleAttraction?.foregroundMeshID : nil
+        if !frame.hasGlass && foregroundID == nil { frame.dropBackdrop() }
+        var foreground: MTLTexture?
         let hadIntermediate = frame.intermediate
         let hadDepth = frame.depth
         let pass = MTLRenderPassDescriptor()
@@ -912,7 +987,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let spatialScene = scene.has3D
         let meshes = spatialScene ? presentation.spatial.meshes(for: scene, spaces: spaces, at: animationClock) : []
         let depthModes = spatialScene ? scene.viewports3D.map(\.depthBuffer).filter { $0 != .off } : []
-        let useDepth = !depthModes.isEmpty
+        func isOverlay(_ mesh: ResolvedMesh3D) -> Bool {
+            !mesh.debugDepth && mesh.reliefInk?.glyphOverlay == true
+        }
+        let useDepth = !depthModes.isEmpty || meshes.contains(where: isOverlay)
         let spatial = useDepth ? try shaders.spatial.get() : nil
         let flatSpatial = spatialScene && !useDepth && !meshes.isEmpty ? try shaders.flatSpatial.get() : nil
         if useDepth {
@@ -999,6 +1077,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             }
             try bindScene()
             func captureBackdrop(_ sceneTexture: MTLTexture, mipmapped: Bool) throws {
+                // A glass band above an isolated overlay needs a separate read target.
+                if let foreground, foreground === frame.backdrop { frame.dropBackdrop() }
                 let snapshot = try frame.backdropTexture(for: sceneTexture)
                 encoder.endEncoding()
                 encoding = false
@@ -1033,7 +1113,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             let fullScissor = MTLScissorRect(x: 0, y: 0, width: (intermediate ?? target).width,
                                              height: (intermediate ?? target).height)
             let draws = Dictionary(frame.meshDraws.map { ($0.instance, $0) }, uniquingKeysWith: { a, _ in a })
-            func drawMeshes(_ meshes: [ResolvedMesh3D], lines: Bool) {
+            func drawMeshes(_ meshes: [ResolvedMesh3D], lines: Bool, overlayDepth: MTLRenderPipelineState? = nil) {
                 guard !meshes.isEmpty, let state = lines ? (spatial?.line ?? flatSpatial?.line)
                     : (spatial?.mesh ?? flatSpatial?.mesh),
                       let geometry = (lines ? frame.meshLines : frame.meshVertices).storage else { return }
@@ -1041,6 +1121,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 if !lines && indices == nil { return }
                 var bound = false
                 for mesh in meshes {
+                    if !lines && isOverlay(mesh) != (overlayDepth != nil) { continue }
                     guard let draw = draws[mesh.index], lines ? draw.segmentCount > 0 : draw.indexCount > 0,
                           let rect = scissor(mesh.scissor) else { continue }
                     if !bound {
@@ -1049,6 +1130,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                         bound = true
                     }
                     encoder.setScissorRect(rect)
+                    if !lines {
+                        var lighting = scene.meshes3D[mesh.index].id == foregroundID ? particles : ParticleControls()
+                        encoder.setFragmentBytes(&lighting, length: MemoryLayout<ParticleControls>.stride, index: 8)
+                    }
                     var values = MeshUniforms(mesh, reduceMotion: screenEffect.reduceMotion)
                     encoder.setVertexBytes(&values, length: MemoryLayout<MeshUniforms>.stride, index: 6)
                     encoder.setFragmentBytes(&values, length: MemoryLayout<MeshUniforms>.stride, index: 6)
@@ -1058,6 +1143,15 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                                                instanceCount: draw.segmentCount)
                     } else if let indices {
                         encoder.setVertexBuffer(geometry, offset: draw.vertexOffset, index: 0)
+                        if let overlayDepth {
+                            // Resolve every front surface before any glyph discards a fragment.
+                            // A hole then reveals the earlier bands, never a deeper triangle.
+                            encoder.setRenderPipelineState(overlayDepth)
+                            encoder.drawIndexedPrimitives(type: .triangle, indexCount: draw.indexCount, indexType: .uint32,
+                                                          indexBuffer: indices, indexBufferOffset: draw.indexOffset)
+                            stats.drawCallCount += 1
+                            encoder.setRenderPipelineState(state)
+                        }
                         encoder.drawIndexedPrimitives(type: .triangle, indexCount: draw.indexCount, indexType: .uint32,
                                                       indexBuffer: indices, indexBufferOffset: draw.indexOffset)
                     }
@@ -1084,9 +1178,47 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             // their declaration position among the bands (a link declared between two strata sits between them).
             let resolvedByIndex = Dictionary(meshes.map { ($0.index, $0) }, uniquingKeysWith: { a, _ in a })
             var linesDrawn = 0
-            func drawLines(upTo end: Int) {
+            func drawOrderedMeshes(upTo end: Int) throws {
                 guard end > linesDrawn else { return }
-                drawMeshes(frame.lineOrder[linesDrawn..<end].compactMap { resolvedByIndex[$0] }, lines: true)
+                for index in frame.lineOrder[linesDrawn..<end] {
+                    guard let mesh = resolvedByIndex[index] else { continue }
+                    if isOverlay(mesh) {
+                        // Earlier color survives, but its depth must not cut holes in the overlay.
+                        encoder.endEncoding()
+                        encoding = false
+                        pass.depthAttachment.loadAction = .clear
+                        attachment.loadAction = .load
+                        if let foregroundID, foreground == nil, scene.meshes3D[index].id == foregroundID,
+                           let intermediate {
+                            // The last glass snapshot is dead. Reuse its slot for the orbit
+                            // foreground, leaving the original screen intact for flying fragments.
+                            foreground = try frame.backdropTexture(for: intermediate)
+                            attachment.texture = foreground
+                            attachment.loadAction = .clear
+                            attachment.clearColor = MTLClearColorMake(0, 0, 0, 0)
+                            // A pulsing lens would move the marks under the emitter.
+                            if mesh.reliefInk?.anchoredParameters != nil {
+                                particles.lens.w = 2
+                                // The last presentation component clocks spinning points
+                                // only in this foreground pass. Post-processing restores it.
+                                animation.crt.w = particles.orbit.y
+                            } else {
+                                particles.lens.w = 1
+                            }
+                        }
+                        guard let next = command.makeRenderCommandEncoder(descriptor: pass) else {
+                            throw MetalRenderError.allocation
+                        }
+                        encoder = next
+                        encoding = true
+                        try bindScene()
+                        if mesh.reliefInk?.isEnabled == true {
+                            drawMeshes([mesh], lines: false, overlayDepth: try shaders.glyphDepth.get())
+                        }
+                    }
+                    if draws[index]?.segmentCount ?? 0 > 0 { drawMeshes([mesh], lines: true) }
+                    if isOverlay(mesh) { encoder.setDepthStencilState(nil) }
+                }
                 linesDrawn = end
             }
             if !frame.sparkSlots.isEmpty {
@@ -1097,12 +1229,15 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             stats.glyphCount = frame.glyphCount
             // Z bands: each band paints shapes, images, sparklines, then glyphs. One band = v0.6 draw calls.
             for (b, band) in frame.bands.enumerated() {
-                if !meshes.isEmpty, b < frame.linesBefore.count { drawLines(upTo: frame.linesBefore[b]) }
+                if !meshes.isEmpty, b < frame.linesBefore.count { try drawOrderedMeshes(upTo: frame.linesBefore[b]) }
+                // The focal controls above the glyph mesh must not appear on the
+                // original screen. Keep the mesh pass active for depth and separation.
+                if foreground != nil && particles.grid.z < Float(ParticleAttraction.absorptionDuration) { continue }
                 if !band.shapes.isEmpty, let shapes = frame.shapes.storage {
                     var state = shapeState
                     if band.backdrop != .none, let intermediate {
                         state = try (useDepth ? shaders.glassDepth : shaders.glass).get()
-                        try captureBackdrop(intermediate, mipmapped: band.backdrop == .pyramid)
+                        try captureBackdrop(foreground ?? intermediate, mipmapped: band.backdrop == .pyramid)
                         let contours = frame.glassContours[band.shapes.lowerBound] ?? []
                         var controls = presentation.glassPointer
                         // xy in view points, z = inactive / hover / pressed, w = contour count.
@@ -1141,6 +1276,16 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                         k = end
                     }
                 }
+                if let index = band.morph, let buffer = frame.morphs[index].buffer {
+                    let marker = frame.morphs[index].marker
+                    let effect = scene.particleMorphs[Int(marker.streamID)]
+                    var controls = MorphUniforms(effect, marker, animationClock, reduced: screenEffect.reduceMotion)
+                    encoder.setRenderPipelineState(try (useDepth ? shaders.morphDepth : shaders.morph).get())
+                    encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+                    encoder.setVertexBytes(&controls, length: MemoryLayout<MorphUniforms>.stride, index: 6)
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: effect.count)
+                    stats.drawCallCount += 1
+                }
                 if !band.sparks.isEmpty {
                     stats.drawCallCount += frame.spark.draw(band.sparks, encoder: encoder, state: spatial?.spark ?? shaders.spark)
                 }
@@ -1152,7 +1297,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                     stats.drawCallCount += 1
                 }
             }
-            if !meshes.isEmpty { drawLines(upTo: frame.lineOrder.count) }
+            if !meshes.isEmpty { try drawOrderedMeshes(upTo: frame.lineOrder.count) }
             if let focus = presentation.focus {
                 drawOverlay(RenderPrimitive(frame: focus.frame, kind: .roundedRect, borderColor: .cyan,
                     borderWidth: 2, cornerRadius: 4, clipRect: focus.clipRect, scrollGroup: focus.scrollGroup))
@@ -1175,17 +1320,25 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             }
             post.setRenderPipelineState(finalState)
             post.setFragmentTexture(intermediate, index: 0)
+            if postProcess { post.setFragmentTexture(foreground ?? intermediate, index: 1) }
             post.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
             animation.crt = postCRT
             post.setFragmentBytes(&animation, length: MemoryLayout<PresentationUniforms>.stride, index: 3)
             var controls = CRTControls(screenEffect)
             post.setFragmentBytes(&controls, length: MemoryLayout<CRTControls>.stride, index: 0)
+            let gridCount = particles.grid.x > 0
+                ? Int(particles.grid.y) * Int(ceil(scene.viewport.height / particles.grid.x)) : 0
+            if particles.event.w > 0, particles.lens.w == 2, particles.orbit.x > 0 {
+                particles.event.z = Float(gridCount)
+            } else {
+                particles.event = .zero
+            }
             post.setFragmentBytes(&particles, length: MemoryLayout<ParticleControls>.stride, index: 1)
             post.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             if let attractionPipeline {
-                let count = Int(particles.grid.y) * Int(ceil(scene.viewport.height / particles.grid.x))
                 post.setRenderPipelineState(attractionPipeline)
-                var vertices = count
+                post.setVertexTexture(foreground ?? intermediate, index: 0)
+                var vertices = gridCount + Int(particles.event.w * particles.event.w)
                 if particles.orbit.x < 0, let buffer = frame.burstPoints {
                     post.setVertexBuffer(buffer, offset: 0, index: 0)
                     if particles.orbit.z < 1 { vertices += scene.particleAttraction?.burstSource?.points.count ?? 0 }
@@ -1444,6 +1597,8 @@ private extension RenderScene {
     }
 
     var animatedPrimitiveCount: Int {
-        primitives.reduce(0) { $0 + ($1.motion.isAnimated || ($1.effect?.needsAnimationFrames ?? false) ? 1 : 0) }
+        let now = GPUMotionClock.now()
+        let batches = particleMorphs.count { $0.isAnimating(at: now) }
+        return primitives.reduce(batches) { $0 + ($1.motion.isAnimated || ($1.effect?.needsAnimationFrames ?? false) ? 1 : 0) }
     }
 }

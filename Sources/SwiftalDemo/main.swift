@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 /// Demo reactive state shared across background threads and live GPU streams.
 final class DemoModel: Sendable {
-    let particles = Signal(CommandLine.arguments.contains("--particles"))
+    let particles = Signal(CommandLine.arguments.contains("--particles") || CommandLine.arguments.contains("--morph"))
     let stressMode = Signal(false)
     let overdrive = Signal(false)
     let tapCount = Signal(0)

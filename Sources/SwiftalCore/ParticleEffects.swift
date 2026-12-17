@@ -17,6 +17,64 @@ extension ParticleAttraction {
         fileprivate var rate: Double { speed.isFinite ? max(0, speed) : 1 }
     }
 
+    /// A few foreground marks spiral into a vertical flash. Offsets from
+    /// the attractor, gathering radius and full tip-to-tip length are in points.
+    public struct Convergence: Equatable, Sendable {
+        public var offsets: [SIMD2<Float>]
+        public var radius: Float
+        public var length: Float
+
+        public init(offsets: [SIMD2<Float>], radius: Float, length: Float) {
+            self.offsets = offsets
+            self.radius = radius
+            self.length = length
+        }
+
+        // One event at a time, with 16–28 seconds between starts. Use the
+        // unwrapped hold clock so a wrap cannot replay the first event.
+        package func event(at elapsed: Double) -> (offset: SIMD2<Float>, age: Float, spin: Float)? {
+            guard elapsed.isFinite, elapsed >= 3.6, !offsets.isEmpty,
+                  radius.isFinite, radius > 0, length.isFinite, length > 0 else { return nil }
+            let intervals = [0.0, 26, 42, 70, 88, 109]
+            let clock = (elapsed - 3.6).truncatingRemainder(dividingBy: 132)
+            guard let slot = intervals.lastIndex(where: { clock >= $0 }) else { return nil }
+            let age = clock - intervals[slot]
+            guard age < 1.6 else { return nil }
+            let offset = offsets[slot % offsets.count]
+            guard offset.x.isFinite, offset.y.isFinite else { return nil }
+            return (offset, Float(age), slot.isMultiple(of: 2) ? 1 : -1)
+        }
+    }
+
+    /// Slow, stationary highlights on an assembled glyph surface. The offsets
+    /// are relative to the attractor; length is the full vertical span in points.
+    /// Only the color of covered marks changes, never their position or alpha.
+    public struct Afterglow: Equatable, Sendable {
+        public var offsets: [SIMD2<Float>]
+        public var length: Float
+
+        public init(offsets: [SIMD2<Float>], length: Float) {
+            self.offsets = offsets
+            self.length = length
+        }
+
+        // The same unwrapped clock as convergence, in its quiet intervals.
+        // Site selection continues through successive 132-second cycles.
+        private static let starts = [0.22, 10.2, 20.6, 36.4, 50.3, 61.5, 78.7, 98.4, 117.9]
+        package func sample(at elapsed: Double) -> (offset: SIMD2<Float>, age: Float)? {
+            guard elapsed.isFinite, elapsed >= 0, !offsets.isEmpty,
+                  length.isFinite, length > 0 else { return nil }
+            let clock = elapsed.truncatingRemainder(dividingBy: 132)
+            guard let slot = Self.starts.lastIndex(where: { clock >= $0 }) else { return nil }
+            let age = clock - Self.starts[slot]
+            guard age < 3.2 else { return nil }
+            let cycle = (elapsed / 132).rounded(.down).truncatingRemainder(dividingBy: Double(offsets.count))
+            let offset = offsets[(Int(cycle) * Self.starts.count + slot) % offsets.count]
+            guard offset.x.isFinite, offset.y.isFinite else { return nil }
+            return (offset, Float(age))
+        }
+    }
+
     public enum Shape: Int, CaseIterable, Sendable {
         case automatic, circle, square, diamond, star
     }
@@ -154,6 +212,10 @@ extension ParticleAttraction {
         case .repeating: break
         case .hold: frame.finished = delta >= length
         case let .orbit(commit, release):
+            if foregroundMeshID != nil {
+                // Pin the mesh to one glyph layout until all its carriers land.
+                frame.orbitTime = max(0, elapsed - length) * (timing.orbitSpeed.isFinite ? timing.orbitSpeed : 1)
+            }
             if let commit {
                 frame.compression = seconds(from: commit) / duration(timing.compression, Self.compressionDuration)
             }
@@ -168,7 +230,9 @@ extension ParticleAttraction {
             let launch = duration(timing.launch, 1.08)
             frame.burst = delta < 0 ? max(-2, delta * (1.08 / launch))
                 : curved(delta, over: length, reference: Self.burstDuration)
-            frame.finished = delta >= length
+            // Comparing subtracted timestamps can miss the exact last frame
+            // (e.g. 263 + 3.2). At the deadline return the unfiltered scene.
+            frame.finished = delta >= length || (speed > 0 && now >= start + length / speed)
         }
         return frame
     }

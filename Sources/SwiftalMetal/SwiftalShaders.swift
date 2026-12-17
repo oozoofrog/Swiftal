@@ -162,7 +162,14 @@ struct MeshUniforms {
         params = SIMD4(m.debugDepth ? 1 : 0, m.near, m.far, m.opacity)
         if !m.debugDepth, let material = m.reliefInk, material.isEnabled {
             ink = SIMD4(material.center.x, material.center.y, material.unit, min(1, material.amount))
-            inkMode = SIMD4(Float(material.pattern.rawValue), material.animated && !reduceMotion ? 1 : 0, 0, 0)
+            let moving: Float = material.animated && !reduceMotion ? 1 : 0
+            if let glow = material.anchoredParameters {
+                let mode: Float = if case .tremor = material.glyphMotion { 3 } else { 2 }
+                inkMode = SIMD4(glow.x, moving, glow.y, mode)
+            } else {
+                inkMode = SIMD4(Float(material.pattern.rawValue), moving,
+                                material.particlesOnly ? 1 : 0, material.glyphOverlay ? 1 : 0)
+            }
         }
     }
 }
@@ -218,14 +225,16 @@ struct SwiftalShaders {
         static let pipelineCount = 2
     }
 
+    let morph, morphDepth: LazyPipeline
     let shapes, text, spark, emission: MTLRenderPipelineState
-    let glass, glassDepth, copyScene, attraction: LazyPipeline
+    let glass, glassDepth, copyScene, attraction, glyphDepth: LazyPipeline
     let image: LazyPipeline
     let spatial: Lazy<Spatial>
     let flatSpatial: Lazy<FlatSpatial>
 
     var spatialPipelineCount: Int {
         (spatial.isLoaded ? Spatial.pipelineCount : 0) + (flatSpatial.isLoaded ? FlatSpatial.pipelineCount : 0)
+            + (glyphDepth.isLoaded ? 1 : 0)
     }
 
     let library: MTLLibrary
@@ -269,11 +278,12 @@ struct SwiftalShaders {
             throw CocoaError(.fileNoSuchFile)
         }
         self.library = library
-        func pipeline(_ vertex: String, _ fragment: String, blend: Bool = true,
+        func pipeline(_ vertex: String, _ fragment: String?, blend: Bool = true,
                       depth: Bool = false) throws -> MTLRenderPipelineState {
             let descriptor = MTLRenderPipelineDescriptor()
             descriptor.vertexFunction = library.makeFunction(name: vertex)
-            descriptor.fragmentFunction = library.makeFunction(name: fragment)
+            if let fragment { descriptor.fragmentFunction = library.makeFunction(name: fragment) }
+            else { descriptor.colorAttachments[0].writeMask = [] }
             if depth { descriptor.depthAttachmentPixelFormat = .depth32Float }
             let color = descriptor.colorAttachments[0]!
             color.pixelFormat = .bgra8Unorm
@@ -285,8 +295,11 @@ struct SwiftalShaders {
             return try device.makeRenderPipelineState(descriptor: descriptor)
         }
         crt = try pipeline("screenVertex", "crtPostProcess", blend: false)
+        morph = LazyPipeline { try pipeline("morphVertex", "morphFragment") }
+        morphDepth = LazyPipeline { try pipeline("morphVertex", "morphFragment", depth: true) }
         glass = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false) }
         glassDepth = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false, depth: true) }
+        glyphDepth = LazyPipeline { try pipeline("mesh3DVertex", nil, blend: false, depth: true) }
         attraction = LazyPipeline { try pipeline("particleVertex", "particleInk") }
         copyScene = LazyPipeline { try pipeline("screenVertex", "copyScene", blend: false) }
         shapes = try pipeline("shapeVertex", "shape")

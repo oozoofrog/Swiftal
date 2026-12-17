@@ -38,6 +38,7 @@ public final class SwiftalEngine: @unchecked Sendable {
         /// GPU-interpolated transition of the primary region (legacy vertical API).
         var scroll: ScrollTransition?
         var transforms: [String: TransformState] = [:]
+        var touchRouter = TouchRouter()
         var capture: Capture?
         var magnify: MagnifyCapture?
         var richEditors: [RichTextPlacement] = []
@@ -345,6 +346,7 @@ public final class SwiftalEngine: @unchecked Sendable {
             if let id = state.editingTextInputID, !scene.textInputRegions.contains(where: { $0.id == id }) {
                 state.editingTextInputID = nil
             }
+            state.touchRouter.detachMissing(from: output.handlers)
             state.handlers = output.handlers
             state.textInputs = output.textInputs
             state.richEditors = output.richEditors
@@ -420,7 +422,7 @@ public final class SwiftalEngine: @unchecked Sendable {
 
         revision &+= 1
         let elapsedUs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000
-        let scene = RenderScene(
+        var scene = RenderScene(
             viewport: viewport,
             scale: scale,
             clearColor: clearColor,
@@ -440,6 +442,7 @@ public final class SwiftalEngine: @unchecked Sendable {
             meshes3D: emitter.meshes3D,
             particleAttraction: emitter.particleAttraction
         )
+        scene.particleMorphs = emitter.particleMorphs
         return PassOutput(scene: scene, handlers: emitter.handlers, streams: emitter.streams,
                           richEditors: emitter.richEditors, textInputs: textInputs)
     }
@@ -862,6 +865,42 @@ public final class SwiftalEngine: @unchecked Sendable {
             target?.handler(true)
         }
         return target != nil
+    }
+
+    // MARK: - Multi-touch capture
+
+    /// Routes one batch of changed contacts. Returns the IDs consumed by touch
+    /// handlers so a host can send unclaimed input to its ordinary controls.
+    /// Handlers run synchronously on the calling thread, outside the engine lock.
+    @discardableResult
+    public func handleTouches(_ events: [TouchEvent]) -> Set<UInt64> {
+        guard !events.isEmpty else { return [] }
+        while true {
+            let (retired, batches) = shared.withLock { state -> (Bool, [UInt64: TouchRouter.Batch]) in
+                let cancelled = state.touchRouter.takeCancellations()
+                if !cancelled.isEmpty { return (true, cancelled) }
+                guard let scene = state.scene else { return (false, [:]) }
+                let spaces = state.spaces()
+                return (false, state.touchRouter.route(events, scene: scene, spaces: spaces, handlers: state.handlers))
+            }
+            // Finish the old gesture before acquiring new contacts. A cancellation
+            // callback can itself change the scene or call cancelTouches().
+            for batch in batches.values { batch.handler(batch.events) }
+            if !retired { return Set(batches.values.flatMap { $0.events.map(\.id) }) }
+        }
+    }
+
+    /// End all active contacts, for example when a custom host leaves its window.
+    public func cancelTouches() {
+        cancelTouches(detachedOnly: false)
+    }
+
+    package func cancelTouches(detachedOnly: Bool) {
+        let batches = shared.withLock { state in
+            if !detachedOnly { state.touchRouter.detachMissing(from: [:]) }
+            return state.touchRouter.takeCancellations()
+        }
+        for batch in batches.values { batch.handler(batch.events) }
     }
 
     // MARK: - Pointer capture

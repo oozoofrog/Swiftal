@@ -30,6 +30,7 @@ struct InteractionHandlers: Sendable {
     var accessibility: AccessibilityNode?
     var tap: (@Sendable () -> Void)?
     var hover: (@Sendable (Bool) -> Void)?
+    var touches: (@Sendable ([TouchEvent]) -> Void)?
     var pointer: (@Sendable (PointerEvent) -> Void)?
     var rightClick: (@Sendable (Point2D, KeyModifiers) -> Void)?
     var scroll: (@Sendable (ScrollEvent) -> Void)?
@@ -40,7 +41,7 @@ struct InteractionHandlers: Sendable {
 
     var isInteractive: Bool {
         tap != nil || hover != nil || cursor != nil || pointer != nil || rightClick != nil || scroll != nil
-            || magnify != nil || menu != nil || textInput != nil || panZoom != nil
+            || touches != nil || magnify != nil || menu != nil || textInput != nil || panZoom != nil
     }
 
     /// Whether a primary-button press on this region does something (tap, capture, menu, text, pan).
@@ -53,6 +54,7 @@ final class Emitter {
     var scrollContentHeight: Float = 0
     var accessibilityNodes = [AccessibilityNode]()
     var primitives: [RenderPrimitive] = []
+    var particleMorphs: [ParticleMorph] = []
     var textRuns: [TextRun] = []
     var hitRegions: [HitRegion] = []
     var handlers: [UInt64: InteractionHandlers] = [:]

@@ -35,6 +35,7 @@ struct DrawBand: Equatable {
     var sparks: Range<Int>
     /// Indices into the z-ordered text runs; map to quads through `FrameBuffers.glyphRange(_:)`.
     var runs: Range<Int>
+    var morph: Int? = nil
 }
 
 final class FrameBuffers {
@@ -91,7 +92,7 @@ final class FrameBuffers {
                                                             height: target.height, mipmapped: false)
         desc.storageMode = .private
         desc.mipmapLevelCount = levels
-        desc.usage = .shaderRead
+        desc.usage = [.shaderRead, .renderTarget]
         guard let texture = target.device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
         backdrop = texture
         return texture
@@ -164,6 +165,7 @@ final class FrameBuffers {
     }
 
     private(set) var burstPoints: MTLBuffer?
+    private(set) var morphs: [(marker: RenderPrimitive, buffer: MTLBuffer?)] = []
     private(set) var shapes = DynamicBuffer()
     private(set) var images = DynamicBuffer()
     private(set) var glyphs = DynamicBuffer()
@@ -188,6 +190,11 @@ final class FrameBuffers {
         }
         if counted.insert(ObjectIdentifier(glyphs)).inserted {
             total.glyphBufferBytes += glyphs.storage?.length ?? 0
+        }
+        for entry in morphs {
+            if let buffer = entry.buffer, counted.insert(ObjectIdentifier(buffer)).inserted {
+                total.geometryBufferBytes += buffer.length
+            }
         }
         if let burstPoints, counted.insert(ObjectIdentifier(burstPoints)).inserted {
             total.geometryBufferBytes += burstPoints.length
@@ -243,6 +250,7 @@ final class FrameBuffers {
             let sharedPage = peer.page
             if peer.glyphCount == 0 || sharedPage != nil {
                 burstPoints = peer.burstPoints
+                morphs = peer.morphs
                 shapes = peer.shapes
                 images = peer.images
                 glyphs = peer.glyphs
@@ -286,7 +294,11 @@ final class FrameBuffers {
         imageTextures.removeAll(keepingCapacity: true)
         bands.removeAll(keepingCapacity: true)
         linesBefore.removeAll(keepingCapacity: true)
-        lineOrder = scene.meshes3D.indices.filter { !scene.meshes3D[$0].mesh.lines.isEmpty }
+        // Screen glyphs, like 3D lines, break the paint band at their declaration.
+        lineOrder = scene.meshes3D.indices.filter {
+            let mesh = scene.meshes3D[$0].mesh
+            return !mesh.lines.isEmpty || mesh.reliefInk?.glyphOverlay == true
+        }
             .sorted { (scene.meshes3D[$0].zIndex, scene.meshes3D[$0].paintSegment, $0)
                 < (scene.meshes3D[$1].zIndex, scene.meshes3D[$1].paintSegment, $1) }
         let lineKeys = lineOrder.map { (scene.meshes3D[$0].zIndex, scene.meshes3D[$0].paintSegment) }
@@ -303,7 +315,17 @@ final class FrameBuffers {
         var imageInstances = [Instance]()
         // Same single pass as v0.6. Banding never reorders items of one pipeline, so each pipeline's
         // instances can be written in z order here and partitioned into bands afterwards.
+        morphs.removeAll(keepingCapacity: true)
         for item in items {
+            if item.isMorph {
+                let index = Int(item.streamID)
+                var buffer: MTLBuffer?
+                if scene.particleMorphs.indices.contains(index) {
+                    buffer = try DynamicBuffer().upload(scene.particleMorphs[index].pairs, device: device)
+                }
+                morphs.append((item, buffer))
+                continue
+            }
             switch item.kind {
             case .sparklineSlot:
                 nextSlots.append(item)
@@ -316,7 +338,7 @@ final class FrameBuffers {
                 shapeCount += 1
             }
         }
-        if !hasGlass && runs.isEmpty && imageInstances.isEmpty && nextSlots.isEmpty && lineKeys.isEmpty {
+        if morphs.isEmpty && !hasGlass && runs.isEmpty && imageInstances.isEmpty && nextSlots.isEmpty && lineKeys.isEmpty {
             if shapeCount > 0 {
                 bands.append(DrawBand(shapes: 0..<shapeCount, images: 0..<0, sparks: 0..<0, runs: 0..<0))
                 linesBefore.append(0)
@@ -419,6 +441,7 @@ final class FrameBuffers {
         var start = counts
         var backdrop = DrawBand.Backdrop.none
         var stage = -1
+        var morphIndex = 0
         var lineCursor = 0
         var bandLines = 0
         func close() {
@@ -445,6 +468,15 @@ final class FrameBuffers {
             if j >= runs.count || (i < items.count
                 && (items[i].zIndex, items[i].paintSegment) <= (runs[j].zIndex, runs[j].paintSegment)) {
                 passLines(before: (items[i].zIndex, items[i].paintSegment))
+                if items[i].isMorph {
+                    close()
+                    bands.append(DrawBand(shapes: 0..<0, images: 0..<0, sparks: 0..<0, runs: 0..<0, morph: morphIndex))
+                    linesBefore.append(bandLines)
+                    morphIndex += 1
+                    stage = -1
+                    i += 1
+                    continue
+                }
                 let next: Int = switch items[i].kind {
                 case .image: 1
                 case .sparklineSlot: 2

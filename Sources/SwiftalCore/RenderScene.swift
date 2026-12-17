@@ -316,6 +316,48 @@ public struct ParticleAttraction: Equatable, Sendable {
     public var playback: Playback = .repeating
     /// Visible diameter of the object at the focus, independent of its hit area.
     public var focalDiameter: Float = 0
+    /// During an orbit, dissolve only the scene below this glyph overlay.
+    /// The overlay assembles from the focus during absorption. Following bands
+    /// appear at the end of absorption and stay above the mesh through the hold.
+    public var foregroundMeshID: String?
+    /// In an assembled orbit the mesh's RGB encodes its fully illuminated
+    /// vertex colors. Pulse between the unlit tint and that baked light map.
+    public struct OrbitLight: Equatable, Sendable {
+        public var ambient: ColorRGBA
+        public var emission: ColorRGBA
+        /// Optional glass emitter. Match the rigid cloud's pivot, side, axis,
+        /// initial quaternion (xyzw) and rate. Distances are in points.
+        public struct Prism: Equatable, Sendable {
+            public var side: Float
+            public var axis: SIMD3<Float>
+            public var orientation: SIMD4<Float>
+            public var rate: Double
+            public var focalDistance: Float
+            /// Above this distance from the emitter, marks can drift upward.
+            public var liftAbove: Float?
+
+            public init(side: Float, axis: SIMD3<Float>, orientation: SIMD4<Float>,
+                        rate: Double, focalDistance: Float, liftAbove: Float? = nil) {
+                self.side = side
+                self.axis = axis
+                self.orientation = orientation
+                self.rate = rate
+                self.focalDistance = focalDistance
+                self.liftAbove = liftAbove
+            }
+        }
+        public var prism: Prism?
+
+        public init(ambient: ColorRGBA, emission: ColorRGBA) {
+            self.ambient = ambient
+            self.emission = emission
+        }
+    }
+    public var orbitLight: OrbitLight?
+    /// Optional, sparse convergences in the settled glyph foreground.
+    public var convergence: Convergence?
+    /// Independent, color-only highlights while the foreground waits for commit.
+    public var afterglow: Afterglow?
     public var center: Point2D
     public var protectedRadius: Float
     /// Optional luminous detail outside the center, given as two endpoints
@@ -348,6 +390,7 @@ public struct RenderScene: Equatable, Sendable {
     public var viewport: Size2D
     public var scale: Float
     public var clearColor: ColorRGBA
+    package var particleMorphs: [ParticleMorph] = []
     public var primitives: [RenderPrimitive]
     public var textRuns: [TextRun]
     public var hitRegions: [HitRegion]

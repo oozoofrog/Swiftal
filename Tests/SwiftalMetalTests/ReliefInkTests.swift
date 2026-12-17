@@ -50,6 +50,86 @@ struct ReliefInkTests {
         #expect(try uniforms(scene(invalid)).inkMode == .zero)
     }
 
+    @Test func particlesOnlyLeavesHolesAndRevealsObjectsBehindThePlate() throws {
+        let renderer = try renderer()
+        var ink = material
+        ink.particlesOnly = true
+        let cutout = scene(ink)
+        let plateIndex = try #require(cutout.meshes3D.firstIndex { $0.id == "plate" })
+        var back = cutout.meshes3D[plateIndex]
+        back.id = "back"
+        back.mesh.reliefInk = nil
+        for i in back.mesh.vertices.indices {
+            back.mesh.vertices[i].position.z -= 12
+            back.mesh.vertices[i].color = [0, 1, 0, 1]
+        }
+        var layered = cutout
+        layered.meshes3D.append(back)
+        var bare = cutout
+        bare.meshes3D = [back]
+        func pixels(_ scene: RenderScene) throws -> [UInt32] {
+            let image = try renderer.renderOffscreen(scene: scene, animationClock: 1)
+            let data = try #require(image.dataProvider?.data)
+            let bytes = try #require(CFDataGetBytePtr(data))
+            return withExtendedLifetime(data) {
+                (0..<(96 * 96)).map { i in
+                    let p = bytes + (16 + i / 96) * image.bytesPerRow + 4 * (16 + i % 96)
+                    return UnsafeRawPointer(p).loadUnaligned(as: UInt32.self)
+                }
+            }
+        }
+        let drawn = try pixels(layered)
+        let background = try pixels(bare)
+        let holes = zip(drawn, background).filter { $0 == $1 }.count
+        #expect(holes > 0 && holes < drawn.count)
+        for i in layered.meshes3D[plateIndex].mesh.vertices.indices {
+            layered.meshes3D[plateIndex].mesh.vertices[i].color.w = 0
+        }
+        let empty = try pixels(layered)
+        #expect(empty.elementsEqual(background))
+    }
+
+    @Test func glyphOverlayUsesOnlyTheNearestSurfaceAndPreservesUnmarkedPixels() throws {
+        let renderer = try renderer()
+        var ink = material
+        ink.glyphOverlay = true
+        ink.pattern = .counterflow
+        var plate = scene(ink)
+        plate.clearColor = ColorRGBA(hex: 0x334455)
+        for i in plate.meshes3D[0].mesh.vertices.indices {
+            let front = plate.meshes3D[0].mesh.vertices[i].normal.z > 0
+            plate.meshes3D[0].mesh.vertices[i].color = front ? [1, 0, 0, 1] : [0, 1, 0, 1]
+            plate.meshes3D[0].mesh.vertices[i].emissive = front ? 0.5 : 1
+        }
+        func draw(_ source: RenderScene, _ time: Double, reduced: Bool = false) throws -> [UInt32] {
+            let fx = CRTScreenEffect(enabled: false, reduceMotion: reduced)
+            let image = try renderer.renderOffscreen(scene: source, screenEffect: fx, animationClock: time)
+            let data = try #require(image.dataProvider?.data)
+            let bytes = try #require(CFDataGetBytePtr(data))
+            return withExtendedLifetime(data) {
+                (0..<(96 * 96)).map { i in
+                    let p = bytes + (16 + i / 96) * image.bytesPerRow + 4 * (16 + i % 96)
+                    return UnsafeRawPointer(p).loadUnaligned(as: UInt32.self)
+                }
+            }
+        }
+        var bare = plate
+        bare.meshes3D.removeAll()
+        let background = try draw(bare, 0)
+        let marks = try draw(plate, 0)
+        #expect(marks.contains(0xffff0000) && marks.contains(background[0]))
+        #expect(marks.allSatisfy { $0 == background[0] || $0 == 0xffff0000 })
+        #expect(try draw(plate, 0.25) != marks)
+        #expect(try draw(plate, 256) == marks)
+        #expect(try draw(plate, 0.25, reduced: true) == marks)
+        for i in plate.meshes3D[0].mesh.vertices.indices where plate.meshes3D[0].mesh.vertices[i].normal.z > 0 {
+            plate.meshes3D[0].mesh.vertices[i].color.w = 0
+        }
+        #expect(try draw(plate, 0) == background)
+        plate.meshes3D[0].mesh.indices.reverse()
+        #expect(try draw(plate, 0) == background)
+    }
+
     @Test func requestsFramesOnlyForAnimatedVisibleInk() throws {
         let renderer = try renderer()
         renderer.submit(scene: scene())
@@ -112,7 +192,7 @@ struct ReliefInkTests {
 extension ReliefInkTests {
     /// The front face is parallel to the viewport. Exclude its silhouette so
     /// that static edges cannot dominate the motion estimate. Y grows down.
-    @Test func inkMovesInTheDeclaredVerticalDirection() throws {
+    @Test(arguments: [false, true]) func inkMovesInTheDeclaredVerticalDirection(particlesOnly: Bool) throws {
         let renderer = try renderer()
         func intensity(_ scene: RenderScene, at time: Double) throws -> [Double] {
             let image = try renderer.renderOffscreen(scene: scene, animationClock: time)
@@ -129,6 +209,7 @@ extension ReliefInkTests {
             var ink = material
             ink.pattern = pattern
             ink.unit = 2
+            ink.particlesOnly = particlesOnly
             let plate = scene(ink)
             let first = try intensity(plate, at: 0)
             let next = try intensity(plate, at: 0.25)

@@ -40,6 +40,78 @@ private struct Pixels {
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
 struct SwiftalMetalTests {
+    @Test func crtInputMatchesRenderedTargetsAcrossTheScreen() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let size = Size2D(width: 320, height: 760)
+        let fx = CRTScreenEffect(curvature: 0.035, chromaticAberration: 0, bloom: 0)
+        let targets = [Point2D(x: 12, y: 16), .init(x: 308, y: 16), .init(x: 160, y: 380),
+                       .init(x: 12, y: 744), .init(x: 308, y: 744)]
+        let boxes = targets.map { Rect2D(x: $0.x - 3, y: $0.y - 3, width: 6, height: 6) }
+        for scale: Float in [1, 2] {
+            let scene = RenderScene(viewport: size, scale: scale, clearColor: .clear,
+                                    primitives: boxes.map { RenderPrimitive(frame: $0, kind: .roundedRect, fill: .cyan) })
+            renderer.submit(scene: scene)
+            renderer.setScreenEffect(fx)
+            let pixels = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: fx))
+            for (target, box) in zip(targets, boxes) {
+                var hits = 0
+                for y in Int((target.y - 32) * scale)...Int((target.y + 32) * scale) where y >= 0 && y < Int(size.height * scale) {
+                    for x in Int((target.x - 16) * scale)...Int((target.x + 16) * scale) where x >= 0 && x < Int(size.width * scale) {
+                        guard pixels.rgba(x, y) & 255 > 192 else { continue }
+                        let display = Point2D(x: (Float(x) + 0.5) / scale, y: (Float(y) + 0.5) / scale)
+                        #expect(box.contains(renderer.scenePoint(fromDisplay: display)))
+                        hits += 1
+                    }
+                }
+                #expect(hits >= 8)
+            }
+            #expect(renderer.scenePoint(fromDisplay: .zero).x < 0)
+            #expect(renderer.scenePoint(fromDisplay: targets[2]) == targets[2])
+            renderer.setScreenEffect(.off)
+            #expect(renderer.scenePoint(fromDisplay: targets[0]) == targets[0])
+        }
+    }
+
+    @MainActor @Test func appKitUsesOneCRTMappingForCursorClickAndDrag() throws {
+        let frame = NSRect(x: 0, y: 0, width: 320, height: 760)
+        let renderer = try MetalBackgroundRenderer()
+        let view = SwiftalMetalView(frame: frame, renderer: renderer)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: true)
+        window.contentView = view
+        let box = Rect2D(x: 4, y: 4, width: 14, height: 14)
+        renderer.submit(scene: RenderScene(viewport: .init(width: 320, height: 760),
+                                          hitRegions: [.init(nodeID: 1, frame: box, cursor: .pointingHand)]))
+        renderer.setScreenEffect(.init(curvature: 0.035))
+        let display = Point2D(x: 20, y: 30)
+        let target = renderer.scenePoint(fromDisplay: display)
+        #expect(!box.contains(display) && box.contains(target))
+        var hover: Point2D?, click: Point2D?
+        var events: [PointerEvent] = []
+        view.onPointerMove = { hover = $0 }
+        view.onPointerTap = { click = $0; return true }
+        view.onPointerEvent = { events.append($0); return true }
+        func mouse(_ type: NSEvent.EventType, _ point: Point2D) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: type, location: .init(x: CGFloat(point.x), y: frame.height - CGFloat(point.y)),
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 0))
+        }
+        let oldCursor = NSCursor.current
+        defer { oldCursor.set() }
+        view.mouseMoved(with: try mouse(.mouseMoved, display))
+        #expect(hover == target && NSCursor.current == .pointingHand)
+        view.mouseDown(with: try mouse(.leftMouseDown, display))
+        #expect(click == target && events.first?.location == target)
+        let end = Point2D(x: 25, y: 39)
+        let final = renderer.scenePoint(fromDisplay: end)
+        view.mouseDragged(with: try mouse(.leftMouseDragged, end))
+        #expect(events.last?.delta == Point2D(x: final.x - target.x, y: final.y - target.y))
+        view.mouseUp(with: try mouse(.leftMouseUp, end))
+        #expect(events.last?.location == final)
+        renderer.setScreenEffect(.off)
+        view.mouseMoved(with: try mouse(.mouseMoved, display))
+        #expect(hover == display && NSCursor.current == .arrow)
+    }
+
     @Test func envelopeWakesRenderer() throws {
         let renderer = try MetalBackgroundRenderer()
         let wakes = OSAllocatedUnfairLock(initialState: 0)

@@ -188,6 +188,17 @@ extension SwiftalView {
         modifier(.onHover(action))
     }
 
+    /// Receives the changed contacts in each host update. Each finger is captured
+    /// separately from its initial hit until release or cancellation, even outside
+    /// the view. Captured contacts do not also generate a tap, drag or scroll.
+    /// The first contact's handler owns the gesture until the last contact leaves.
+    /// Use a distinct `id(_:)` when replacing the surface at the same layout slot.
+    public func onTouches(_ handler: @escaping @Sendable ([TouchEvent]) -> Void) -> ModifiedContent<Self> {
+        var handlers = InteractionHandlers()
+        handlers.touches = handler
+        return modifier(.interaction(handlers))
+    }
+
     /// Receives every pointer event (any button) of a press that starts on this view. The press is
     /// **captured**: `.changed` / `.ended` keep arriving here until the button is released, even when the
     /// pointer leaves the view (or the window). Invoked on the main thread by `SwiftalHostView`.
@@ -358,6 +369,9 @@ extension ModifiedContent: ResolvableView {
 extension InteractionHandlers {
     /// Adds `other`'s handlers; closures already present on both sides are composed (both run).
     mutating func merge(_ other: InteractionHandlers) {
+        if let next = other.touches {
+            if let first = touches { touches = { first($0); next($0) } } else { touches = next }
+        }
         if let next = other.pointer {
             if let first = pointer { pointer = { first($0); next($0) } } else { pointer = next }
         }

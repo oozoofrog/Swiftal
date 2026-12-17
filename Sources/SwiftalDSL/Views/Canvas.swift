@@ -37,6 +37,17 @@ public struct PrimitiveEmitter: Sendable {
     private var localSpace: UInt32 = 0
 
     private(set) var particleAttraction: ParticleAttraction?
+    private(set) var particleMorphs: [ParticleMorph] = []
+
+    /// Draw an independent, clipped point cloud at this position in paint order.
+    public mutating func particleMorph(_ effect: ParticleMorph, in frame: Rect2D) {
+        guard effect.count > 0, frame.width > 0, frame.height > 0 else { return }
+        var marker = RenderPrimitive(frame: frame, kind: .circle, clipRect: frame,
+                                     streamID: UInt32(particleMorphs.count))
+        marker.styleFlags |= RenderPrimitive.morphBit
+        particleMorphs.append(effect)
+        emit(marker)
+    }
 
     /// Attract particles from the whole composited viewport to this canvas.
     /// The last visible declaration in scene traversal owns the effect.

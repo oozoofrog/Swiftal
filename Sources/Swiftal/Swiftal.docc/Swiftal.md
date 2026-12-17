@@ -2,12 +2,12 @@
 
 Build a Metal scene with declarative controls, live GPU data and glass effects.
 
-## Install Swiftal 0.18.0
+## Install Swiftal 0.19.0
 
 Use Swift 6.0+ and Metal on macOS 14+, iOS or iPadOS 17+, tvOS 17+ or visionOS 1+.
-Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.18.0`
+Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.19.0`
 and link the `Swiftal` library. For a SwiftPM manifest, use
-`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.18.0")`
+`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.19.0")`
 and add `.product(name: "Swiftal", package: "Swiftal")` to your app target.
 
 Include the SwiftPM resource bundle. macOS uses the precompiled Metal library
@@ -42,7 +42,7 @@ func installPanel(in controller: UIViewController) throws {
 Use stable focus IDs and labeled actions. iPhone and iPad use touch.
 Apple TV uses remote focus and Select. Apple Vision Pro uses indirect input in a
 2D window. Immersive spaces are outside the scope of this host.
-The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.18.0/Samples/Orbit/README.md)
+The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.19.0/Samples/Orbit/README.md)
 is a standalone SwiftPM client in the source release. From `Samples/Orbit`,
 run `./verify.sh ios "$UDID"` for a booted iPhone or iPad simulator.
 Replace `ios` with `tvos` or `visionos` and use the matching simulator ID.
@@ -52,6 +52,68 @@ process measurements are macOS-specific. `SwiftalProcessProbe.sample()` returns
 nil on UIKit platforms. Simulator builds omit drawable presentation timing.
 Use `host.engine` for scene state and `host.metalView.renderer` for renderer
 metrics. The UIKit view pauses drawing when its scene deactivates.
+
+## Embed a Metal surface with multi-touch input
+
+On iOS and iPadOS a single UIKit host can display a Metal scene between
+Swiftal layers. Give the producer and host the same Metal device. Use a
+single-sample 2D color texture with both `.renderTarget` and `.shaderRead` usage
+and premultiplied alpha. Resolve multisampled rendering into this texture.
+
+```swift
+import Metal
+import Swiftal
+
+@MainActor
+func makeSurface(context: SwiftalMetalContext, key: TextureKey,
+                 receive: @escaping @Sendable ([TouchEvent]) -> Void) throws -> SwiftalHostView {
+    try SwiftalHostView(context: context) {
+        Canvas { frame, out in
+            out.image(rect: frame, textureKey: key, contentMode: .stretch)
+        }
+        .onTouches(receive)
+    }
+}
+
+func publishCompletedFrame(_ texture: MTLTexture, context: SwiftalMetalContext,
+                           key: TextureKey, sequence: UInt64) {
+    context.textures.register(texture, for: TextureKey(key.name, revision: sequence))
+}
+```
+
+Assign increasing sequence numbers before submitting work. Publish only after
+the producer command buffer completes successfully. Registration wakes the
+renderer without a layout pass. An older revision cannot replace a newer one.
+Use a distinct key per surface and remove it from the registry on teardown.
+Keep published textures immutable while Swiftal may be sampling them. Replacing
+a key does not imply that earlier GPU reads have finished.
+
+The UIKit host delivers changed contacts to each receiving node in one
+synchronous callback on the main thread. Track contacts by `id`, independent
+of array order. Insert on `.began`, update on `.changed` and remove on
+`.ended` or `.cancelled`. Stationary contacts are omitted. A finger stays
+with its initial node even outside its bounds. A control above the surface
+can still receive a tap or drag from another finger.
+
+Lifting or cancelling one finger leaves the others active. Until the last
+finger leaves a node, new contacts on that node join the original callback.
+Layout changes update local coordinates without changing that callback.
+Use a stable `.id(surfaceID)` to distinguish surfaces that share a layout
+slot. Removing the node or changing its identity cancels its contacts once.
+The UIKit host delivers these cancellations on its next geometry update or
+before the next input batch, even if the old identity has already returned.
+
+`location` and `delta` are in scene points. `localLocation` accounts for scroll
+and transforms. For the stretched full texture above, divide its x and y by
+the corresponding nonzero dimensions of `nodeSize` to obtain normalized
+coordinates. Values may leave the unit interval during capture. For aspect
+fit, fill or a cropped UV rectangle, also invert that image mapping.
+`timestamp` is in seconds. A synthetic cancellation retains the last sample time.
+
+Custom hosts can call `SwiftalEngine.handleTouches(_:)` with a batch of changed
+contacts and forward only unclaimed IDs to legacy controls. Serialize calls on
+the input thread. The next batch delivers pending cancellations before new
+contacts. Call `cancelTouches()` on teardown to finish all outstanding contacts.
 
 ## Set up a standalone macOS executable
 
@@ -66,7 +128,7 @@ let package = Package(
     name: "Lens",
     platforms: [.macOS(.v14)],
     dependencies: [
-        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.18.0")
+        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.19.0")
     ],
     targets: [
         .executableTarget(name: "Lens", dependencies: [
@@ -232,7 +294,7 @@ func makeEditorHost() throws -> SwiftalHostView {
 Use `document.onChange` to observe edits outside marked composition.
 `try document.rtfd()` exports styled text and attachments. Restore trusted
 local data with `try RichTextDocument(rtfd: data)`. See the
-[Notes sample](https://github.com/oozoofrog/Swiftal/blob/v0.18.0/Samples/Notes/README.md)
+[Notes sample](https://github.com/oozoofrog/Swiftal/blob/v0.19.0/Samples/Notes/README.md)
 for formatting commands, tables, attachments, search and local persistence.
 
 ## Choose the glass source
@@ -280,7 +342,7 @@ The initializer returns nil for detached views, a hidden or minimized source win
 a hidden source view or no overlap. Partial overlap clips the image.
 For a known placement, `WindowBackdrop(key:frame:)` takes the entire source
 rectangle in receiver points, including negative origins. It does not copy pixels.
-For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.18.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
+For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.19.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
 
 ### Experimental macOS WindowServer composition
 
@@ -303,6 +365,54 @@ WindowServer composites external content without giving those pixels to Swiftal.
 They therefore never appear in offscreen renders. The demo's photo picker reads
 a file selected with `NSOpenPanel`. A sandboxed app needs user-selected file
 read access for that feature.
+
+## Particle morphs
+
+Prepare `ParticleCloud` once per shape. Text uses Core Text shaping, font fallback
+and a single-line mask. Smaller positive spacing samples finer detail. The mask
+is limited to 1024 × 384 samples. The stroke effect follows connected ink and
+approximates drawing order. For exact order, use `ParticleCloud(points:)` with
+ordered coordinates centered at the origin and positive y pointing down.
+
+A `ParticleMorph` pairs points by rank, repeating samples from the smaller cloud.
+An empty endpoint emits nothing. Each canvas can place multiple morphs. They
+respect their own frame, paint order, parent opacity and clipping. The renderer
+reuses the paired buffer across animation frames. Reduce Motion shows the source.
+
+| Stage | Choices | Controls |
+| --- | --- | --- |
+| Split | `.strokes`, `.burst`, `.wind` | `stagger` sets the fraction used for progressive release |
+| Travel | `.orbit`, `.vortex`, `.wave`, `.freeFlight` | `spread` scales the flight area, `turns` controls orbit and vortex rotation |
+| Gather | `.strokes`, `.together`, `.spring` | `stagger` sets arrival delays, `elasticity` scales overshoot |
+
+Each leg holds for 1.25 seconds, splits for 1.25, travels for 2.25 and gathers
+for 1.25. Supply `ParticleMorph.Timing` to override those durations. The return
+leg exchanges endpoints with the same seed and particle identities. Colors use
+`color` and `accent`. A positive `radius` sets the disc radius in canvas points.
+
+Keep the effect in a signal or other persistent state. `transition(to:)` blends
+trajectories for 0.35 seconds by default, including when another edit interrupts
+a blend. `setSpeed(_:)` preserves the current phase. Zero pauses the playhead
+while a pending style change can still finish. `restart()` resets the phase.
+
+```swift
+import Swiftal
+
+struct MorphControls: SwiftalView {
+    let effect = Signal(ParticleMorph(from: .init(text: "A"), to: .init(text: "B")))
+
+    var body: some SwiftalView {
+        let current = effect.value
+        VStack {
+            Canvas { frame, out in out.particleMorph(current, in: frame) }
+            Button("Vortex") {
+                effect.update { $0.transition(to: .init(split: .wind, motion: .vortex, gather: .spring)) }
+            }
+            Button("Half speed") { effect.update { $0.setSpeed(0.5) } }
+        }
+    }
+}
+```
 
 ## Particle effects and mesh ink
 
@@ -379,6 +489,112 @@ Debug depth bypasses ink. To prepare geometry offline, call
 Points behind the plane keep their depth and receive perspective scaling.
 Points on or in front of it project onto the plane at unit scale. The returned
 `flatness` rises smoothly from zero to one through the transition depth.
+
+### Anchored glyph particles
+
+Use `ReliefInk.anchoredGlyphs(center:unit:)` on a mesh with positive emissive
+weights to keep a screen-space pattern in place while individual cells light up.
+The grid center and cell width are in points. The following example uses the
+factory defaults for coverage, animation, activity and intensity.
+
+```swift
+import Swiftal
+
+var plate = Mesh3D.box(center: [96, 80, 0], size: [176, 144, 4],
+                       color: ColorRGBA(hex: 0x305880), emissive: 0.8)
+for i in plate.vertices.indices { plate.vertices[i].isUnlit = true }
+plate.reliefInk = .anchoredGlyphs(center: [96, 80], unit: 7)
+```
+
+The factory enables `particlesOnly` and `glyphOverlay`. With a fixed mesh and
+camera, the animation changes only RGB. Glyph positions, symbols, transparent
+gaps and alpha stay fixed. `amount` defaults to 1 and controls coverage together
+with emissive weight and vertex alpha.
+
+- `activity` defaults to 0.5. It selects the fraction of cells eligible for
+  intermittent highlights. Eligible cells brighten at different times.
+- `intensity` defaults to 0.7 and controls the strength of each highlight.
+- Both controls clamp to 0...1. Nonfinite values become zero. Setting either
+  control to zero, passing `animated: false` or enabling Reduce Motion keeps
+  the glyphs at their base color.
+
+To switch an existing glyph overlay in place, set
+`ink.glyphMotion = .anchored(activity: 0.2, intensity: 0.9)`. Anchored mode
+ignores `pattern`. Set `glyphMotion = .stream` to restore directional motion,
+the default for existing materials. Without `glyphOverlay`, `glyphMotion` has
+no effect on world-space ink.
+
+### Local motion and convergence
+
+Use `.tremor` for small, independent displacements within each cell. The color
+and glyph stay constant. Activity selects eligible cells and intensity scales
+the displacement. Reduce Motion keeps all strokes at rest.
+
+```swift
+plate.reliefInk?.glyphMotion = .tremor(activity: 0.14, intensity: 0.76)
+```
+
+During an uncommitted `.orbit`, an isolated foreground mesh with anchored or
+trembling glyphs can opt into a sparse spiral. Choose occupied sites on that
+mesh. Coordinates are offsets from the attractor in points. The length spans
+both tips of the vertical flash. Gathering is limited to a radius of 64
+backing pixels. The first spiral begins 3.6 seconds into the hold. Each
+event lasts 1.6 seconds, with 16 to 28 seconds between starts. Committing
+the orbit or enabling Reduce Motion cancels the event.
+
+```swift
+flow.convergence = .init(offsets: [[42, -32], [-35, -26]], radius: 18, length: 128)
+```
+
+### Stationary afterglow
+
+Use `ParticleAttraction.Afterglow` for a local color shift on an animated
+anchored or trembling glyph mesh. The selected marks keep their positions
+and alpha. Offsets are relative to the attractor and the full vertical
+span is in points. The first highlight begins 0.22 seconds into the hold.
+It builds for 0.94 seconds, stays level for 0.44 seconds and fades over
+1.82 seconds. Later highlights rotate through the sites in quiet intervals
+between convergences. Committing the orbit or reducing motion ends the effect.
+
+```swift
+flow.afterglow = .init(offsets: [[36, -16], [-30, -18]], length: 88)
+```
+
+### Glass optics around the emitter
+
+Give an `OrbitLight` a `prism` to turn on the projected glass, grazing
+reflections and refracted grid. Match the initial orientation (quaternion
+in xyzw order), angular velocity in turns per second and focal distance
+of the rigid spinning points. The light uses the same pivot and clock.
+The refraction is a stylized projection on occupied glyphs. It does not
+fill holes in the mesh. The core, optical flare and glass have their own
+local coverage. Leave `prism` unset to keep diffuse lighting alone.
+
+```swift
+var light = ParticleAttraction.OrbitLight(ambient: ColorRGBA(hex: 0xe23851), emission: ColorRGBA(hex: 0x38cfff))
+light.prism = .init(side: 16, axis: [0, 1, 0], orientation: [0, 0, 0, 1],
+                    rate: 0.25, focalDistance: 72, liftAbove: 60)
+flow.orbitLight = light
+```
+
+### Diffuse light on a stationary mesh
+
+Use `ParticleAttraction.OrbitLight.diffuseColor` to bake a nearby emitter's
+tint into a vertex before projection. The position, normal and source must
+share a coordinate space. Choose a radius in model units. A mask of zero
+leaves the ambient color untouched.
+
+```swift
+let light = ParticleAttraction.OrbitLight(ambient: ColorRGBA(hex: 0xb64250),
+                                           emission: ColorRGBA(hex: 0x86d9ff))
+let lit = light.diffuseColor(at: [1, 3, 0], normal: [0, -1, 0],
+                             source: [0, 0, 0], radius: 8, strength: 0.12)
+```
+
+The tint falls off with distance and surface angle. Back-facing surfaces and
+points outside the radius keep their ambient color. The result preserves
+ambient alpha. For a pulsing orbit, assign the same light to `orbitLight` and
+use the baked colors on the foreground glyph mesh.
 
 ## Render offscreen with Metal
 

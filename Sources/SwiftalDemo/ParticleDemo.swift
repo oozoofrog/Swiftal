@@ -2,6 +2,7 @@ import Foundation
 import Swiftal
 
 struct ParticleDemo: SwiftalView {
+    private let morph = Signal<MorphDemo?>(nil)
     private let effect: Signal<ParticleAttraction>
     private let selection: Signal<ParticleAttraction.Preset>
     private let close: @Sendable () -> Void
@@ -11,6 +12,11 @@ struct ParticleDemo: SwiftalView {
         selection = Signal(preset)
         effect = Signal(.init(preset: preset, center: .zero, pulseStart: start))
         self.close = close
+        if CommandLine.arguments.contains("--morph") { openMorph() }
+    }
+
+    private func openMorph() {
+        morph.value = MorphDemo { [weak morph] in morph?.value = nil }
     }
 
     private func select(_ preset: ParticleAttraction.Preset) {
@@ -26,16 +32,26 @@ struct ParticleDemo: SwiftalView {
     }
 
     var body: some SwiftalView {
+        if let demo = morph.value {
+            demo
+        } else {
+            presetsPanel
+        }
+    }
+
+    private var presetsPanel: some SwiftalView {
         let flow = effect.value
         let preset = selection.value
         let presets = ParticleAttraction.Preset.allCases
         let shapes = ParticleAttraction.Shape.allCases
-        VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 Text("Particles").font(.init(size: 24, weight: .bold)).foregroundColor(.white)
                 Text(preset.rawValue.uppercased()).font(.init(size: 12, weight: .bold, monospaced: true))
                     .foregroundColor(.cyan)
                 Spacer()
+                Button("글자 전환", action: openMorph)
+                    .accessibility(label: "글자 전환", pressAction: openMorph)
                 Button("Replay", action: replay)
                 Button("Reset") { select(preset) }
                 Button("Dashboard", action: close)

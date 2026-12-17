@@ -418,6 +418,12 @@ final class CanvasNode: LayoutNode {
             emitter.particleAttraction = flow
         }
         for var primitive in canvas.primitives {
+            if primitive.isMorph {
+                let local = Int(primitive.streamID)
+                guard canvas.particleMorphs.indices.contains(local), emitter.opacity > 0 else { continue }
+                primitive.streamID = UInt32(emitter.particleMorphs.count)
+                emitter.particleMorphs.append(canvas.particleMorphs[local])
+            }
             (primitive.scrollGroup, primitive.clipRect) = resolve(primitive.scrollGroup, clip: primitive.clipRect)
             primitive.opacity *= emitter.opacity
             primitive.zIndex = primitive.zIndex &+ emitter.zIndex

@@ -180,6 +180,7 @@ public struct RenderPrimitive: Equatable, Sendable {
 }
 
 public struct TextRun: Equatable, Sendable {
+    package var spans: [Markdown.Span] = []
     public var scrollGroup: UInt32
     /// See `RenderPrimitive.paintSegment`.
     package var paintSegment: UInt32 = 0

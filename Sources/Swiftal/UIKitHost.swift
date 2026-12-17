@@ -7,6 +7,12 @@ import SwiftalMetal
 /// Hosts a Swiftal scene in a UIKit window. Layout and rendering run off the main thread.
 @MainActor
 public final class SwiftalHostView: UIView {
+    private lazy var editor = UIKitTextEditor(engine: engine)
+    public var activeTextEditor: UIView? { editor.view }
+    public var editingTextInputID: String? { engine.editingTextInputID }
+    public func beginTextEditing(id: String) { engine.beginTextEditing(id: id) }
+    public func endTextEditing() { engine.endTextEditing() }
+
     public let engine: SwiftalEngine
     public let metalView: SwiftalMetalView
 
@@ -30,6 +36,20 @@ public final class SwiftalHostView: UIView {
         addSubview(metalView)
         metalView.onViewportChange = { [weak engine] size, scale in
             engine?.setViewport(size, scale: scale)
+        }
+        engine.onBeginTextEditing = { [weak self] region in
+            Task { @MainActor in
+                guard let self else { return }
+                self.editor.begin(region, in: self)
+                self.updateElements()
+            }
+        }
+        engine.onEndTextEditing = { [weak self] id in
+            Task { @MainActor in
+                guard let self, self.editor.id == id, self.engine.editingTextInputID != id else { return }
+                self.editor.remove()
+                self.updateElements()
+            }
         }
         engine.onGeometryChange = { [weak self] in
             Task { @MainActor in self?.updateElements() }
@@ -76,6 +96,7 @@ public final class SwiftalHostView: UIView {
         let event = PointerEvent(phase: phase, location: location, delta: phase == .began ? .zero : delta)
         switch phase {
         case .began:
+            if editor.view != nil { engine.endTextEditing() }
             origin = location
             dragged = false
             captured = engine.handlePointer(event)
@@ -111,6 +132,7 @@ public final class SwiftalHostView: UIView {
     private func updateElements() {
         guard let scene = engine.latestScene else { return }
         let spaces = engine.currentSpaces()
+        editor.reposition()
         var elements: [Any] = []
         #if os(tvOS) || os(visionOS)
         let needsInitialFocus = targets.isEmpty
@@ -121,6 +143,10 @@ public final class SwiftalHostView: UIView {
             let rect = scene.visibleRect(node.frame, clipRect: node.clipRect, group: node.scrollGroup, spaces: spaces)
             guard rect.width > 0, rect.height > 0 else { continue }
             let frame = CGRect(x: CGFloat(rect.x), y: CGFloat(rect.y), width: CGFloat(rect.width), height: CGFloat(rect.height))
+            if node.role == .textField, let active = editor.view, editor.id == node.identifier {
+                elements.append(active)
+                continue
+            }
             let element: NSObject
             #if os(tvOS) || os(visionOS)
             if node.pressAction != nil {

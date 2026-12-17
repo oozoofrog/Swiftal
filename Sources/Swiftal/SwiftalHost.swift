@@ -320,6 +320,7 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
         engine.onGeometryChange = { [weak self] in
             Self.onMain {
                 self?.repositionEditor()
+                self?.positionRichEditors()
                 self?.updateWindowGlass()
             }
         }
@@ -342,6 +343,28 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
         super.layout()
         updateWindowGlass()
         repositionEditor()
+        positionRichEditors()
+    }
+
+    private var richViews: [ObjectIdentifier: NSScrollView] = [:]
+
+    private func positionRichEditors() {
+        let placements = engine.richEditors
+        guard !placements.isEmpty || !richViews.isEmpty else { return }
+        let spaces = engine.currentSpaces()
+        var old = richViews
+        richViews.removeAll(keepingCapacity: true)
+        for placement in placements {
+            let key = ObjectIdentifier(placement.document)
+            let scroll = old.removeValue(forKey: key) ?? placement.document.scrollView
+            let space = spaces.indices.contains(Int(placement.group)) ? spaces[Int(placement.group)] : .identity
+            let visible = space.visible(placement.frame.intersected(with: placement.clip))
+            scroll.isHidden = visible.width <= 0 || visible.height <= 0
+            if !scroll.isHidden { scroll.frame = appKitRect(visible) }
+            if scroll.superview !== self { addSubview(scroll, positioned: .above, relativeTo: metalView) }
+            richViews[key] = scroll
+        }
+        for scroll in old.values { scroll.removeFromSuperview() }
     }
 
     // MARK: Menus
@@ -382,6 +405,7 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
     private var editorFontScale: Float = 0
 
     private func showEditor(_ region: TextInputRegion) {
+        guard engine.editingTextInputID == region.id, editingRegion?.id != region.id else { return }
         removeEditorView()
         editingRegion = region
         editorFontScale = 0
@@ -489,10 +513,10 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
     }
 
     public func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard control === activeTextEditor, let id = editingRegion?.id else { return false }
+        guard control === activeTextEditor, !textView.hasMarkedText(), let id = editingRegion?.id else { return false }
         if selector == #selector(NSResponder.insertNewline(_:)) {
             engine.commitTextInput(id: id, text: (control as? NSTextField)?.stringValue ?? "")
-            engine.endTextEditing()
+            if engine.editingTextInputID == id { engine.endTextEditing() }
             return true
         }
         if selector == #selector(NSResponder.cancelOperation(_:)) {
@@ -514,7 +538,7 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
     }
 
     public func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard (activeTextEditor as? NSScrollView)?.documentView === textView else { return false }
+        guard (activeTextEditor as? NSScrollView)?.documentView === textView, !textView.hasMarkedText() else { return false }
         if selector == #selector(NSResponder.cancelOperation(_:)) {
             engine.endTextEditing()
             return true

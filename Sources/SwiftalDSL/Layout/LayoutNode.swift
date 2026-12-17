@@ -221,6 +221,7 @@ final class SpacerNode: LayoutNode {
 // MARK: - Leaves
 
 final class TextNode: LayoutNode {
+    let spans: [Markdown.Span]
     let text: String
     let font: FontSpec
     let color: ColorRGBA
@@ -229,9 +230,10 @@ final class TextNode: LayoutNode {
     let truncationMode: TextTruncationMode
     let measurer: any TextMeasurer
 
-    init(id: UInt64, text: String, font: FontSpec, color: ColorRGBA, alignment: TextAlignment,
+    init(id: UInt64, text: String, spans: [Markdown.Span] = [], font: FontSpec, color: ColorRGBA, alignment: TextAlignment,
          lineLimit: Int?, truncationMode: TextTruncationMode, measurer: any TextMeasurer) {
         self.text = text
+        self.spans = spans
         self.font = font
         self.color = color
         self.alignment = alignment
@@ -244,11 +246,15 @@ final class TextNode: LayoutNode {
     /// Single-line ideal size, wrapping only when a finite width smaller than the ideal is proposed.
     override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
         let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        if !spans.isEmpty {
+            return CoreTextMeasurer.layout(text, font: font, width: width, limit: lineLimit,
+                                           mode: truncationMode, spans: spans).size
+        }
         return measurer.measure(text, font: font, maxWidth: width, lineLimit: lineLimit, truncationMode: truncationMode)
     }
 
     override func emit(_ emitter: Emitter) {
-        emitter.textRuns.append(TextRun(
+        var run = TextRun(
             text: text,
             frame: frame,
             font: font,
@@ -258,7 +264,9 @@ final class TextNode: LayoutNode {
             clipRect: emitter.clip,
             zIndex: emitter.zIndex,
             nodeID: id, scrollGroup: emitter.space, lineLimit: lineLimit, truncationMode: truncationMode
-        ))
+        )
+        run.spans = spans
+        emitter.textRuns.append(run)
     }
 }
 

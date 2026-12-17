@@ -1321,9 +1321,10 @@ fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *ite
     return mix(result, float4(.88f,.96f,1,1), shine);
 }
 
-struct Glyph { float4 frame, clip, color, uv; uint scrollGroup; };
+struct Glyph { float4 frame, clip, color, uv; uint scrollGroup, intrinsicColor; };
 static_assert(sizeof(Glyph) == 80, "Glyph stride must match GlyphQuad");
 struct GlyphVertex {
+    uint intrinsicColor [[flat]];
     float4 position [[position]];
     float2 point, uv;
     float4 clip [[flat]], color [[flat]];
@@ -1341,7 +1342,7 @@ vertex GlyphVertex glyphVertex(uint v [[vertex_id]], uint i [[instance_id]],
         color.a *= saturate(layers[sp.layer - 1].params.x);
         color.rgb *= saturate(layers[sp.layer - 1].params.z);
     }
-    return {place(point * sp.scale + sp.translate,sp,u,layers),point,g.uv.xy+corner(v)*g.uv.zw,contentClip(g.clip,sp),color};
+    return {g.intrinsicColor,place(point * sp.scale + sp.translate,sp,u,layers),point,g.uv.xy+corner(v)*g.uv.zw,contentClip(g.clip,sp),color};
 }
 fragment float4 ink(GlyphVertex in [[stage_in]], texture2d<float> atlas [[texture(0)]],
                     constant Uniforms &base [[buffer(2)]],
@@ -1349,7 +1350,8 @@ fragment float4 ink(GlyphVertex in [[stage_in]], texture2d<float> atlas [[textur
     Uniforms u = envelope(base,anim);
     if (outside(in.point,in.clip)) discard_fragment();
     constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
-    return phosphor(premul(in.color)*atlas.sample(linearSampler,in.uv).r, u);
+    float4 texel = atlas.sample(linearSampler,in.uv);
+    return phosphor(premul(in.color) * (in.intrinsicColor ? texel : float4(texel.r)), u);
 }
 
 fragment float4 wave(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],

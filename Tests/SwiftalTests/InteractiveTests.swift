@@ -677,3 +677,92 @@ struct InteractiveTests {
         #expect(host.activeTextEditor == nil)
     }
 }
+
+extension InteractiveTests {
+    @Test @MainActor func markedTextSurvivesReactivationAndDoesNotSubmit() async throws {
+        let commits = Log<String>()
+        let draft = Signal("")
+        let host = try await makeHost(TextField(id: "name", text: draft.value,
+            onChange: { draft.value = $0 }, onCommit: { commits.append($0) }), width: 280, height: 50)
+        #expect(host.engine.beginTextEditing(id: "name"))
+        let field = try #require(host.activeTextEditor as? NSTextField)
+        let input = NSTextView()
+        input.setMarkedText("ㅎ", selectedRange: NSRange(location: 1, length: 0),
+                            replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(input.hasMarkedText())
+        #expect(!host.control(field, textView: input, doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        #expect(commits.values.isEmpty)
+        #expect(host.engine.beginTextEditing(id: "name"))
+        #expect(host.activeTextEditor === field)
+        input.unmarkText()
+        field.stringValue = "한글 👩🏽‍💻 日本語 مرحبا"
+        host.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        #expect(draft.value == field.stringValue)
+        #expect(host.control(field, textView: input, doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        #expect(commits.values == [draft.value])
+    }
+
+    @Test @MainActor func secureFieldMasksExtendedGraphemes() async throws {
+        let secret = "한👨‍👩‍👧‍👦e\u{301}🇰🇷"
+        let host = try await makeHost(TextField(id: "pin", text: secret, isSecure: true), width: 200, height: 50)
+        let scene = try #require(host.engine.latestScene)
+        #expect(scene.textRuns.map(\.text) == ["••••"])
+        #expect(scene.accessibilityNodes.first?.value == nil)
+    }
+
+    @Test func emojiRetainsIntrinsicColorBesideMonochromeGlyphs() throws {
+        let result = try SwiftalSnapshot.render(
+            root: Text("A😀한").font(FontSpec(size: 36)).foregroundColor(.white),
+            viewport: Size2D(width: 160, height: 64), scale: 1)
+        let pixels = Bitmap(result.image)
+        #expect(pixels.count(0..<160, 0..<64) { $0.r > 180 && $0.g > 100 && $0.b < 85 } > 50)
+        #expect(pixels.count(0..<160, 0..<64) { min($0.r, $0.g, $0.b) > 220 } > 60)
+    }
+
+    @Test func markdownPreservesUnicodeAndInlineStyles() throws {
+        let source = "# 한글 👩🏽‍💻\n\n**Bold** *italic* `code` [東京](https://example.org)\n\n- مرحبا\n- e\u{301}"
+        #expect(Text(source).content == source)
+        let formatted = Text(markdown: source)
+        #expect(formatted.content == "한글 👩🏽‍💻\nBold italic code 東京\n• مرحبا\n• e\u{301}")
+        func pixels(_ text: Text) throws -> Data {
+            try SwiftalSnapshot.render(root: text.font(FontSpec(size: 18)).frame(width: 180, height: 64),
+                viewport: Size2D(width: 180, height: 64), scale: 1).image.dataProvider!.data! as Data
+        }
+        let plain = try pixels(Text("Hello"))
+        for source in ["**Hello**", "*Hello*", "`Hello`", "# Hello"] {
+            let styled = Text(markdown: source)
+            #expect(styled.content == "Hello")
+            #expect(try pixels(styled) != plain)
+        }
+        #expect(try pixels(Text(markdown: "**Hello** world\nnext", lineLimit: 1)) != pixels(Text("Hello world\nnext", lineLimit: 1)))
+    }
+}
+
+extension InteractiveTests {
+    @Test @MainActor func editingMarkdownUpdatesPreviewWithoutReplacingEditor() async throws {
+        let source = Signal("Original")
+        let host = try SwiftalHostView {
+            VStack {
+                TextArea(id: "draft", text: source.value, onChange: { source.value = $0 }).frame(height: 90)
+                Text(markdown: source.value)
+            }
+        }
+        host.setFrameSize(NSSize(width: 320, height: 260))
+        host.metalView.setFrameSize(host.bounds.size)
+        await host.engine.waitUntilIdle()
+        host.beginTextEditing(id: "draft")
+        let editor = try #require((host.activeTextEditor as? NSScrollView)?.documentView as? NSTextView)
+        editor.string = "# 한글\n\n**👩🏽‍💻** and *東京*"
+        editor.setSelectedRange(NSRange(location: 3, length: 0))
+        host.textDidChange(Notification(name: NSText.didChangeNotification, object: editor))
+        await host.engine.waitUntilIdle()
+        let scene = try #require(host.engine.latestScene)
+        #expect(scene.textRuns.map(\.text) == ["한글\n👩🏽‍💻 and 東京"])
+        #expect(scene.textInputRegions.first?.text == editor.string)
+        #expect((host.activeTextEditor as? NSScrollView)?.documentView === editor)
+        #expect(editor.selectedRange().location == 3)
+        host.endTextEditing()
+        await host.engine.waitUntilIdle()
+        #expect(host.engine.latestScene?.textRuns.first?.text == source.value)
+    }
+}

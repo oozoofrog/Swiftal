@@ -6,6 +6,7 @@ import SwiftalCore
 struct GlyphQuad {
     var frame, clip, color, uv: SIMD4<Float>
     var scrollGroup: UInt32
+    var intrinsicColor: UInt32 = 0
 }
 
 /// Never mutated after publication. Flight slots keep only weak references.
@@ -35,10 +36,12 @@ final class GlyphAtlas {
         let width: Float
         let limit: Int?
         let mode: TextTruncationMode
+        let spans: [Markdown.Span]
     }
     fileprivate struct ShapedGlyph {
         let font: CTFont
         let glyph: CGGlyph
+        let intrinsicColor: Bool
         let x: CGFloat
         let y: CGFloat
     }
@@ -47,7 +50,9 @@ final class GlyphAtlas {
         let baseline: CGFloat
         let glyphs: [ShapedGlyph]
     }
-    private enum Packing: Error { case full }
+    private enum Packing: Error { case full, needsColor }
+    private var usesRGBA = false
+    private var stride: Int { side * (usesRGBA ? 4 : 1) }
 
     private static let maxShapedEntries = 512
 
@@ -86,17 +91,17 @@ final class GlyphAtlas {
     /// published shared texture can overlap GPU reads, never GPU writes.
     private func writableTexture(device: MTLDevice) throws -> MTLTexture {
         if let texture, page == nil { return texture }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm,
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: usesRGBA ? .rgba8Unorm : .r8Unorm,
             width: side, height: side, mipmapped: false)
         desc.storageMode = .shared
         desc.usage = .shaderRead
         guard let next = device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
         if let page {
             let region = MTLRegionMake2D(0, 0, side, side)
-            try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: side * side) { bytes in
+            try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: stride * side) { bytes in
                 guard let base = bytes.baseAddress else { throw MetalRenderError.allocation }
-                page.texture.getBytes(base, bytesPerRow: side, from: region, mipmapLevel: 0)
-                next.replace(region: region, mipmapLevel: 0, withBytes: base, bytesPerRow: side)
+                page.texture.getBytes(base, bytesPerRow: stride, from: region, mipmapLevel: 0)
+                next.replace(region: region, mipmapLevel: 0, withBytes: base, bytesPerRow: stride)
             }
         }
         page = nil
@@ -129,6 +134,11 @@ final class GlyphAtlas {
                 if page == nil { page = GlyphPage(try writableTexture(device: device), scale: scale) }
                 lastRuns = runs
                 return (quads, runEnds, true)
+            } catch Packing.needsColor {
+                // Repack once on the first color glyph. Plain-text pages stay single-channel.
+                clear()
+                usesRGBA = true
+                retryEmpty = false
             } catch Packing.full {
                 // Rebuild the entire batch so no previously emitted UVs become stale.
                 clear()
@@ -144,20 +154,21 @@ final class GlyphAtlas {
 
     private func shapedLines(for run: TextRun) -> [ShapedLine] {
         let key = ShapedKey(text: run.text, font: run.font, width: run.frame.width,
-                            limit: run.lineLimit, mode: run.truncationMode)
+                            limit: run.lineLimit, mode: run.truncationMode, spans: run.spans)
         if let hit = lines.cache[key] {
             shapedHitCount &+= 1
             return hit
         }
         shapeMissCount &+= 1
         let layout = CoreTextMeasurer.layout(run.text, font: run.font, width: run.frame.width,
-                                             limit: run.lineLimit, mode: run.truncationMode)
+                                             limit: run.lineLimit, mode: run.truncationMode, spans: run.spans)
         let result = layout.rows.map { row in
             let line = row.line
             var shapedGlyphs = [ShapedGlyph]()
             for shaped in CTLineGetGlyphRuns(line) as! [CTRun] {
                 let attributes = CTRunGetAttributes(shaped) as NSDictionary
                 let actual = attributes[kCTFontAttributeName] as! CTFont
+                let intrinsic = CTFontGetSymbolicTraits(actual).contains(.traitColorGlyphs)
                 let count = CTRunGetGlyphCount(shaped)
                 guard count > 0 else { continue }
                 var glyphs = [CGGlyph](repeating: 0, count: count)
@@ -166,7 +177,8 @@ final class GlyphAtlas {
                 CTRunGetPositions(shaped, CFRange(), &positions)
                 shapedGlyphs.reserveCapacity(shapedGlyphs.count + count)
                 for i in glyphs.indices {
-                    shapedGlyphs.append(ShapedGlyph(font: actual, glyph: glyphs[i], x: positions[i].x, y: positions[i].y))
+                    shapedGlyphs.append(ShapedGlyph(font: actual, glyph: glyphs[i], intrinsicColor: intrinsic,
+                                                     x: positions[i].x, y: positions[i].y))
                 }
             }
             return ShapedLine(width: row.width, baseline: row.baseline - CGFloat(layout.size.height) / 2,
@@ -198,6 +210,8 @@ final class GlyphAtlas {
         let clip = run.clipRect.vector
         let scaleFloat = Float(scale)
         for item in shaped.glyphs {
+            let intrinsic = item.intrinsicColor
+            if intrinsic && !usesRGBA { throw Packing.needsColor }
             let entry = try rasterize(Key(font: item.font, glyph: item.glyph), device: device)
             guard entry.offset.z > 0 else { continue }
             let px = ((left + item.x) * scale).rounded()
@@ -208,7 +222,8 @@ final class GlyphAtlas {
             guard crop.z > 0, crop.w > 0 else { continue }
             let ratio = SIMD4(entry.uv.z, entry.uv.w, entry.uv.z, entry.uv.w) / SIMD4(frame.z, frame.w, frame.z, frame.w)
             let uv = entry.uv + (crop - frame) * ratio
-            quads.append(GlyphQuad(frame: crop, clip: clip, color: color, uv: uv, scrollGroup: min(run.scrollGroup, 0xFFFF)))
+            quads.append(GlyphQuad(frame: crop, clip: clip, color: intrinsic ? SIMD4(1, 1, 1, color.w) : color,
+                                   uv: uv, scrollGroup: min(run.scrollGroup, 0xFFFF), intrinsicColor: intrinsic ? 1 : 0))
         }
     }
 
@@ -229,10 +244,11 @@ final class GlyphAtlas {
         }
         guard w <= side, y + h <= side else { throw Packing.full }
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
-            bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
+            bytesPerRow: usesRGBA ? 4 * w : w,
+            space: usesRGBA ? CGColorSpaceCreateDeviceRGB() : CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: usesRGBA ? CGImageAlphaInfo.premultipliedLast.rawValue : 0),
             let bytes = ctx.data else { throw MetalRenderError.allocation }
-        ctx.setFillColor(gray: 0, alpha: 1)
-        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
         ctx.setAllowsFontSmoothing(false)
         ctx.setFillColor(gray: 1, alpha: 1)
         ctx.translateBy(x: -left, y: -bottom)
@@ -240,7 +256,7 @@ final class GlyphAtlas {
         var origin = CGPoint.zero
         CTFontDrawGlyphs(key.font, &glyph, &origin, 1, ctx)
         try writableTexture(device: device).replace(region: MTLRegionMake2D(x, y, w, h), mipmapLevel: 0,
-                         withBytes: bytes, bytesPerRow: w)
+                         withBytes: bytes, bytesPerRow: ctx.bytesPerRow)
         let entry = Entry(offset: SIMD4(Float(left), -Float(top), Float(w), Float(h)),
                           uv: SIMD4(Float(x), Float(y), Float(w), Float(h)) / Float(side))
         x += w

@@ -1,8 +1,7 @@
 import SwiftalCore
 
-/// Single-line text field. Renders through the GPU glyph atlas while idle (zero AppKit views); on click
-/// `SwiftalHostView` overlays a native `NSTextField` / `NSSecureTextField` at the exact frame so IME
-/// composition (e.g. Korean), selection, copy / paste, undo and AX editing are fully native.
+/// Single-line text field. Swiftal draws idle text and overlays a native AppKit or UIKit
+/// editor for IME composition, selection, clipboard operations and secure entry.
 /// `onChange` fires on every edit, `onCommit` on Return. Both run on the main thread.
 public struct TextField: SwiftalView {
     public typealias Body = Never
@@ -39,7 +38,7 @@ public struct TextField: SwiftalView {
     }
 }
 
-/// Multi-line text area (host overlays `NSScrollView` + `NSTextView` while editing).
+/// Multiline plain-text editor backed by NSTextView or UITextView. Display only on tvOS.
 public struct TextArea: SwiftalView {
     public typealias Body = Never
     public let id: String

@@ -268,7 +268,7 @@ struct Inspector: SwiftalView {
                     .shadow(radius: 12, offsetY: 4)
             }
             VStack(alignment: .leading, spacing: 8) {
-                TextField(id: "title", text: model.title.value, placeholder: "Title") { model.title.value = $0 }
+                TextField(id: "title", text: model.title.value, placeholder: "Title", onChange: { model.title.value = $0 })
                 Slider(value: model.opacity.value, in: 0...1) { model.opacity.value = $0 }
                 Toggle(isOn: model.snap.value, label: "Snap to grid") { model.snap.value = $0 }
                 SegmentedControl(options: ["Fill", "Stroke"], selectedIndex: model.mode.value) { model.mode.value = $0 }
@@ -283,6 +283,52 @@ struct Inspector: SwiftalView {
 Every view handler, control callback and host callback runs on the main thread; layout and Metal encoding stay on background queues.
 
 ---
+
+## Text input, Markdown and rich documents
+
+Run `swift run SwiftalDemo --text` on macOS for a live Markdown editor and preview.
+Use `swift run --package-path Samples/Notes Notes` for the [three-column Mac notes sample](Samples/Notes/README.md)
+with local storage, folders, search, tables and attachments.
+
+```swift
+struct Draft: SwiftalView {
+    let source = Signal("# 한글 👩🏽‍💻\n\n**Hello** 東京")
+
+    var body: some SwiftalView {
+        VStack {
+            TextArea(id: "source", text: source.value, onChange: { source.value = $0 })
+            Text(markdown: source.value)
+        }
+    }
+}
+```
+
+`Text(source)` remains literal. `Text(markdown:)` uses Foundation Markdown parsing and Core Text layout.
+It renders headings, strong and emphasized text, inline and fenced code, simple list markers and quotes.
+Links display their labels. This is a text preview with no network fetches, interactive links, HTML rendering
+or table layout. Styled runs use Core Text directly even when a custom plain-text measurer is installed.
+Font fallback depends on installed faces. Color glyphs upgrade the shared atlas for that scale from R8 to
+RGBA8 until the atlas is released. Ordinary glyphs retain the selected foreground color.
+
+![Multilingual text input and Markdown preview](docs/swiftal-text.png)
+
+Give each input a stable unique ID. Bind the raw string with `onChange:` and handle Return separately with
+`onCommit:`. Native editors own selection and marked text while active. Avoid normalizing partial IME edits
+in callbacks. `isSecure` masks each grapheme in the idle presentation and omits the accessibility value.
+The model and input region still contain the original string.
+
+| Feature | macOS | iOS and visionOS | tvOS |
+| --- | --- | --- | --- |
+| TextField and secure entry | AppKit | UIKit | UIKit |
+| TextArea | NSTextView | UITextView | Display only |
+| Text and Markdown | Metal | Metal | Metal |
+| RichTextEditor | TextKit | Unavailable | Unavailable |
+
+On macOS, keep a `RichTextDocument` on the main actor and pass it to one `RichTextEditor` at a time.
+The host positions a persistent native scroll view above Metal. Give it a dedicated rectangle with its own
+scrolling. GPU effects, z-order interleaving, 3D transforms and `SwiftalSnapshot` do not include native views.
+The document owns its delegate and undo history. Use `onChange` to observe edits outside marked composition,
+`try document.rtfd()` to save and `try RichTextDocument(rtfd: data)` to restore a trusted local document.
 
 ## Performance Tiers & How to Use Them
 

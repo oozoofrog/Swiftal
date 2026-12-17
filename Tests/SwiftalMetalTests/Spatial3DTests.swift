@@ -158,7 +158,7 @@ struct Spatial3DTests {
         #expect(MemoryLayout<Vertex3D>.stride == 48)
         #expect(MemoryLayout<Line3DVertex>.stride == 32)
         #expect(MemoryLayout<SpatialLayerGPU>.stride == 80)
-        #expect(MemoryLayout<MeshUniforms>.stride == 160)
+        #expect(MemoryLayout<MeshUniforms>.stride == 192)
         let renderer = try privateRenderer()
         let engine = SwiftalEngine(root: Deck(taps: .init(initialState: [])), consumer: renderer,
                                    viewport: Size2D(width: 400, height: 300), scale: 1)
@@ -253,6 +253,49 @@ struct Spatial3DTests {
         #expect(final.activeRendererCount == 0)
         #expect(final.depthTextureBytes == 0 && final.meshBufferBytes == 0 && final.atlasBytes == 0)
         #expect(final.intermediateTextureBytes == 0)
+    }
+
+    @Test func flowPointMovesInOrderAndRepeatsWithoutLayout() throws {
+        let renderer = try privateRenderer()
+        let size = Size2D(width: 80, height: 80)
+        let view = Canvas(size: size) { _, pen in
+            pen.flowPoint(at: .init(x: 40, y: 40), travel: [0, 40], rate: 0.5,
+                          phase: 0, color: .white, diameter: 6)
+        }
+        let engine = SwiftalEngine(root: view, consumer: renderer, viewport: size, scale: 1, clearColor: .black)
+        let scene = engine.buildSceneSync()
+        func image(_ t: Double) throws -> Raster {
+            Raster(try renderer.renderOffscreen(scene: scene, animationClock: t))
+        }
+        let early = try image(0.5), late = try image(1.5)
+        #expect(early.rgb(40, 30).x > 200 && early.rgb(40, 50).x < 10)
+        #expect(late.rgb(40, 30).x < 10 && late.rgb(40, 50).x > 200)
+        #expect(try early.difference(image(2.5), threshold: 0).count == 0)
+        #expect(try image(2).rgb(40, 20).x == 0)
+        #expect(engine.layoutPassCount == 1)
+    }
+
+    @Test func unlitMeshUsesVertexColorForEveryNormal() throws {
+        let renderer = try privateRenderer()
+        let viewport = Size2D(width: 120, height: 120)
+        func pixel(_ normal: SIMD3<Float>) throws -> SIMD3<Int> {
+            let view = Viewport3D(id: "unlit", depthBuffer: .enabled) {
+                Scene3D(id: "flat") { _ in
+                    var mesh = Mesh3D.box(center: [60, 60, 0], size: [80, 80, 4],
+                                          color: ColorRGBA(r: 0.65, g: 0, b: 0))
+                    for i in mesh.vertices.indices {
+                        mesh.vertices[i].isUnlit = true
+                        mesh.vertices[i].normal = normal
+                    }
+                    return mesh
+                }
+            }
+            let engine = SwiftalEngine(root: view, consumer: renderer, viewport: viewport, scale: 1)
+            return Raster(try renderer.renderOffscreen(scene: engine.buildSceneSync())).rgb(60, 60)
+        }
+        let front = try pixel([0, 0, 1])
+        #expect(front.x > 100 && front.y == 0 && front.z == 0)
+        #expect(try pixel([1, 0, 0]) == front)
     }
 
     @Test func glassPassPreservesMeshDepth() throws {
@@ -503,7 +546,7 @@ struct Spatial3DTests {
             try await Task.sleep(for: .milliseconds(5))
         }
         #expect(context.resourceSnapshot().activeRendererCount == 0)
-        #expect(MemoryLayout<SpatialLayerGPU>.stride == 80 && MemoryLayout<MeshUniforms>.stride == 160)
+        #expect(MemoryLayout<SpatialLayerGPU>.stride == 80 && MemoryLayout<MeshUniforms>.stride == 192)
     }
 }
 

@@ -14,6 +14,18 @@ struct OrbitScene: SwiftalView {
         ]
     }
 
+    private struct Particles: Sendable {
+        let preset: ParticleAttraction.Preset
+        var flow: ParticleAttraction
+
+        init(_ preset: ParticleAttraction.Preset, speed: Double = 1) {
+            self.preset = preset
+            flow = .init(preset: preset, center: .zero, pulseStart: GPUMotionClock.now())
+            flow.timing.speed = speed
+        }
+    }
+
+    private let particles = Signal<Particles?>(nil)
     private let index = Signal(0)
     private let rotor: Signal<GPURotor>
     let platform: String
@@ -29,6 +41,7 @@ struct OrbitScene: SwiftalView {
         let current = index.value
         let palette = Palette.all[current]
         let motion = rotor.value
+        let stage = particles.value
         VStack(spacing: 0) {
             HStack(spacing: 9 * scale) {
                 Canvas { rect, out in
@@ -45,18 +58,41 @@ struct OrbitScene: SwiftalView {
             }
             .frame(height: 42 * scale)
             Canvas { rect, out in
-                drawOrbit(in: rect, into: &out, number: current + 1, palette: palette, rotor: motion)
+                drawOrbit(in: rect, into: &out, number: current + 1, palette: palette,
+                          rotor: stage == nil ? motion : GPURotor(), stage: stage)
             }
-            .accessibility(identifier: "orbit.art", label: palette.name,
-                           value: motion.isSpinning ? "Playing" : "Paused", role: .staticText)
-            HStack(spacing: 10 * scale) {
-                control(motion.isSpinning ? "Pause" : "Play", id: "orbit.motion", tint: nil) {
-                    rotor.update { $0 = $0.isSpinning ? $0.frozen() : $0.rebased(rate: 0.035) }
-                }
-                control("Next orbit", id: "orbit.next", tint: palette.primary) {
-                    index.update { $0 = ($0 + 1) % Palette.all.count }
-                }
-            }.frame(height: 54 * scale, maxWidth: 410 * scale)
+            .accessibility(identifier: "orbit.art", label: stage?.preset.rawValue ?? palette.name,
+                           value: stage.map { String($0.flow.timing.speed) + "×" } ?? (motion.isSpinning ? "Playing" : "Paused"),
+                           role: .staticText)
+            if let stage {
+                HStack(spacing: 8 * scale) {
+                    control("Back", id: "particles.back", tint: nil) { particles.value = nil }
+                    control("Replay", id: "particles.replay", tint: nil) {
+                        particles.value = Particles(stage.preset, speed: stage.flow.timing.speed)
+                    }
+                    control(String(stage.flow.timing.speed) + "×", id: "particles.speed", tint: nil) {
+                        let rate = stage.flow.timing.speed
+                        particles.update { $0?.flow.setSpeed(rate == 2 ? 0.5 : rate * 2) }
+                    }
+                    control("Next", id: "particles.next", tint: palette.primary) {
+                        let all = ParticleAttraction.Preset.allCases
+                        let i = all.firstIndex(of: stage.preset) ?? 0
+                        particles.value = Particles(all[(i + 1) % all.count], speed: stage.flow.timing.speed)
+                    }
+                }.frame(height: 54 * scale, maxWidth: 480 * scale)
+            } else {
+                HStack(spacing: 8 * scale) {
+                    control(motion.isSpinning ? "Pause" : "Play", id: "orbit.motion", tint: nil) {
+                        rotor.update { $0 = $0.isSpinning ? $0.frozen() : $0.rebased(rate: 0.035) }
+                    }
+                    control("Next orbit", id: "orbit.next", tint: palette.primary) {
+                        index.update { $0 = ($0 + 1) % Palette.all.count }
+                    }
+                    control("Particles", id: "orbit.particles", tint: nil) {
+                        particles.value = Particles(.vortex)
+                    }
+                }.frame(height: 54 * scale, maxWidth: 480 * scale)
+            }
         }
         .padding(horizontal: 18 * scale, vertical: 14 * scale)
     }
@@ -74,7 +110,8 @@ struct OrbitScene: SwiftalView {
         .accessibility(identifier: id, label: title)
     }
 
-    private func drawOrbit(in frame: Rect2D, into out: inout PrimitiveEmitter, number: Int, palette: Palette, rotor: GPURotor) {
+    private func drawOrbit(in frame: Rect2D, into out: inout PrimitiveEmitter, number: Int, palette: Palette,
+                           rotor: GPURotor, stage: Particles?) {
         let s = scale
         let titleHeight = min(frame.height * 0.30, 100 * s)
         let diameter = min(frame.width, frame.height - titleHeight)
@@ -117,11 +154,17 @@ struct OrbitScene: SwiftalView {
         }
         out.circle(ring(radius * 0.082), fill: palette.primary)
         out.circle(ring(radius * 0.13), fill: palette.primary.opacity(0.45), ringWidth: s)
+        if var flow = stage?.flow {
+            flow.center = center
+            flow.protectedRadius = radius * 0.1
+            flow.region = .init(x: frame.x, y: frame.y, width: frame.width, height: frame.height - titleHeight)
+            out.attractParticles(flow)
+        }
         let heading = min(38 * s, titleHeight * 0.48)
-        out.text(palette.name, frame: .init(x: frame.x, y: frame.maxY - titleHeight, width: frame.width,
+        out.text(stage?.preset.rawValue.capitalized ?? palette.name, frame: .init(x: frame.x, y: frame.maxY - titleHeight, width: frame.width,
                                             height: heading * 1.25),
                  font: .init(size: heading, weight: .bold, design: .rounded), color: .white, alignment: .center)
-        let subtitle = "ORBIT  0\(number)   /   03"
+        let subtitle = stage != nil ? "PARTICLES" : "ORBIT  0\(number)   /   03"
         out.text(subtitle, frame: .init(x: frame.x, y: frame.maxY - titleHeight + heading * 1.36,
                                         width: frame.width, height: heading * 0.55),
                  font: .init(size: min(12 * s, heading * 0.42), weight: .medium, monospaced: true, tracking: 1.8),

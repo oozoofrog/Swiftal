@@ -165,6 +165,29 @@ public struct PrimitiveEmitter: Sendable {
                              glowRadius: glow, param0: from.x, param1: from.y, param2: to.x, param3: to.y))
     }
 
+    /// A looping point centered on an anchor. The travel vector is the full
+    /// displacement per cycle. The particle fades at the ends so the reset
+    /// is invisible. Adjacent points can share a rate and offset their phases.
+    public mutating func flowPoint(at anchor: Point2D, travel: SIMD2<Float>, rate: Float,
+                                   phase: Float, color: ColorRGBA, diameter: Float, trail: Float = 0) {
+        let speed = GPUMotionClock.quantize(rate: Double(rate))
+        guard speed != 0, phase.isFinite, travel.x.isFinite, travel.y.isFinite else {
+            line(from: anchor, to: anchor, color: color, width: diameter, glow: 0)
+            return
+        }
+        let tail = min(1, max(0, trail))
+        let dx = abs(travel.x) * (0.5 + tail) + diameter / 2
+        let dy = abs(travel.y) * (0.5 + tail) + diameter / 2
+        var point = RenderPrimitive(frame: Rect2D(x: anchor.x - dx, y: anchor.y - dy, width: 2*dx, height: 2*dy),
+                                    kind: .lineSegment, fill: color,
+                                    borderColor: ColorRGBA(r: travel.x, g: travel.y, b: 0),
+                                    borderWidth: diameter, cornerRadius: tail,
+                                    param0: anchor.x, param1: anchor.y, param2: anchor.x, param3: anchor.y,
+                                    motion: PrimitiveMotion(pivot: anchor, rate: speed, phase: phase))
+        point.styleFlags |= RenderPrimitive.flowPointBit
+        emit(point)
+    }
+
     /// One point in a rigid cloud rotating around a shared axis. The position is
     /// local to the pivot, in points, with positive Z toward the viewer.
     public mutating func spinningPoint(_ position: SIMD3<Float>, about pivot: Point2D,
@@ -220,7 +243,7 @@ public struct PrimitiveEmitter: Sendable {
         let motion = PrimitiveMotion(pivot: pivot, rate: rate, phase: phase)
         guard motion.isAnimated || motion.phase != 0 else { return }
         for i in start..<primitives.count {
-            if primitives[i].kind == .lineSegment {
+            if primitives[i].kind == .lineSegment && !primitives[i].isFlowPoint {
                 primitives[i].motion = motion
             }
         }

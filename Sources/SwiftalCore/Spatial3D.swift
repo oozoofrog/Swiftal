@@ -326,7 +326,7 @@ public enum DepthBufferMode: UInt8, Equatable, Hashable, Sendable, Codable {
 public struct Vertex3D: Equatable, Sendable {
     /// `xyz` position, `w` emissive (0 = lit, 1 = fully self-illuminated).
     public var positionEmissive: SIMD4<Float>
-    /// `xyz` normal, `w` unused.
+    /// `xyz` normal, `w` bypasses the mesh lighting pass for prelit colors.
     public var normalPad: SIMD4<Float>
     public var color: SIMD4<Float>
 
@@ -343,7 +343,13 @@ public struct Vertex3D: Equatable, Sendable {
 
     public var normal: SIMD3<Float> {
         get { SIMD3(normalPad.x, normalPad.y, normalPad.z) }
-        set { normalPad = SIMD4(newValue, 0) }
+        set { normalPad = SIMD4(newValue, normalPad.w) }
+    }
+
+    /// Use vertex RGB as supplied, with no additional scene lighting or reflections.
+    public var isUnlit: Bool {
+        get { normalPad.w > 0 }
+        set { normalPad.w = newValue ? 1 : 0 }
     }
 
     public var emissive: Float {
@@ -380,6 +386,9 @@ public struct Mesh3D: Sendable, Equatable {
     public var vertices: [Vertex3D]
     public var indices: [UInt32]
     public var lines: [Line3DVertex]
+    /// One optional material per mesh draw. Assign after combining geometry
+    /// or place meshes with different materials in separate Scene3D instances.
+    public var reliefInk: ReliefInk? = nil
 
     public init(vertices: [Vertex3D] = [], indices: [UInt32] = [], lines: [Line3DVertex] = []) {
         self.vertices = vertices
@@ -398,6 +407,7 @@ public struct Mesh3D: Sendable, Equatable {
     }
 
     public mutating func append(_ other: Mesh3D) {
+        if isEmpty && reliefInk == nil { reliefInk = other.reliefInk }
         let base = UInt32(vertices.count)
         vertices += other.vertices
         indices += other.indices.map { $0 + base }
@@ -779,6 +789,7 @@ public struct ResolvedMesh3D: Equatable, Sendable {
     /// Accumulated `Transform3D.depthBrightness` of the mesh and its host layers.
     public var brightness: Float = 1
     public var debugDepth: Bool
+    public var reliefInk: ReliefInk? = nil
     /// Visible viewport rect in view points (scissor).
     public var scissor: Rect2D
     /// Depth attachment requested by the owning viewport.

@@ -37,6 +37,22 @@ enum OrbitCheck {
             try tap("orbit.motion", in: engine)
             let resume = renderer.metrics.gpuOnlyFrames
             try await wait("resume") { renderer.isAnimating && renderer.metrics.gpuOnlyFrames > resume }
+            try tap("orbit.particles", in: engine)
+            try await wait("particle region") { engine.latestScene?.particleAttraction?.region != nil }
+            let frame = renderer.metrics.gpuOnlyFrames
+            try tap("particles.speed", in: engine)
+            try await wait("double speed") {
+                engine.latestScene?.particleAttraction?.timing.speed == 2 && renderer.metrics.gpuOnlyFrames > frame
+            }
+            try tap("particles.next", in: engine)
+            try await wait("ripple") { engine.latestScene?.particleAttraction?.animation.waveAmplitude == 32 }
+            let start = engine.latestScene?.particleAttraction?.pulseStart
+            try tap("particles.replay", in: engine)
+            try await wait("replay") { engine.latestScene?.particleAttraction?.pulseStart != start }
+            try tap("particles.back", in: engine)
+            try await wait("return to orbit") {
+                engine.latestScene?.particleAttraction == nil && engine.latestScene?.accessibilityNodes.first?.label == "Solar"
+            }
             let m = renderer.metrics
             result = "PASS \(platform) frames=\(m.frameCounter) gpuOnly=\(m.gpuOnlyFrames) glyphs=\(m.glyphCount)"
         } catch {

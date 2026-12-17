@@ -544,6 +544,7 @@ extension RenderScene {
                                          eye: cam.eyePosition, near: cam.near, far: cam.far, opacity: opacity,
                                          brightness: brightness,
                                          debugDepth: instance.debugDepth || (debugDepth(vp.id) ?? vp.debugDepthBuffer),
+                                         reliefInk: instance.mesh.reliefInk,
                                          scissor: scissor, depthBuffer: vp.depthBuffer))
         }
         return result

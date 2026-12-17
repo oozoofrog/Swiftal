@@ -47,6 +47,9 @@ public struct RenderPrimitive: Equatable, Sendable {
     /// Bit 0 belongs to the content mode on images and to spatial rotation on line segments.
     package static let spinningPointBit: UInt8 = 1
     public var isSpinningPoint: Bool { kind == .lineSegment && styleFlags & Self.spinningPointBit != 0 }
+    /// Bit 1 on line segments selects steady flow along a short path.
+    package static let flowPointBit: UInt8 = 2
+    public var isFlowPoint: Bool { kind == .lineSegment && styleFlags & Self.flowPointBit != 0 }
     /// Gradient angle as a fraction of a full turn (`LinearGradient.packAngle`).
     package var gradientAngleBits: UInt16
     public var fill: ColorRGBA
@@ -299,6 +302,11 @@ public struct ParticleAttraction: Equatable, Sendable {
         }
     }
 
+    public var timing = Timing()
+    public var style = Style()
+    public var animation = Animation()
+    /// Restrict both sampled content and moving fragments to this viewport rectangle.
+    public var region: Rect2D?
     public var burstSource: BurstSource?
     public var vortex: Vortex?
     public static let absorptionDuration = 22.0

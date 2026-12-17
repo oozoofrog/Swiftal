@@ -5,7 +5,7 @@ import os
 import simd
 
 // Each field has the same 16-byte alignment and stride in Swift and Metal (128 bytes).
-// `info.x` packs kind (bits 0-7), flags (bit 8 = linear gradient, bits 9-11 = glass profile, bit 12 = dark, bit 13 = window glass, bit 14 = spinning point) and the coordinate-space id (bits 16-31).
+// `info.x` packs kind (bits 0-7), flags (bit 8 = linear gradient, bits 9-11 = glass profile, bit 12 = dark, bit 13 = window glass, bit 14 = spinning point, bit 15 = flow point) and the coordinate-space id (bits 16-31).
 // A gradient stores its end colour in `motion` and its angle bits in `info.z`; procedural effects use those
 // fields too, so a primitive with a GPU effect ignores its gradient.
 struct Instance {
@@ -40,6 +40,7 @@ struct Instance {
     @inline(never)
     private mutating func applyStyle(_ p: RenderPrimitive) {
         if p.isSpinningPoint { info.x |= 1 << 14 }
+        if p.isFlowPoint { info.x |= 1 << 15 }
         if let profile = p.glassProfile {
             info.x |= UInt32(profile.rawValue) << 9
             if p.isWindowGlass { info.x |= 1 << 13 }
@@ -141,7 +142,7 @@ struct SpatialLayerGPU {
     }
 }
 
-/// Matches `MeshUniforms` in SwiftalShaders.metal (160 bytes, inline `setVertexBytes` per mesh draw).
+/// Matches `MeshUniforms` in SwiftalShaders.metal (192 bytes, inline `setVertexBytes` per mesh draw).
 struct MeshUniforms {
     var mvp: simd_float4x4
     var model: simd_float4x4
@@ -150,11 +151,19 @@ struct MeshUniforms {
     /// debug depth (0 / 1), near, far, opacity.
     var params: SIMD4<Float>
 
-    init(_ m: ResolvedMesh3D) {
+    /// World center, unit, amount. Mode zero disables shading, including for depth inspection.
+    var ink = SIMD4<Float>.zero
+    var inkMode = SIMD4<Float>.zero
+
+    init(_ m: ResolvedMesh3D, reduceMotion: Bool = false) {
         mvp = m.mvp
         model = m.model
         eye = SIMD4(m.eye, max(0, min(1, m.brightness)))
         params = SIMD4(m.debugDepth ? 1 : 0, m.near, m.far, m.opacity)
+        if !m.debugDepth, let material = m.reliefInk, material.isEnabled {
+            ink = SIMD4(material.center.x, material.center.y, material.unit, min(1, material.amount))
+            inkMode = SIMD4(Float(material.pattern.rawValue), material.animated && !reduceMotion ? 1 : 0, 0, 0)
+        }
     }
 }
 

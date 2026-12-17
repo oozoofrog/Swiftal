@@ -2,12 +2,12 @@
 
 Build a Metal scene with declarative controls, live GPU data and glass effects.
 
-## Install Swiftal 0.16.0
+## Install Swiftal 0.17.0
 
 Use Swift 6.0+ and Metal on macOS 14+, iOS or iPadOS 17+, tvOS 17+ or visionOS 1+.
-Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.16.0`
+Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.17.0`
 and link the `Swiftal` library. For a SwiftPM manifest, use
-`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.16.0")`
+`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.17.0")`
 and add `.product(name: "Swiftal", package: "Swiftal")` to your app target.
 
 Include the SwiftPM resource bundle. macOS uses the precompiled Metal library
@@ -42,7 +42,7 @@ func installPanel(in controller: UIViewController) throws {
 Use stable focus IDs and labeled actions. iPhone and iPad use touch.
 Apple TV uses remote focus and Select. Apple Vision Pro uses indirect input in a
 2D window. Immersive spaces are outside the scope of this host.
-The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.16.0/Samples/Orbit/README.md)
+The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.17.0/Samples/Orbit/README.md)
 is a standalone SwiftPM client in the source release. From `Samples/Orbit`,
 run `./verify.sh ios "$UDID"` for a booted iPhone or iPad simulator.
 Replace `ios` with `tvos` or `visionos` and use the matching simulator ID.
@@ -66,7 +66,7 @@ let package = Package(
     name: "Lens",
     platforms: [.macOS(.v14)],
     dependencies: [
-        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.16.0")
+        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.17.0")
     ],
     targets: [
         .executableTarget(name: "Lens", dependencies: [
@@ -217,7 +217,7 @@ The initializer returns nil for detached views, a hidden or minimized source win
 a hidden source view or no overlap. Partial overlap clips the image.
 For a known placement, `WindowBackdrop(key:frame:)` takes the entire source
 rectangle in receiver points, including negative origins. It does not copy pixels.
-For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.16.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
+For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.17.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
 
 ### Experimental macOS WindowServer composition
 
@@ -240,6 +240,82 @@ WindowServer composites external content without giving those pixels to Swiftal.
 They therefore never appear in offscreen renders. The demo's photo picker reads
 a file selected with `NSOpenPanel`. A sandboxed app needs user-selected file
 read access for that feature.
+
+## Particle effects and mesh ink
+
+Use `ParticleAttraction` to move fragments of the composited scene. The last
+visible `attractParticles` declaration owns the scene's single effect. By default
+it samples the viewport. Set `region` in viewport points to keep the source and
+moving fragments inside a rectangle. Place the focus inside that rectangle.
+Keep the start time stable across layout passes.
+
+```swift
+import Swiftal
+
+struct ParticleStage: SwiftalView {
+    let effect = Signal(ParticleAttraction(preset: .vortex, center: .zero,
+                                           pulseStart: GPUMotionClock.now()))
+
+    var body: some SwiftalView {
+        let current = effect.value
+        VStack {
+            Canvas { frame, out in
+                out.roundedRect(frame, fill: .cyan, cornerRadius: 16)
+                var value = current
+                value.center = .init(x: frame.midX, y: frame.midY)
+                value.region = frame
+                out.attractParticles(value)
+            }
+            Slider(value: current.timing.speed, in: 0...4, step: 0.05, label: "Speed") { speed in
+                effect.update { $0.setSpeed(speed) }
+            }
+        }
+    }
+}
+```
+
+Choose `.classic`, `.vortex`, `.ripple`, `.stardust`, `.orbit`, `.supernova`
+or `.confetti` and edit the returned value. For a custom effect, start with
+`ParticleAttraction(center:protectedRadius:strength:pulseStart:)`.
+
+- `timing` uses seconds at 1×. Defaults are 22 for absorption, 1.8 for compression,
+  0.65 for the release tail, 1.08 for the optional launch and 3.2 for the burst.
+  A speed of 2 halves wall-clock durations. Call `setSpeed(_:at:)` in flight to
+  rebase the timestamps, including scheduled orbit events. Zero freezes the frame.
+  Use `orbitSpeed` for independent rotation and `curve` for linear, ease-in-out or
+  ease-out progress during absorption and burst.
+- `style` controls density (0.01–4), size (0.1–8), opacity (0–1), stretch and
+  brightness (0–4), shape, tint and seed. Tint alpha mixes the sampled color.
+  Density is relative to the viewport grid and rounds to backing pixels.
+- `animation` combines drift, scatter and wave amplitude in points with wave
+  cycles and peak spin in radians. Offsets vanish at both ends of the path.
+- `playback` supports repeating, hold, orbit and burst. A burst uses
+  `pulseStart` as the release instant. Set a fresh timestamp to replay it.
+  Reduce Motion on the screen effect disables the attraction pass.
+- For a single looping point, call
+  `flowPoint(at:travel:rate:phase:color:diameter:trail:)` on a canvas emitter.
+  Travel is the displacement per cycle and rate is in cycles per second.
+
+For a world-space pattern on a mesh, choose `.descending`, `.ascending` or
+`.counterflow`. Give the triangles positive emissive weights. A zero weight
+preserves the fragment. Set `isUnlit` on prelit vertices for direct RGB.
+The ink applies to one mesh draw. Set it after combining geometry.
+
+```swift
+var mesh = Mesh3D.box(center: [64, 64, 0], size: [100, 100, 8],
+                      color: .cyan, emissive: 1)
+for i in mesh.vertices.indices { mesh.vertices[i].isUnlit = true }
+mesh.reliefInk = ReliefInk(pattern: .counterflow, center: [64, 64],
+                           unit: 2, amount: 0.8, animated: true)
+```
+
+A positive `unit` specifies the scale in world coordinates. Set `amount` to zero
+or remove the material to disable it. Static ink and Reduce Motion use time zero.
+Debug depth bypasses ink. To prepare geometry offline, call
+`ReliefProjection3D(planeZ:focalLength:transitionDepth:).project(_:)`.
+Points behind the plane keep their depth and receive perspective scaling.
+Points on or in front of it project onto the plane at unit scale. The returned
+`flatness` rises smoothly from zero to one through the transition depth.
 
 ## Render offscreen with Metal
 

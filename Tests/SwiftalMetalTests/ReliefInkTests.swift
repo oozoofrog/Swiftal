@@ -1,0 +1,176 @@
+import CoreGraphics
+import Foundation
+import Metal
+import SwiftalCore
+import SwiftalDSL
+@testable import SwiftalMetal
+import Testing
+
+@Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
+struct ReliefInkTests {
+    private let material = ReliefInk(pattern: .descending, center: [64, 64], unit: 8, amount: 1, animated: true)
+
+    private func scene(_ ink: ReliefInk? = nil, weight: Float = 1) -> RenderScene {
+        let view = Viewport3D(id: "stage", depthBuffer: .enabled) {
+            Scene3D(id: "plate") { _ in
+                var mesh = Mesh3D.box(center: [64, 64, 0], size: [104, 104, 4],
+                                      color: ColorRGBA(hex: 0x356699), emissive: weight)
+                for i in mesh.vertices.indices { mesh.vertices[i].isUnlit = true }
+                mesh.reliefInk = ink
+                return mesh
+            }
+        }
+        return SwiftalEngine(root: view, viewport: .init(width: 128, height: 128), scale: 1).buildSceneSync()
+    }
+
+    private func renderer() throws -> MetalBackgroundRenderer {
+        try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
+    }
+
+    @Test func materialReachesMeshUniforms() throws {
+        let original = scene()
+        #expect(original.meshes3D.first?.mesh.reliefInk == nil)
+        func uniforms(_ scene: RenderScene, reduced: Bool = false) throws -> MeshUniforms {
+            let spaces = scene.resolveSpaces(scrollOffset: { _ in .zero }, transform: { $0.declared })
+            let mesh = try #require(scene.resolveMeshes(spaces: spaces, spatial: { _, t in t },
+                                                        camera: { $0.camera }).first)
+            return MeshUniforms(mesh, reduceMotion: reduced)
+        }
+        #expect(try uniforms(original).inkMode == .zero)
+        for (index, pattern) in ReliefInk.Pattern.allCases.enumerated() {
+            var ink = material
+            ink.pattern = pattern
+            let values = try uniforms(scene(ink))
+            #expect(values.ink == [64, 64, 8, 1])
+            #expect(values.inkMode == [Float(index + 1), 1, 0, 0])
+            #expect(try uniforms(scene(ink), reduced: true).inkMode.y == 0)
+        }
+        var invalid = material
+        invalid.unit = .nan
+        #expect(try uniforms(scene(invalid)).inkMode == .zero)
+    }
+
+    @Test func requestsFramesOnlyForAnimatedVisibleInk() throws {
+        let renderer = try renderer()
+        renderer.submit(scene: scene())
+        #expect(!renderer.isAnimating)
+        renderer.submit(scene: scene(material, weight: 0))
+        #expect(!renderer.isAnimating)
+        var ink = material
+        ink.amount = 0
+        renderer.submit(scene: scene(ink))
+        #expect(!renderer.isAnimating)
+        ink.amount = 1
+        ink.animated = false
+        renderer.submit(scene: scene(ink))
+        #expect(!renderer.isAnimating)
+        renderer.submit(scene: scene(material))
+        #expect(renderer.isAnimating)
+        renderer.setDebugDepthBuffer(true, forViewport: "stage")
+        #expect(!renderer.isAnimating)
+        renderer.setDebugDepthBuffer(false, forViewport: "stage")
+        #expect(renderer.isAnimating)
+        var reduced = CRTScreenEffect.off
+        reduced.reduceMotion = true
+        renderer.setScreenEffect(reduced)
+        #expect(!renderer.isAnimating)
+        renderer.setScreenEffect(.off)
+        #expect(renderer.isAnimating)
+        renderer.submit(scene: scene())
+        #expect(!renderer.isAnimating)
+    }
+
+    @Test func patternsAnimateWithoutAffectingDepthOrZeroWeight() throws {
+        let renderer = try renderer()
+        func pixels(_ scene: RenderScene, _ time: Double, depth: Bool = false, reduced: Bool = false) throws -> Data {
+            var fx = CRTScreenEffect.off
+            fx.reduceMotion = reduced
+            let image = try renderer.renderOffscreen(scene: scene, screenEffect: fx, animationClock: time,
+                                                     debugDepthViewports: depth ? ["stage"] : [])
+            return image.dataProvider!.data! as Data
+        }
+        let base = try pixels(scene(), 0)
+        #expect(try pixels(scene(material, weight: 0), 3) == base)
+        #expect(try pixels(scene(material), 3, depth: true) == pixels(scene(), 0, depth: true))
+        var seen = Set<Data>()
+        for pattern in ReliefInk.Pattern.allCases {
+            var ink = material
+            ink.pattern = pattern
+            let target = scene(ink)
+            let first = try pixels(target, 0)
+            #expect(first != base)
+            #expect(seen.insert(first).inserted)
+            #expect(try pixels(target, 0.75) != first)
+            #expect(try pixels(target, 256) == first)
+            #expect(try pixels(target, 0.75, reduced: true) == first)
+            ink.animated = false
+            #expect(try pixels(scene(ink), 0.75) == first)
+        }
+    }
+}
+
+extension ReliefInkTests {
+    /// The front face is parallel to the viewport. Exclude its silhouette so
+    /// that static edges cannot dominate the motion estimate. Y grows down.
+    @Test func inkMovesInTheDeclaredVerticalDirection() throws {
+        let renderer = try renderer()
+        func intensity(_ scene: RenderScene, at time: Double) throws -> [Double] {
+            let image = try renderer.renderOffscreen(scene: scene, animationClock: time)
+            let data = try #require(image.dataProvider?.data)
+            let bytes = try #require(CFDataGetBytePtr(data))
+            return withExtendedLifetime(data) {
+                (0..<128*128).map { index in
+                    let p = bytes + (index / 128) * image.bytesPerRow + (index % 128) * 4
+                    return Double(p[0]) + Double(p[1]) + Double(p[2])
+                }
+            }
+        }
+        for pattern in ReliefInk.Pattern.allCases {
+            var ink = material
+            ink.pattern = pattern
+            ink.unit = 2
+            let plate = scene(ink)
+            let first = try intensity(plate, at: 0)
+            let next = try intensity(plate, at: 0.25)
+            // Each strip can move at a different speed. Compare normalized
+            // correlation at 8...19 units/s (4...9.5 pt) with ±1 pt lateral drift.
+            func bestMatch(_ column: Int, sign: Int) -> Double {
+                var best = -1.0
+                for dy in 4...10 {
+                    for dx in -1...1 {
+                        var a = 0.0, b = 0.0, aa = 0.0, bb = 0.0, ab = 0.0
+                        for y in 28..<100 {
+                            for x in column..<(column + 4) {
+                                let index = 128*y + x
+                                let u = first[index], v = next[index + sign*dy*128 + dx]
+                                a += u
+                                b += v
+                                aa += u*u
+                                bb += v*v
+                                ab += u*v
+                            }
+                        }
+                        let count = 72.0 * 4
+                        let variance = (aa - a*a/count) * (bb - b*b/count)
+                        if variance > 0 {
+                            best = max(best, (ab - a*b/count) / variance.squareRoot())
+                        }
+                    }
+                }
+                return best
+            }
+            var down = 0, up = 0
+            for x in stride(from: 20, to: 108, by: 4) {
+                let forward = bestMatch(x, sign: 1), backward = bestMatch(x, sign: -1)
+                guard max(forward, backward) > 0.15 else { continue }
+                if forward > backward + 0.03 { down += 1 }
+                if backward > forward + 0.03 { up += 1 }
+            }
+            switch pattern {
+            case .descending: #expect(down >= 4 && down > up)
+            case .ascending: #expect(up >= 4 && up > down)
+            case .counterflow: #expect(up >= 2 && down >= 2)
+            }
+        }
+    }
+}

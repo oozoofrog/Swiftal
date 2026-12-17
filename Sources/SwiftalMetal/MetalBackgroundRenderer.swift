@@ -154,6 +154,15 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     private struct Input {
         var presentation = Presentation()
         var animationEnd: Double = 0
+        // Map animated material viewports to their declared debug-depth defaults.
+        var inkViewports: [String: Bool] = [:]
+
+        var animatesInk: Bool {
+            !screenEffect.reduceMotion && inkViewports.contains { id, debug in
+                !(presentation.spatial.debugDepth[id] ?? debug)
+            }
+        }
+
         var generation: UInt64 = 0
         var subscriptions = [UInt32: UUID]()
         var scene: RenderScene?
@@ -179,10 +188,11 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let time = GPUMotionClock.now()
         return input.withLock { state in
             state.animationEnd > time || (state.presentation.transition?.timeline.end ?? 0) > time
-                || (!state.screenEffect.reduceMotion && ParticleControls.isMoving(state.scene?.particleAttraction, at: time))
+                || (!state.screenEffect.reduceMotion && state.scene?.particleAttraction?.isAnimating(at: time) == true)
                 || (state.presentation.scroll?.timeline.end ?? 0) > time
                 || (state.screenEffect.enabled && state.screenEffect.clockDriven && state.screenEffect.glitchIntensity > 0)
                 || (state.screenEffect.enabled && state.screenEffect.hasLivingRim)
+                || state.animatesInk
                 || state.presentation.spatial.isAnimating(at: time)
         }
     }
@@ -514,9 +524,22 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             guard let fx = item.effect, fx.needsAnimationFrames else { return end }
             return fx.duration > 0 ? max(end, fx.startTime + Double(fx.duration)) : .infinity
         }
+        // Inspect weights only on submission, never on the display-link path.
+        var inkViewports: [String: Bool] = [:]
+        for instance in scene.meshes3D where !instance.debugDepth {
+            let mesh = instance.mesh
+            guard let ink = mesh.reliefInk, ink.isEnabled, ink.animated, mesh.triangleCount > 0,
+                  inkViewports[instance.viewportID] == nil,
+                  let viewport = scene.viewports3D.first(where: { $0.id == instance.viewportID }),
+                  mesh.indices.contains(where: { index in
+                      Int(index) < mesh.vertices.count && mesh.vertices[Int(index)].emissive > 0
+                  }) else { continue }
+            inkViewports[instance.viewportID] = viewport.debugDepthBuffer
+        }
         SwiftalSignpost.event("SceneSubmit")
-        input.withLock { [tracksGlass] state in
+        input.withLock { [tracksGlass, inkViewports] state in
             state.animationEnd = end
+            state.inkViewports = inkViewports
             state.presentation.offset = min(state.presentation.offset, scene.scrollOverflow)
             state.presentation.scroll = state.presentation.scroll?.clamped(to: scene.scrollOverflow)
             for region in scene.effectiveScrollRegions {
@@ -722,16 +745,6 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     // per source cell. Only the optional launch geometry needs a vertex buffer.
     private struct ParticleControls {
         static let duration = ParticleAttraction.absorptionDuration
-        static func isMoving(_ flow: ParticleAttraction?, at time: Double) -> Bool {
-            guard let flow, flow.strength > 0 else { return false }
-            switch flow.playback {
-            case .repeating: return true
-            case .hold: return time - (flow.pulseStart ?? 0) < duration
-            case .orbit(_, let release): return release.map { time < $0 + 0.65 } ?? true
-            case .burst: return time - (flow.pulseStart ?? 0) < ParticleAttraction.burstDuration
-            }
-        }
-
         var field = SIMD4<Float>.zero      // focus.xy, protected radius, strength
         var grid = SIMD4<Float>.zero       // step in points, columns, phase, curvature
 
@@ -744,9 +757,15 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var orbit = SIMD4<Float>.zero   // zoom (-1 for burst), turns, seconds from release, orbit radius
         var lens = SIMD4<Float>.zero    // orbit lens, or emitter count, model scale, reserved, grid count
 
+        var style = SIMD4<Float>.zero  // size, opacity, stretch, brightness
+        var tint = SIMD4<Float>.zero
+        var path = SIMD4<Float>.zero   // drift.xy, wave amplitude, scatter
+        var options = SIMD4<Float>.zero // wave cycles, spin, shape, seed
+        var region = SIMD4<Float>.zero
+
         init(_ scene: RenderScene, _ spaces: [SpaceTransform], _ effect: CRTScreenEffect,
-             presentation: Presentation, at time: Double, active: Bool) {
-            guard active, !effect.reduceMotion, let flow = scene.particleAttraction,
+             presentation: Presentation, frame: ParticleAttraction.Frame?, active: Bool) {
+            guard active, !effect.reduceMotion, let flow = scene.particleAttraction, let frame,
                   flow.strength.isFinite, flow.strength > 0, flow.protectedRadius.isFinite,
                   Int(flow.scrollGroup) < spaces.count, flow.clipRect.contains(flow.center) else { return }
             let space = spaces[Int(flow.scrollGroup)]
@@ -755,6 +774,25 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             let bounds = Rect2D(x: 0, y: 0, width: size.width, height: size.height)
             guard bounds.contains(center), space.clip.contains(space.toFlat(flow.center)),
                   (space.projection?.opacity ?? 1) > 0.001 else { return }
+            if let rect = flow.region {
+                let area = rect.intersected(with: bounds)
+                guard area.width > 0, area.height > 0, area.contains(center) else { return }
+                region = SIMD4(area.x, area.y, area.maxX, area.maxY)
+            }
+            func bounded(_ value: Float, _ range: ClosedRange<Float>, _ fallback: Float = 0) -> Float {
+                value.isFinite ? min(range.upperBound, max(range.lowerBound, value)) : fallback
+            }
+            let look = flow.style
+            style = SIMD4(bounded(look.size, 0.1...8, 1), bounded(look.opacity, 0...1, 1),
+                          bounded(look.stretch, 0...4, 1), bounded(look.brightness, 0...4, 1))
+            let color = look.tint
+            tint = SIMD4(bounded(color.r, 0...1), bounded(color.g, 0...1),
+                         bounded(color.b, 0...1), bounded(color.a, 0...1))
+            let motion = flow.animation
+            path = SIMD4(bounded(motion.drift.x, -4096...4096), bounded(motion.drift.y, -4096...4096),
+                         bounded(motion.waveAmplitude, -4096...4096), bounded(motion.scatter, 0...4096))
+            options = SIMD4(bounded(motion.waveCycles, -64...64), bounded(motion.spin, -64...64),
+                            Float(look.shape.rawValue), Float((look.seed ^ (look.seed >> 16)) & 0xffff))
             let keepRect = flow.protectedRegion
             limits.x = size.height - max(0, flow.protectedBottomInset)
             keep = SIMD4(keepRect.x, keepRect.y, keepRect.maxX, keepRect.maxY)
@@ -772,18 +810,19 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 }
             }
             // Round to backing pixels, so no glyph column is lost at the seam.
-            let step = ceil(max(2, sqrt(size.width * size.height / 60_000)) * scene.scale) / scene.scale
-            let elapsed = max(0, time - (flow.pulseStart ?? 0))
-            var phase = repeats ? elapsed.truncatingRemainder(dividingBy: Self.duration) : min(elapsed, Self.duration)
+            let density = bounded(look.density, 0.01...4, 1)
+            let pitch = max(2, sqrt(size.width * size.height / 60_000))
+            let step = ceil(pitch / sqrt(density) * scene.scale) / scene.scale
+            var phase = frame.phase
             switch flow.playback {
-            case let .orbit(commit, release):
+            case .orbit:
                 func ramp(_ t: Double) -> Float {
                     let x = Float(max(0, min(1, t)))
                     return x * x * (3 - 2 * x)
                 }
-                let push = commit.map { ramp((time - $0) / ParticleAttraction.compressionDuration) } ?? 0
+                let push = ramp(frame.compression)
                 phase += (Self.duration - phase) * Double(push)
-                let delta = release.map { max(-10, min(4, time - $0)) } ?? -10
+                let delta = frame.release
                 let growth = ramp(phase / 20)
                 let exit = ramp((delta + 1.4) / 1.6)
                 let zoom = 1 + 0.38 * growth + 0.22 * push + 1.35 * exit
@@ -791,11 +830,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 let magnification = 1 + 0.48 * growth + 0.14 * push + 0.28 * exit
                 lens = SIMD4(diameter, magnification, 1 + 0.85 * growth + 0.40 * push + exit, 0)
                 let radius = min(0.39 * min(size.width, size.height), 1.5 * diameter * zoom * magnification)
-                orbit = SIMD4(zoom, GPUMotionClock.wrapped(elapsed) / Float(GPUMotionClock.wrapPeriod), Float(delta), radius)
+                orbit = SIMD4(zoom, GPUMotionClock.wrapped(frame.orbitTime) / Float(GPUMotionClock.wrapPeriod), Float(delta), radius)
             case .burst:
-                let delta = time - (flow.pulseStart ?? 0)
-                if delta >= ParticleAttraction.burstDuration { field.w = 0; return }
-                orbit = SIMD4(-1, 0, Float(max(-2, delta)), 0)
+                if frame.finished { field.w = 0; return }
+                orbit = SIMD4(-1, 0, Float(frame.burst), 0)
                 if let source = flow.burstSource, source.emitterCount > 0, source.scale.isFinite, source.scale > 0 {
                     lens = SIMD4(Float(source.emitterCount), source.scale * space.scale, 0,
                                  ceil(size.width / step) * ceil(size.height / step))
@@ -847,10 +885,11 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let spaces = scene.hasCoordinateSpaces ? presentation.spaces(for: scene, at: animationClock) : Self.identityTransforms
         // A transition must not expose an already vacated screen.
         let canEmit = !power && !impact
+        let particleFrame = scene.particleAttraction?.frame(at: animationClock)
         var particles = ParticleControls(scene, spaces, screenEffect, presentation: presentation,
-                                         at: animationClock, active: canEmit || scene.particleAttraction?.playback != .repeating)
+                                         frame: particleFrame, active: canEmit || scene.particleAttraction?.playback != .repeating)
         let hasField = particles.field.w > 0
-        let inFlight = canEmit && hasField && ParticleControls.isMoving(scene.particleAttraction, at: animationClock)
+        let inFlight = canEmit && hasField && particleFrame?.finished == false
         let attractionPipeline = inFlight ? try shaders.attraction.get() : nil
         let postProcess = screenEffect.enabled || glitch || hasField
         // With a CRT post pass the whole raster is deflected there. Keep the
@@ -1010,7 +1049,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                         bound = true
                     }
                     encoder.setScissorRect(rect)
-                    var values = MeshUniforms(mesh)
+                    var values = MeshUniforms(mesh, reduceMotion: screenEffect.reduceMotion)
                     encoder.setVertexBytes(&values, length: MemoryLayout<MeshUniforms>.stride, index: 6)
                     encoder.setFragmentBytes(&values, length: MemoryLayout<MeshUniforms>.stride, index: 6)
                     if lines {

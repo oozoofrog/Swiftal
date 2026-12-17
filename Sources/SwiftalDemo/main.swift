@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 /// Demo reactive state shared across background threads and live GPU streams.
 final class DemoModel: Sendable {
+    let particles = Signal(CommandLine.arguments.contains("--particles"))
     let stressMode = Signal(false)
     let overdrive = Signal(false)
     let tapCount = Signal(0)
@@ -57,8 +58,30 @@ struct MetricTile: SwiftalView {
     }
 }
 
+struct DemoRoot: SwiftalView {
+    let model: DemoModel
+    let stage: ParticleDemo
+
+    init(model: DemoModel) {
+        self.model = model
+        stage = ParticleDemo { model.particles.value = false }
+    }
+
+    var body: some SwiftalView {
+        if model.particles.value {
+            stage
+        } else {
+            SwiftalHUDView(model: model) {
+                stage.replay()
+                model.particles.value = true
+            }
+        }
+    }
+}
+
 struct SwiftalHUDView: SwiftalView {
     let model: DemoModel
+    var openParticles: (@Sendable () -> Void)? = nil
 
     var body: some SwiftalView {
         let isOverdrive = model.overdrive.value
@@ -74,6 +97,10 @@ struct SwiftalHUDView: SwiftalView {
                         .font(FontSpec(size: 16, weight: .heavy, monospaced: true))
                         .foregroundColor(.ground)
                     Spacer()
+                    if let openParticles {
+                        Button("Particles", action: openParticles)
+                            .accessibility(label: "Particles", pressAction: openParticles)
+                    }
                     Text("120Hz BACKGROUND RENDERER · 0% MAIN-THREAD LAYOUT")
                         .font(FontSpec(size: 10, weight: .bold, monospaced: true))
                         .foregroundColor(.ground)
@@ -248,6 +275,11 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--glass-frames
     exit(0)
 }
 
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--particle-frames" {
+    try ParticleDemo.exportFrames(to: CommandLine.arguments[2], root: DemoRoot(model: DemoModel()))
+    exit(0)
+}
+
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--render-preview" {
     let model = DemoModel()
     let viewport = Size2D(width: 820, height: 540)
@@ -342,7 +374,7 @@ final class DemoAppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             let panel = CommandLine.arguments.contains("--panel")
-            let host = panel ? try SwiftalHostView(root: PanelDemo()) : try SwiftalHostView(root: SwiftalHUDView(model: model))
+            let host = panel ? try SwiftalHostView(root: PanelDemo()) : try SwiftalHostView(root: DemoRoot(model: model))
             host.allowsKeyboardFocus = panel
             let w = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 820, height: 540),
@@ -367,6 +399,7 @@ final class DemoAppDelegate: NSObject, NSApplicationDelegate {
             timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    guard !self.model.particles.value else { return }
                     self.phase += 0.12
                     self.model.cpuStream.push(42 + sin(self.phase) * 24 + cos(self.phase * 2.1) * 10)
                     self.model.gpuStream.push(60 + cos(self.phase * 0.9) * 22 + sin(self.phase * 1.7) * 12)

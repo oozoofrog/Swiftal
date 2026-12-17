@@ -10,6 +10,11 @@ Orbit is a standalone SwiftPM client of the local Swiftal package. It builds thr
 
 Use **Next orbit** to cycle through Tidal, Solar and Iris. **Pause** freezes the rotor at the current angle. **Play** resumes it. When Reduce Motion is enabled at launch, the sample starts paused.
 
+Select **Particles** to animate fragments of the orbit artwork. **Next** cycles
+through seven presets, **Replay** restarts the current preset and the speed button
+cycles between 1×, 2× and 0.5×. **Back** returns to the selected orbit. The title
+and controls remain outside the particle region.
+
 ## Run a simulator check
 
 Use an Apple Silicon Mac with Xcode, the corresponding SDK and a booted simulator. From this folder, list booted simulators and pass the matching identifier to the check.
@@ -24,7 +29,7 @@ xcrun simctl list devices booted
 
 Each invocation builds the standalone client, installs its app on the specified simulator, relaunches it and waits for a unique result. A failure or a timeout produces a nonzero exit status. The app stays open for interactive checks.
 
-The check waits for text and a completed Metal frame, three more frames with no new scene serial, a transition to Solar through Swiftal hit testing, a pause and a resumed GPU frame. Counters are cumulative for this run. They measure completed work and do not represent a frame rate. The smoke check drives the Swiftal engine. Test native touch, remote focus and indirect input separately using the controls above.
+The check waits for text and a completed Metal frame, three more frames with no new scene serial, a transition to Solar through Swiftal hit testing, a pause and a resumed GPU frame. It then checks particle mode, double speed, a preset change, replay and return to Solar. Counters are cumulative for this run. They measure completed work and do not represent a frame rate. The smoke check drives the Swiftal engine. Test native touch, remote focus and indirect input separately using the controls above.
 
 ## Build and launch without the check
 

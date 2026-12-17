@@ -128,6 +128,89 @@ struct OrbitAssemblyTests {
         #expect(try image(flow) == leaving)
     }
 
+    @Test func plasmaCollectsBeforeBothLayersLeaveTheSamePoint() throws {
+        let renderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
+        var fixture = stage()
+        fixture.meshes3D[0].mesh.reliefInk = .anchoredGlyphs(center: [100,100], unit: 6)
+        var flow = ParticleAttraction(center: .init(x: 100, y: 100), protectedRadius: 45, strength: 1, pulseStart: 0)
+        flow.foregroundMeshID = "letters"
+        flow.focalDiameter = 20
+        flow.playback = .orbit(commit: nil, release: nil)
+        flow.timing.absorption = 8
+        func sample(_ t: Double, _ plasma: Bool = true, reduce: Bool = false) throws -> [UInt32] {
+            var scene = fixture
+            scene.particleAttraction = flow
+            scene.particleAttraction?.plasmaFormation = plasma
+            var effect = CRTScreenEffect.off
+            effect.reduceMotion = reduce
+            let image = try renderer.renderOffscreen(scene: scene, screenEffect: effect, animationClock: t)
+            let data = try #require(image.dataProvider?.data) as Data
+            try #require(image.bytesPerRow == 4 * image.width)
+            return data.withUnsafeBytes { Array($0.bindMemory(to: UInt32.self)) }
+        }
+        func distanceSquared(_ i: Int) -> Int {
+            let x = i % 200 - 100, y = i / 200 - 100
+            return x*x + y*y
+        }
+        let initial = try sample(0)
+        #expect(try initial.elementsEqual(sample(0, false)))
+        let compressed = try sample(6.4)
+        let core = compressed.indices.filter { compressed[$0] != 0 }
+        #expect(core.count > 50 && core.allSatisfy { distanceSquared($0) < 29*29 })
+        #expect(compressed[20100] >> 24 > 200)
+        #expect(core.allSatisfy { (compressed[$0] & 255) >= ((compressed[$0] >> 16) & 255) })
+        let opening = try sample(6.91)
+        // Wait until the blue core has relinquished the center. During its
+        // overlap even a landed texel can still carry blue light.
+        let growing = try sample(7.38)
+        let seated = try sample(7.94)
+        let held = try sample(8)
+        let spots = held.indices.filter { held[$0] == 0xffff0000 || held[$0] == 0xff00ff00 }
+        let inFlight = opening.indices.filter { distanceSquared($0) > 24*24 && opening[$0] != 0 && held[$0] == 0 }
+        #expect(!inFlight.isEmpty)
+        for pigment: UInt32 in [0xff00ff00, 0xffff0000] {
+            let targets = spots.filter { held[$0] == pigment }
+            let landed = targets.filter { growing[$0] == pigment }
+            #expect(!landed.isEmpty)
+            #expect(landed.count < targets.count)
+            #expect(targets.filter { seated[$0] == pigment }.count > landed.count)
+        }
+        #expect(try held.elementsEqual(sample(8, false)))
+        #expect(try sample(6.4, reduce: true).elementsEqual(sample(6.4, false, reduce: true)))
+    }
+
+    @Test func prismMaskIsIndependentOfSceneLightingAndKeepsTheGlyphCutout() throws {
+        let renderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
+        var fixture = stage()
+        fixture.meshes3D[0].mesh.reliefInk = .anchoredGlyphs(center: [100,100], unit: 6, animated: false)
+        var flow = ParticleAttraction(center: .init(x: 100, y: 100), protectedRadius: 12, strength: 1, pulseStart: 0)
+        flow.foregroundMeshID = "letters"
+        flow.focalDiameter = 12
+        flow.playback = .orbit(commit: nil, release: nil)
+        flow.orbitLight = .init(ambient: .init(hex: 0xff0000), emission: .init(hex: 0x00caff))
+        func image() throws -> Data {
+            fixture.particleAttraction = flow
+            let frame = try renderer.renderOffscreen(scene: fixture, animationClock: 23.25)
+            return try #require(frame.dataProvider?.data) as Data
+        }
+        let unlit = try image()
+        flow.orbitLight?.prism = .init(side: 10, axis: [1,2,3], orientation: [0,0,0,1], rate: 0.2, focalDistance: 45)
+        let exposed = try image()
+        var mesh = fixture.meshes3D[0].mesh
+        for i in mesh.vertices.indices { mesh.vertices[i].receivesPrismLight = false }
+        #expect(mesh.vertices.allSatisfy { $0.isUnlit && !$0.receivesPrismLight })
+        var vertex = mesh.vertices[0]
+        vertex.isUnlit = false
+        #expect(!vertex.receivesPrismLight && !vertex.isUnlit)
+        vertex.receivesPrismLight = true
+        #expect(vertex.receivesPrismLight && !vertex.isUnlit)
+        fixture.meshes3D[0].mesh = mesh
+        let masked = try image()
+        let band = stride(from: 4*200*40, to: 4*200*70, by: 4)
+        #expect(band.contains { exposed[$0] > unlit[$0] })
+        #expect(band.allSatisfy { masked[$0] == unlit[$0] && masked[$0+3] == exposed[$0+3] })
+    }
+
     @Test func orbitSeparatesTheScreenFromTheOverlayAndFollowingBand() throws {
         let renderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
         let scene = stage()

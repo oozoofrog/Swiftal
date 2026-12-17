@@ -2,12 +2,12 @@
 
 Build a Metal scene with declarative controls, live GPU data and glass effects.
 
-## Install Swiftal 0.19.0
+## Install Swiftal 0.20.0
 
 Use Swift 6.0+ and Metal on macOS 14+, iOS or iPadOS 17+, tvOS 17+ or visionOS 1+.
-Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.19.0`
+Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.20.0`
 and link the `Swiftal` library. For a SwiftPM manifest, use
-`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.19.0")`
+`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.20.0")`
 and add `.product(name: "Swiftal", package: "Swiftal")` to your app target.
 
 Include the SwiftPM resource bundle. macOS uses the precompiled Metal library
@@ -42,7 +42,7 @@ func installPanel(in controller: UIViewController) throws {
 Use stable focus IDs and labeled actions. iPhone and iPad use touch.
 Apple TV uses remote focus and Select. Apple Vision Pro uses indirect input in a
 2D window. Immersive spaces are outside the scope of this host.
-The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.19.0/Samples/Orbit/README.md)
+The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.20.0/Samples/Orbit/README.md)
 is a standalone SwiftPM client in the source release. From `Samples/Orbit`,
 run `./verify.sh ios "$UDID"` for a booted iPhone or iPad simulator.
 Replace `ios` with `tvos` or `visionos` and use the matching simulator ID.
@@ -128,7 +128,7 @@ let package = Package(
     name: "Lens",
     platforms: [.macOS(.v14)],
     dependencies: [
-        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.19.0")
+        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.20.0")
     ],
     targets: [
         .executableTarget(name: "Lens", dependencies: [
@@ -294,7 +294,7 @@ func makeEditorHost() throws -> SwiftalHostView {
 Use `document.onChange` to observe edits outside marked composition.
 `try document.rtfd()` exports styled text and attachments. Restore trusted
 local data with `try RichTextDocument(rtfd: data)`. See the
-[Notes sample](https://github.com/oozoofrog/Swiftal/blob/v0.19.0/Samples/Notes/README.md)
+[Notes sample](https://github.com/oozoofrog/Swiftal/blob/v0.20.0/Samples/Notes/README.md)
 for formatting commands, tables, attachments, search and local persistence.
 
 ## Choose the glass source
@@ -342,7 +342,7 @@ The initializer returns nil for detached views, a hidden or minimized source win
 a hidden source view or no overlap. Partial overlap clips the image.
 For a known placement, `WindowBackdrop(key:frame:)` takes the entire source
 rectangle in receiver points, including negative origins. It does not copy pixels.
-For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.19.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
+For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.20.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
 
 ### Experimental macOS WindowServer composition
 
@@ -560,6 +560,15 @@ between convergences. Committing the orbit or reducing motion ends the effect.
 flow.afterglow = .init(offsets: [[36, -16], [-30, -18]], length: 88)
 ```
 
+### A shared point of origin
+
+For an isolated orbit, set `flow.plasmaFormation = true` alongside
+`foregroundMeshID`. The screen contracts into a single blue core. Each
+occupied tile then receives a fragment from the core, including the bands
+drawn above the mesh. Timing follows `flow.timing.absorption` and the
+configured curve. The default is off. The settled orbit, commit and
+subsequent burst use their usual clocks.
+
 ### Glass optics around the emitter
 
 Give an `OrbitLight` a `prism` to turn on the projected glass, grazing
@@ -569,6 +578,11 @@ of the rigid spinning points. The light uses the same pivot and clock.
 The refraction is a stylized projection on occupied glyphs. It does not
 fill holes in the mesh. The core, optical flare and glass have their own
 local coverage. Leave `prism` unset to keep diffuse lighting alone.
+
+To protect a region from the moving light pattern, set
+`vertex.receivesPrismLight = false` on its triangles and use the ambient
+tint there when baking the mesh. The mask interpolates between vertices
+and keeps the depth and transparency of the glyphs intact.
 
 ```swift
 var light = ParticleAttraction.OrbitLight(ambient: ColorRGBA(hex: 0xe23851), emission: ColorRGBA(hex: 0x38cfff))

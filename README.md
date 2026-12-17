@@ -2,14 +2,14 @@
 
 **Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
 
-[Swiftal 0.19.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+[Swiftal 0.20.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
-## Install Swiftal 0.19.0
+## Install Swiftal 0.20.0
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.0+ and add this dependency to your package.
 
 ```swift
-.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.19.0")
+.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.20.0")
 ```
 
 Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the Metal resource bundle with the app.
@@ -23,9 +23,14 @@ Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the
 
 UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. Native text fields use AppKit or UIKit. The rich text editor, AppKit menus, process metrics and experimental external window composition require macOS. Ordinary Release builds exclude the private QuartzCore backend.
 
-Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.19.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.19.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
+Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.20.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.20.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
 
-### New in 0.19.0
+### New in 0.20.0
+
+- [Plasma formation](Sources/Swiftal/Swiftal.docc/Swiftal.md#a-shared-point-of-origin) gathers particles into a luminous core and sends them out to form the foreground mesh and the layers above it together. Enable it with `ParticleAttraction.plasmaFormation`. It defaults to `false`.
+- [Prism lighting](Sources/Swiftal/Swiftal.docc/Swiftal.md#glass-optics-around-the-emitter) can now skip selected mesh regions. Set `Vertex3D.receivesPrismLight` to `false` on those vertices. The default is `true`.
+
+### Added in 0.19.0
 
 - [Multi-touch surfaces](Sources/Swiftal/Swiftal.docc/Swiftal.md#embed-a-metal-surface-with-multi-touch-input) deliver changed contacts in batches. Each finger keeps its original target across layout updates. CRT hit testing follows the displayed geometry.
 - [Particle morphs](#particle-morphs) connect text or ordered points with 36 combinations of split, flight and gathering. Change the trajectory or pause during playback.
@@ -502,6 +507,12 @@ known client references, host identity checks, preset dispatch in SwiftalMetal
 and selected effect types with no configurable initializer. These source checks
 also run in the regular test suite. Review any new effect with a second use case
 because the checks cannot establish visual or behavioral reuse.
+
+### Release order
+
+Implement capabilities requested by client apps as reusable Swiftal APIs.
+Verify and publish Swiftal first. Then test each dependent app against the
+published package version before releasing that app.
 
 ## Running Locally
 

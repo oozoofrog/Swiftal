@@ -326,7 +326,7 @@ public enum DepthBufferMode: UInt8, Equatable, Hashable, Sendable, Codable {
 public struct Vertex3D: Equatable, Sendable {
     /// `xyz` position, `w` emissive (0 = lit, 1 = fully self-illuminated).
     public var positionEmissive: SIMD4<Float>
-    /// `xyz` normal, `w` bypasses the mesh lighting pass for prelit colors.
+    /// Normal xyz. The last lane encodes lighting and prism reception without changing the vertex stride.
     public var normalPad: SIMD4<Float>
     public var color: SIMD4<Float>
 
@@ -349,7 +349,14 @@ public struct Vertex3D: Equatable, Sendable {
     /// Use vertex RGB as supplied, with no additional scene lighting or reflections.
     public var isUnlit: Bool {
         get { normalPad.w > 0 }
-        set { normalPad.w = newValue ? 1 : 0 }
+        set { normalPad.w = receivesPrismLight ? (newValue ? 1 : 0) : (newValue ? 2 : -1) }
+    }
+
+    /// Disable reflected prism patterns on selected glyph surfaces. This does
+    /// not change their color, glyph coverage, self-illumination or depth.
+    public var receivesPrismLight: Bool {
+        get { normalPad.w == 0 || normalPad.w == 1 }
+        set { normalPad.w = isUnlit ? (newValue ? 1 : 2) : (newValue ? 0 : -1) }
     }
 
     public var emissive: Float {

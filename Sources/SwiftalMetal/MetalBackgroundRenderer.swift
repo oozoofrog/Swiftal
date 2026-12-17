@@ -786,6 +786,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var prism = SIMD4<Float>.zero         // half side, camera distance, lift threshold, intensity
         var rotor = SIMD4<Float>.zero         // normalized axis, quantized cycles per second
         var orientation = SIMD4<Float>.zero   // unit quaternion, xyzw
+        var formation = SIMD4<Float>.zero     // core radius, compression, launch, final landing
         var afterglow = SIMD4<Float>.zero     // center in points, half length, seconds
         var convergence = SIMD4<Float>.zero   // center in points, gather radius, half length
         var event = SIMD4<Float>.zero         // seconds, handedness, first vertex, square width
@@ -862,6 +863,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 let diameter = flow.focalDiameter > 0 ? flow.focalDiameter * space.scale : field.z
                 let magnification: Float = 1 + (assembling ? 1.04 : 0.48) * growth + 0.14 * push + 0.28 * exit
                 lens = SIMD4(diameter, magnification, 1 + 0.85 * growth + 0.40 * push + exit, 0)
+                if assembling && flow.plasmaFormation && phase < Self.duration {
+                    // Phase is on the reference absorption clock even for custom durations.
+                    formation = SIMD4(max(2 / scene.scale, min(12, diameter * 0.34)), 16.9, 18.4, 21.65)
+                }
                 let radius = min(0.39 * min(size.width, size.height), 1.5 * diameter * zoom * magnification)
                 orbit = SIMD4(zoom, GPUMotionClock.wrapped(frame.orbitTime) / Float(GPUMotionClock.wrapPeriod), Float(delta), radius)
                 if assembling, case .orbit(commit: nil, release: nil) = flow.playback,
@@ -1232,7 +1237,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 if !meshes.isEmpty, b < frame.linesBefore.count { try drawOrderedMeshes(upTo: frame.linesBefore[b]) }
                 // The focal controls above the glyph mesh must not appear on the
                 // original screen. Keep the mesh pass active for depth and separation.
-                if foreground != nil && particles.grid.z < Float(ParticleAttraction.absorptionDuration) { continue }
+                // A plasma release samples these bands as landing sites before
+                // the hold. They stay isolated until the matching chips arrive.
+                if foreground != nil && particles.formation.x == 0 &&
+                    particles.grid.z < Float(ParticleAttraction.absorptionDuration) { continue }
                 if !band.shapes.isEmpty, let shapes = frame.shapes.storage {
                     var state = shapeState
                     if band.backdrop != .none, let intermediate {

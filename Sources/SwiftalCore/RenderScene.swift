@@ -320,6 +320,9 @@ public struct ParticleAttraction: Equatable, Sendable {
     /// The overlay assembles from the focus during absorption. Following bands
     /// appear at the end of absorption and stay above the mesh through the hold.
     public var foregroundMeshID: String?
+    /// During an isolated orbit, gather the source into one luminous core
+    /// before sending fragments to the overlay and its following bands together.
+    public var plasmaFormation: Bool = false
     /// In an assembled orbit the mesh's RGB encodes its fully illuminated
     /// vertex colors. Pulse between the unlit tint and that baked light map.
     public struct OrbitLight: Equatable, Sendable {

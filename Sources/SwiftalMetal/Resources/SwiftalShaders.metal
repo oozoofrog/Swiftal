@@ -312,6 +312,7 @@ struct ParticleControls {
     float4 prism;       // half side, focal distance, upward drift threshold, strength
     float4 rotor;
     float4 orientation;
+    float4 formation; // plasma radius, compression, launch, final landing
     float4 afterglow; // center, half length, local age
     float4 convergence; // flat center, radius, half of the tip-to-tip extent
     float4 event;       // age, rotation sign, first extra vertex, sample grid width
@@ -332,7 +333,19 @@ float dockingPhase(float2 tile, constant ParticleControls &flow) {
     float span = max(flow.field.z,length(flow.segment.xy));
     float reach = saturate(length(d)/max(1.f,1.4f*span));
     float wave = crtHash(floor(tile/5.f)+47.f);
+    if (flow.formation.x > 0) {
+        // Neighbouring seats land in narrow ripples. The focus and the
+        // distant silhouette share a launch, not a final opacity ramp.
+        float scatter = .39f*wave + .61f*crtHash(tile+317.f);
+        float travel = .19f + .61f*pow(reach,.70f) + .20f*scatter;
+        return mix(flow.formation.z,flow.formation.w,travel);
+    }
     return 9.5f + 4.5f*reach + 2.f*wave + 4.5f*crtHash(tile+317.f);
+}
+
+float assemblyLight(constant ParticleControls &flow) {
+    return flow.formation.x > 0 ? smoothstep(flow.formation.z+.19f,flow.formation.z+1.97f,flow.grid.z)
+                                : smoothstep(21.9f,22.f,flow.grid.z);
 }
 
 float2 orbitSample(float2 ray, constant ParticleControls &flow, float pulse, thread float &focus) {
@@ -423,8 +436,22 @@ ParticleCell particleCell(float2 id, constant ParticleControls &flow, bool sourc
     // Source and particle passes must use exactly the same launch clock.
     if (isolated) departure *= .59f;
     float flight = 5.2f + 4.6f*reach + .79f*region + .34f*grain;
-    if (isolated) flight = dockingPhase(assemblyTile(id,flow),flow) - departure;
-    float age = saturate((flow.grid.z-departure)/flight);
+    float age;
+    if (isolated && flow.formation.x > 0) {
+        // Retain the same cell identity across the pause. Age 0...1/2 is
+        // intake, 1/2...1 carries that texel from the core to its final seat.
+        if (flow.grid.z < flow.formation.z) {
+            float capture = flow.formation.y - 4.1f*(1-reach) - 1.3f*region - .62f*grain;
+            age = .5f*saturate((flow.grid.z-departure)/(capture-departure));
+        } else {
+            float land = dockingPhase(assemblyTile(id,flow),flow);
+            float launch = flow.formation.z + .32f*grain;
+            age = .5f + .5f*saturate((flow.grid.z-launch)/(land-launch));
+        }
+    } else {
+        if (isolated) flight = dockingPhase(assemblyTile(id,flow),flow) - departure;
+        age = saturate((flow.grid.z-departure)/flight);
+    }
     // Keep the inner channel vacant for the next shells to flow through.
     // Outer cells can refill while their fragments are still in flight.
     float refill = flow.limits.y - 3.6f - reach*(6.4f-reach) + .9f*region + .27f*grain;
@@ -728,18 +755,20 @@ vertex ParticleVertex particleVertex(uint id [[vertex_id]],
         float population = max(1.f,flow.grid.y*ceil(u.viewport.y/flow.grid.x));
         float companions = (52.f+6.f*flow.orbit.w)*(flow.emission.a > 0 ? 2.f : 1.f);
         bool captured = inward && seed < min(.46f,companions/population);
-        if (inward && flow.grid.z >= 21 && !captured) return v;
+        bool plasma = inward && flow.lens.w > 0 && flow.formation.x > 0;
+        if (inward && flow.grid.z >= (plasma ? flow.formation.w : 21.f) && !captured) return v;
         ParticleCell part = particleCell(cell,flow,false);
         if (part.weight < .002f || (part.age >= 1 && !captured)) return v;
         bool assembly = inward && flow.lens.w > 0;
         float2 dock = 0;
         float4 dye = 0;
-        if (assembly && part.age >= .43f && part.age < 1) {
+        if (plasma && part.age == .5f) return v;
+        if (assembly && part.age >= (plasma ? .5f : .43f) && part.age < 1) {
             float2 center = (assemblyTile(cell,flow)+.5f)*flow.grid.x;
             dye = assemblyInk(center,artwork,flow,u,dock);
         }
         bool carrier = dye.a > .001f;
-        float t = assembly ? min(1.f,part.age*1.55f) : part.age;
+        float t = assembly ? min(1.f,part.age*(plasma ? 2.f : 1.55f)) : part.age;
         float2 d = part.source-flow.field.xy;
         float2 travel = sinkOffset(d,flow);
         float scale = 1, gate;
@@ -777,6 +806,16 @@ vertex ParticleVertex particleVertex(uint id [[vertex_id]],
             gate = smoothstep(.45f,1.02f,length(sinkOffset(pos-flow.field.xy,flow))/flow.field.z);
         }
         pos = animateFragment(pos,cell,t,flow);
+        if (plasma) {
+            // Keep source detail through the outer orbit. The chips pick up
+            // the core's color on the last turn, then disappear into it.
+            float ion = smoothstep(.66f,.99f,t);
+            float proximity = length(pos-flow.field.xy)/flow.formation.x;
+            float heat = ion*(.07f+.47f*seed*seed);
+            v.glow = float3(.018f,.41f,1)*heat;
+            gate = mix(1.f,smoothstep(.26f,1.17f,proximity),smoothstep(.12f,.65f,t));
+            if (t >= 1) gate = 0;
+        }
         gate *= readable(pos,flow);
         float deliver = carrier ? smoothstep(.50f,1.f,part.age) : 0;
         if (carrier) {
@@ -785,18 +824,28 @@ vertex ParticleVertex particleVertex(uint id [[vertex_id]],
             float2 radius = dock-flow.field.xy;
             float2 tangent = float2(-radius.y,radius.x);
             float bend = (.25f+.42f*crtHash(cell+89.f))*sin(3.14159265f*deliver);
-            float2 route = flow.field.xy + (radius + tangent*bend)*deliver;
-            pos = mix(pos,route,smoothstep(.45f,.65f,part.age));
-            gate = mix(gate,1.f,smoothstep(.43f,.60f,part.age));
+            if (plasma) {
+                float f = part.age*2-1;
+                deliver = 1-sq(1-f);
+                bend = (.10f+.23f*crtHash(cell+89.f))*sin(3.14159265f*deliver);
+                pos = flow.field.xy + (radius + tangent*bend)*deliver;
+                float exposure = smoothstep(.16f,.9f,length(pos-flow.field.xy)/flow.formation.x);
+                gate = exposure * (.36f+.55f*seed);
+                v.glow = mix(float3(.035f,.46f,1),dye.rgb/dye.a,smoothstep(.22f,.88f,deliver));
+            } else {
+                float2 route = flow.field.xy + (radius + tangent*bend)*deliver;
+                pos = mix(pos,route,smoothstep(.45f,.65f,part.age));
+                gate = mix(gate,1.f,smoothstep(.43f,.60f,part.age));
+                v.glow = dye.rgb/dye.a * smoothstep(.44f,.65f,part.age);
+            }
             travel = radius + tangent*bend;
-            float heat = smoothstep(.44f,.65f,part.age);
-            v.glow = dye.rgb/dye.a * heat;
         }
         float orbitMix = captured ? smoothstep(.82f,1.f,t) : 0;
         if (captured && flow.lens.w > 0) {
             // Fold early arrivals into the nucleus, then peel them off into
             // individual orbits as the last glyphs lock into place.
-            float release = smoothstep(16.f,21.8f,flow.grid.z - seed*1.5f);
+            float release = plasma ? smoothstep(flow.formation.z,flow.formation.w,flow.grid.z)
+                                   : smoothstep(16.f,21.8f,flow.grid.z - seed*1.5f);
             orbitMix *= release * (carrier ? 0.f : 1.f);
         }
         float diameter = 0;
@@ -819,7 +868,7 @@ vertex ParticleVertex particleVertex(uint id [[vertex_id]],
                 float pulse = orbitPulse(flow.orbit.y);
                 float incidence = 1-smoothstep(.79f,1.06f,length(p));
                 float bounce = (.46f+.54f*incidence)*(.61f+.39f*pulse)*flow.emission.a;
-                float lit = smoothstep(21.9f,22.f,flow.grid.z);
+                float lit = assemblyLight(flow);
                 v.glow = mix(flow.ambient.rgb,flow.emission.rgb*bounce,lit)*orbitMix;
                 diameter *= .64f+.56f*bounce*lit;
                 gate *= 1+.72f*bounce*lit;
@@ -939,7 +988,8 @@ static float4 crtLayer(float4 pixel, texture2d<float> scene,
         // far edge must start from the same texels as the undistorted raster.
         // A destination starts drawing only once its particular incoming
         // chip has landed. No miniature silhouette or global opacity ramp.
-        if (foreground && flow.grid.z < 21.f &&
+        if (foreground && flow.formation.x > 0 && flow.grid.z < flow.formation.z) return 0;
+        if (foreground && flow.grid.z < (flow.formation.x > 0 ? flow.formation.w : 21.f) &&
             flow.grid.z < dockingPhase(floor(uv*u.viewport/flow.grid.x),flow)) return 0;
         float pulse = foreground && flow.grid.z >= 22.f ? orbitPulse(flow.orbit.y) : 0;
         float focus;
@@ -1097,12 +1147,43 @@ float3 prismLocal(float3 p, constant ParticleControls &flow, float clock) {
 
 // The same projection drives the rigid edges and the analytical glass.
 // This operates only near the emitter and the narrow horizontal exposure.
+// Resolve the small plasma on the same flat focal plane as the inward
+// trajectories. Two counter-rotating filaments contract around its hot heart.
+// No screen-sized veil remains outside the support or during the hold.
+float4 plasmaCore(float4 front, float2 pixel, constant ParticleControls &flow, constant Uniforms &u) {
+    float time = flow.grid.z;
+    float launch = flow.formation.z;
+    float envelope = smoothstep(7.5f,flow.formation.y,time)*(1-smoothstep(launch+.08f,launch+1.74f,time));
+    if (envelope <= 0) return front;
+    float2 ndc = pixel*u.pixel/u.viewport*2-1;
+    float2 flat = (ndc*(1+flow.grid.w*dot(ndc,ndc))*.5f+.5f)*u.viewport;
+    float2 d = flat-flow.field.xy;
+    float squeeze = smoothstep(flow.formation.y-.72f,launch,time);
+    float open = smoothstep(launch,launch+.94f,time);
+    float radius = flow.formation.x*(1.52f-.64f*squeeze+.67f*open);
+    if (max(abs(d.x),abs(d.y)) > 3.8f*radius || !insideParticles(flat,flow)) return front;
+    float2 q = d/radius;
+    float r = length(q);
+    float a = atan2(q.y,q.x+1e-6f);
+    float spin = time*2.73f + squeeze*1.2f;
+    float ripple = .09f*sin(3*a+spin+1.7f*r)+.065f*sin(5*a-1.42f*spin+3.8f*r);
+    float filament = exp(-sq((r-.88f-ripple)*9.f))*(.58f+.42f*cos(2*a+spin));
+    float arc = exp(-sq((r-.60f+.19f*cos(2*a-spin+2.1f*r)+ripple)*12.f));
+    float hot = (1-smoothstep(.09f,.56f,r))*(.56f+.44f*squeeze);
+    float ion = saturate(.69f*filament+.53f*arc+.52f*exp(-1.5f*r*r));
+    float halo = exp(-1.34f*r)*(1-smoothstep(2.f,3.8f,r));
+    float alpha = saturate(hot+ion+1.69f*halo)*envelope*flow.style.y*flow.field.w;
+    float3 color = mix(float3(.017f,.18f,1),float3(.07f,.85f,1),ion);
+    float4 core = float4(mix(color,float3(.86f,1,1),hot),1)*alpha;
+    return core+front*(1-alpha);
+}
+
 float4 refractEmitter(float4 front, float2 pixel, constant ParticleControls &flow, constant Uniforms &u) {
     float2 uv = pixel*u.pixel/u.viewport*2-1;
     uv *= 1+flow.grid.w*dot(uv,uv);
     float2 p = (uv*.5f+.5f)*u.viewport;
     float2 d = p-flow.field.xy;
-    float fade = flow.prism.w*smoothstep(21.9f,22.f,flow.grid.z)*(1-smoothstep(-1.48f,-.70f,flow.orbit.z));
+    float fade = flow.prism.w*assemblyLight(flow)*(1-smoothstep(-1.48f,-.70f,flow.orbit.z));
     float pulse = orbitPulse(flow.orbit.y);
     float r = flow.prism.x*flow.lens.y*flow.orbit.x*(1+.105f*pulse);
     float age = flow.event.x;
@@ -1198,6 +1279,7 @@ fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene
                                constant Presentation &a [[buffer(3)]]) {
     if (flow.orbit.x > 0 && flow.lens.w > 0) {
         float4 front = crtLayer(pixel, artwork, controls, flow, u, a, true);
+        if (flow.formation.x > 0) front = plasmaCore(front,pixel.xy,flow,u);
         if (flow.prism.w > 0) front = refractEmitter(front,pixel.xy,flow,u);
         if (flow.event.w > 0) front = exposeCluster(front,pixel.xy,flow,u);
         // Beyond the last departure, skip all reads of the absorbed screen.
@@ -2043,6 +2125,7 @@ struct MeshVertex {
     float4 color;
     float emissive;
     float unlit;
+    float prismReception;
     float depth;
 };
 vertex MeshVertex mesh3DVertex(uint v [[vertex_id]], device const Vertex3D *vertices [[buffer(0)]],
@@ -2055,7 +2138,7 @@ vertex MeshVertex mesh3DVertex(uint v [[vertex_id]], device const Vertex3D *vert
     float depth = clip.w;
     clip.xy *= u.scale;
     return {clip, (m.model * local).xyz, (m.model * float4(vx.normal.xyz, 0)).xyz, vx.color,
-            vx.positionEmissive.w, vx.normal.w, depth};
+            vx.positionEmissive.w, step(.5f,vx.normal.w), float(vx.normal.w >= 0 && vx.normal.w <= 1), depth};
 }
 // Recolor only marks that survived the glyph cutout. The tapered strands
 // have no velocity: only their exposure varies, with a still plateau and
@@ -2131,7 +2214,7 @@ fragment float4 mesh3DFragment(MeshVertex in [[stage_in]], constant Uniforms &ba
         // Sparse rising lanes only beyond the supplied height. Quantized
         // displacement loops on the orbit clock. The central grid stays put.
         float2 offsetPt = in.position.xy*u.pixel-m.ink.xy;
-        float optics = assembling ? flow.prism.w*smoothstep(21.9f,22.f,flow.grid.z) : 0;
+        float optics = assembling ? flow.prism.w*assemblyLight(flow) : 0;
         if (optics > 0 && m.inkMode.y > 0 && flow.prism.z > 0) {
             float lane = crtHash(float2(floor(offsetPt.x/1.62f),84.f));
             float lift = smoothstep(1.f,1.37f,-offsetPt.y/flow.prism.z);
@@ -2146,9 +2229,9 @@ fragment float4 mesh3DFragment(MeshVertex in [[stage_in]], constant Uniforms &ba
                        anchored ? 3 : int(m.inkMode.x), m.ink.z/u.pixel, tremor, cell, offset)) discard_fragment();
         float3 color = in.color.rgb;
         if (assembling && flow.emission.a > 0) {
-            float reflectance = smoothstep(21.9f,22.f,flow.grid.z)*(.80f+.20f*orbitPulse(flow.orbit.y));
+            float reflectance = assemblyLight(flow)*(.80f+.20f*orbitPulse(flow.orbit.y));
             color = mix(flow.ambient.rgb,color,reflectance);
-            if (optics > 0) {
+            if (optics > 0 && in.prismReception > 0) {
                 // Intersect two moving sheets of light with the relief. Work
                 // on covered strokes only. No glass or fog between particles.
                 float3 rel = float3(offsetPt,in.world.z*.28f)/max(1.f,flow.prism.x*flow.lens.y);
@@ -2167,8 +2250,9 @@ fragment float4 mesh3DFragment(MeshVertex in [[stage_in]], constant Uniforms &ba
                 float glint = fract(time*1.25f+reliefRand(cell+125u));
                 float split = gate*smoothstep(.6f,1.18f,flow.event.x)*(1-smoothstep(1.32f,1.52f,flow.event.x))*(1-smoothstep(0,.14f,glint));
                 float3 sparkColor = (cell & 1u) == 0u ? hue : float3(1,.06f,.26f);
-                color = saturate(color + optics*(interference*hue+spark*float3(.32f,.32f,.25f)+split*sparkColor));
-                color.b = saturate(color.b+.12f*scan*optics);
+                float gain = optics*in.prismReception;
+                color = saturate(color + gain*(interference*hue+spark*float3(.32f,.32f,.25f)+split*sparkColor));
+                color.b = saturate(color.b+.12f*scan*gain);
             }
         }
         if (m.inkMode.w == 2.f && m.inkMode.y > 0) {

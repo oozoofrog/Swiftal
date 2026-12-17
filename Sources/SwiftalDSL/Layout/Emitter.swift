@@ -58,6 +58,7 @@ final class Emitter {
     var handlers: [UInt64: InteractionHandlers] = [:]
     var scrollRegions: [ScrollRegionInfo] = []
     var transformRegions: [TransformRegionInfo] = []
+    var richEditors: [RichTextPlacement] = []
     var textInputRegions: [TextInputRegion] = []
     var viewports3D: [Viewport3DInfo] = []
     var spatialLayers: [SpatialLayerInfo] = []

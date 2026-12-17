@@ -40,6 +40,7 @@ public final class SwiftalEngine: @unchecked Sendable {
         var transforms: [String: TransformState] = [:]
         var capture: Capture?
         var magnify: MagnifyCapture?
+        var richEditors: [RichTextPlacement] = []
         var editingTextInputID: String?
         var textInputs: [String: TextInputSpec] = [:]
         var focusedID: String?
@@ -107,6 +108,7 @@ public final class SwiftalEngine: @unchecked Sendable {
         let scene: RenderScene
         let handlers: [UInt64: InteractionHandlers]
         let streams: [GPURingStream]
+        let richEditors: [RichTextPlacement]
         let textInputs: [String: TextInputSpec]
     }
 
@@ -345,6 +347,7 @@ public final class SwiftalEngine: @unchecked Sendable {
             }
             state.handlers = output.handlers
             state.textInputs = output.textInputs
+            state.richEditors = output.richEditors
             state.passCount += 1
             let primary = scene.primaryScrollRegion
             let offsets = scene.effectiveScrollRegions.compactMap { region -> (ScrollRegionInfo, Point2D)? in
@@ -437,7 +440,8 @@ public final class SwiftalEngine: @unchecked Sendable {
             meshes3D: emitter.meshes3D,
             particleAttraction: emitter.particleAttraction
         )
-        return PassOutput(scene: scene, handlers: emitter.handlers, streams: emitter.streams, textInputs: textInputs)
+        return PassOutput(scene: scene, handlers: emitter.handlers, streams: emitter.streams,
+                          richEditors: emitter.richEditors, textInputs: textInputs)
     }
 
     /// Subscribes on first read, so a write racing the rest of the pass still marks it dirty.
@@ -483,6 +487,8 @@ public final class SwiftalEngine: @unchecked Sendable {
     }
     /// Called on the layout queue after every published scene.
     /// Host-internal geometry observer (`SwiftalHostView` keeps its native text editor aligned).
+    package var richEditors: [RichTextPlacement] { shared.withLock { $0.richEditors } }
+
     package var onGeometryChange: (@Sendable () -> Void)? {
         get { shared.withLock { $0.onGeometryChange } }
         set { shared.withLock { $0.onGeometryChange = newValue } }

@@ -1435,3 +1435,27 @@ extension SwiftalMetalTests {
         #expect(try renderer.measureSubmittedFrame(animationClock: 255.8).drawCallCount == baseline.drawCallCount)
     }
 }
+
+@Test func colorGlyphPageUpgradeAndStyledCacheIdentity() throws {
+    let device = try #require(MTLCreateSystemDefaultDevice())
+    let atlas = GlyphAtlas()
+    let frame = Rect2D(x: 0, y: 0, width: 220, height: 48)
+    var label = TextRun(text: "Hello", frame: frame)
+    _ = try atlas.prepare([label], scale: 2, device: device)
+    let gray = try #require(atlas.page)
+    #expect(gray.texture.pixelFormat == .r8Unorm)
+    label.spans = Markdown("**Hello**").spans
+    let styled = try atlas.prepare([label], scale: 2, device: device)
+    #expect(styled.changed && atlas.shapeMissCount == 2)
+
+    let emoji = TextRun(text: "👩🏽‍💻", frame: frame)
+    let mixed = try atlas.prepare([label, emoji], scale: 2, device: device)
+    let color = try #require(atlas.page)
+    #expect(color !== gray && color.texture.pixelFormat == .rgba8Unorm)
+    #expect(mixed.runEnds == [5, 6])
+    #expect(mixed.quads.map(\.intrinsicColor) == [0, 0, 0, 0, 0, 1])
+    let extended = try atlas.prepare([label, emoji, TextRun(text: "新", frame: frame)], scale: 2, device: device)
+    #expect(atlas.page !== color)
+    #expect(extended.quads[5].uv == mixed.quads[5].uv)
+    #expect(extended.runEnds == [5, 6, 7])
+}

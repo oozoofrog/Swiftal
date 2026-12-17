@@ -7,6 +7,14 @@ import SwiftalCore
 public struct Text: SwiftalView {
     public typealias Body = Never
     public let content: String
+    private var spans: [Markdown.Span] = []
+
+    /// Renders Markdown with the surrounding text style as its base. Links are labels only.
+    public init(markdown source: String, lineLimit: Int? = nil, truncationMode: TextTruncationMode = .tail) {
+        let parsed = Markdown(source)
+        self.init(parsed.text, lineLimit: lineLimit, truncationMode: truncationMode)
+        spans = parsed.spans
+    }
 
     public let lineLimit: Int?
     public let truncationMode: TextTruncationMode
@@ -24,7 +32,7 @@ extension Text: ResolvableView {
         if let tracking = context.tracking { font.tracking = tracking }
         nodes.append(TextNode(
             id: context.nodeID(.text),
-            text: content,
+            text: content, spans: spans,
             font: font,
             color: context.foreground,
             alignment: context.textAlignment,

@@ -280,6 +280,12 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--particle-fra
     exit(0)
 }
 
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--text-snapshot" {
+    let result = try SwiftalSnapshot.render(root: TextDemo(), viewport: Size2D(width: 820, height: 540), scale: 1)
+    try savePNG(result.image, to: CommandLine.arguments[2])
+    exit(0)
+}
+
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--render-preview" {
     let model = DemoModel()
     let viewport = Size2D(width: 820, height: 540)
@@ -374,8 +380,12 @@ final class DemoAppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             let panel = CommandLine.arguments.contains("--panel")
-            let host = panel ? try SwiftalHostView(root: PanelDemo()) : try SwiftalHostView(root: DemoRoot(model: model))
-            host.allowsKeyboardFocus = panel
+            let textDemo = CommandLine.arguments.contains("--text")
+            let host: SwiftalHostView
+            if textDemo { host = try SwiftalHostView(root: TextDemo()) }
+            else if panel { host = try SwiftalHostView(root: PanelDemo()) }
+            else { host = try SwiftalHostView(root: DemoRoot(model: model)) }
+            host.allowsKeyboardFocus = panel || textDemo
             let w = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 820, height: 540),
                 styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -389,6 +399,7 @@ final class DemoAppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
             self.window = w
 
+            if textDemo { return }
             if panel {
                 w.makeFirstResponder(host.metalView)
                 host.frameRatePolicy = .capped(120)

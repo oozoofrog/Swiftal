@@ -139,7 +139,7 @@ public final class SwiftalMetalContext: @unchecked Sendable {
             func count(_ page: GlyphPage?) {
                 guard let page else { return }
                 total.atlasPageCount += 1
-                total.atlasBytes += page.texture.width * page.texture.height
+                total.atlasBytes += page.texture.width * page.texture.height * (page.texture.pixelFormat == .rgba8Unorm ? 4 : 1)
             }
             for atlas in storage.atlases.values { count(atlas.page) }
             for retired in storage.retired { count(retired.page) }

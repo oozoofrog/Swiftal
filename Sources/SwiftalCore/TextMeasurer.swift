@@ -66,9 +66,19 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
     }
 
     package static func layout(_ text: String, font: FontSpec, width: Float?, limit: Int?,
-                               mode: TextTruncationMode) -> (rows: [Row], size: Size2D, cacheable: Bool) {
+                               mode: TextTruncationMode, spans: [Markdown.Span] = []) -> (rows: [Row], size: Size2D, cacheable: Bool) {
         let maxWidth = width.flatMap { $0.isFinite ? Double(max(0, $0)) : nil } ?? 1e9
-        let (string, cacheable) = attributedStringWithCacheability(text, font: font)
+        var (string, cacheable) = attributedStringWithCacheability(text, font: font)
+        if !spans.isEmpty {
+            let styled = NSMutableAttributedString(attributedString: string)
+            for span in spans where NSMaxRange(span.range) <= styled.length {
+                let face = resolveFont(span.font(relativeTo: font))
+                cacheable = cacheable && face.cacheable
+                styled.addAttribute(NSAttributedString.Key(kCTFontAttributeName as String),
+                                    value: face.font, range: span.range)
+            }
+            string = styled
+        }
         let typesetter = CTTypesetterCreateWithAttributedString(string)
         let source = text as NSString
         var rows = [Row]()
@@ -86,10 +96,21 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
             if count < remaining && !newline { constrained = true }
             if last && mode != .none && (count < remaining || newline || CTLineGetTypographicBounds(line, nil, nil, nil) > maxWidth) {
                 let token = CTLineCreateWithAttributedString(attributedString("…", font: font))
-                let tail = source.substring(from: offset).components(separatedBy: .newlines)
-                let full = CTLineCreateWithAttributedString(attributedString(tail.joined(separator: " "), font: font))
-                if tail.count > 1 && CTLineGetTypographicBounds(full, nil, nil, nil) <= maxWidth {
-                    line = CTLineCreateWithAttributedString(attributedString(tail[0] + "…", font: font))
+                let tail = NSMutableAttributedString(attributedString: (string as NSAttributedString)
+                    .attributedSubstring(from: NSRange(location: offset, length: remaining)))
+                let firstBreak = (tail.string as NSString).rangeOfCharacter(from: .newlines)
+                if firstBreak.location != NSNotFound {
+                    for i in (0..<remaining).reversed() {
+                        if let scalar = UnicodeScalar(source.character(at: offset + i)), CharacterSet.newlines.contains(scalar) {
+                            tail.replaceCharacters(in: NSRange(location: i, length: 1), with: " ")
+                        }
+                    }
+                }
+                let full = CTLineCreateWithAttributedString(tail)
+                if firstBreak.location != NSNotFound && CTLineGetTypographicBounds(full, nil, nil, nil) <= maxWidth {
+                    tail.replaceCharacters(in: NSRange(location: firstBreak.location, length: remaining - firstBreak.location),
+                                           with: "…")
+                    line = CTLineCreateWithAttributedString(tail)
                 } else {
                     line = CTLineCreateTruncatedLine(full, maxWidth, mode == .middle ? .middle : .end, token) ?? token
                 }

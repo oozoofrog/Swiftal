@@ -2,14 +2,14 @@
 
 **Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
 
-[Swiftal 0.17.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+[Swiftal 0.18.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
-## Install Swiftal 0.17.0
+## Install Swiftal 0.18.0
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.0+ and add this dependency to your package.
 
 ```swift
-.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.17.0")
+.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.18.0")
 ```
 
 Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the Metal resource bundle with the app.
@@ -21,9 +21,9 @@ Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the
 | tvOS 17+ | UIKit focus targets and remote selection |
 | visionOS 1+ | Indirect input in a 2D UIKit window |
 
-UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. AppKit menus and text editing, process metrics and experimental external window composition are macOS features. Ordinary Release builds exclude the private QuartzCore backend.
+UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. Native text fields use AppKit or UIKit. The rich text editor, AppKit menus, process metrics and experimental external window composition require macOS. Ordinary Release builds exclude the private QuartzCore backend.
 
-Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.17.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.17.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
+Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.18.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.18.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
 
 ![Swiftal HUD rendered by SwiftalMetal](docs/swiftal-hud-preview.png)
 
@@ -256,7 +256,7 @@ Swiftal 0.7 adds what desktop editors need, still rendered entirely through Meta
 | GPU transforms | `TransformGroup(id:offset:scale:interactive:)` / `out.transformed(id:...)`; `host.setTransform(id:offset:scale:)` pans and zooms with **zero layout passes** |
 | Imagery | `ImageView(textureKey:contentMode:cornerRadius:)`, `out.image(rect:textureKey:uvRect:...)`, `host.registerTexture(_:for:)` |
 | Styling | `.shadow(color:radius:offsetX:offsetY:)`, `.linearGradient(startColor:endColor:angleRadians:)`, `FontSpec.design(.rounded / .serif / .monospaced)`, `.italic()`, `.lineSpacing(_:)` |
-| Controls | `Slider`, `Toggle` (`.switch` / `.checkbox`), `SegmentedControl`, `PickerButton` (native `NSMenu`), `TextField` / `TextArea` (native AppKit editor overlaid only while focused: IME, undo, copy/paste, VoiceOver) |
+| Controls | `Slider`, `Toggle` (`.switch` / `.checkbox`), `SegmentedControl`, `PickerButton` (native `NSMenu`), `TextField` / `TextArea` (native AppKit or UIKit editor while focused, with read-only multiline text on tvOS) |
 
 ```swift
 struct Inspector: SwiftalView {
@@ -268,7 +268,7 @@ struct Inspector: SwiftalView {
                     .shadow(radius: 12, offsetY: 4)
             }
             VStack(alignment: .leading, spacing: 8) {
-                TextField(id: "title", text: model.title.value, placeholder: "Title") { model.title.value = $0 }
+                TextField(id: "title", text: model.title.value, placeholder: "Title", onChange: { model.title.value = $0 })
                 Slider(value: model.opacity.value, in: 0...1) { model.opacity.value = $0 }
                 Toggle(isOn: model.snap.value, label: "Snap to grid") { model.snap.value = $0 }
                 SegmentedControl(options: ["Fill", "Stroke"], selectedIndex: model.mode.value) { model.mode.value = $0 }
@@ -283,6 +283,52 @@ struct Inspector: SwiftalView {
 Every view handler, control callback and host callback runs on the main thread; layout and Metal encoding stay on background queues.
 
 ---
+
+## Text input, Markdown and rich documents
+
+Run `swift run SwiftalDemo --text` on macOS for a live Markdown editor and preview.
+Use `swift run --package-path Samples/Notes Notes` for the [three-column Mac notes sample](Samples/Notes/README.md)
+with local storage, folders, search, tables and attachments.
+
+```swift
+struct Draft: SwiftalView {
+    let source = Signal("# 한글 👩🏽‍💻\n\n**Hello** 東京")
+
+    var body: some SwiftalView {
+        VStack {
+            TextArea(id: "source", text: source.value, onChange: { source.value = $0 })
+            Text(markdown: source.value)
+        }
+    }
+}
+```
+
+`Text(source)` remains literal. `Text(markdown:)` uses Foundation Markdown parsing and Core Text layout.
+It renders headings, strong and emphasized text, inline and fenced code, simple list markers and quotes.
+Links display their labels. This is a text preview with no network fetches, interactive links, HTML rendering
+or table layout. Styled runs use Core Text directly even when a custom plain-text measurer is installed.
+Font fallback depends on installed faces. Color glyphs upgrade the shared atlas for that scale from R8 to
+RGBA8 until the atlas is released. Ordinary glyphs retain the selected foreground color.
+
+![Multilingual text input and Markdown preview](docs/swiftal-text.png)
+
+Give each input a stable unique ID. Bind the raw string with `onChange:` and handle Return separately with
+`onCommit:`. Native editors own selection and marked text while active. Avoid normalizing partial IME edits
+in callbacks. `isSecure` masks each grapheme in the idle presentation and omits the accessibility value.
+The model and input region still contain the original string.
+
+| Feature | macOS | iOS and visionOS | tvOS |
+| --- | --- | --- | --- |
+| TextField and secure entry | AppKit | UIKit | UIKit |
+| TextArea | NSTextView | UITextView | Display only |
+| Text and Markdown | Metal | Metal | Metal |
+| RichTextEditor | TextKit | Unavailable | Unavailable |
+
+On macOS, keep a `RichTextDocument` on the main actor and pass it to one `RichTextEditor` at a time.
+The host positions a persistent native scroll view above Metal. Give it a dedicated rectangle with its own
+scrolling. GPU effects, z-order interleaving, 3D transforms and `SwiftalSnapshot` do not include native views.
+The document owns its delegate and undo history. Use `onChange` to observe edits outside marked composition,
+`try document.rtfd()` to save and `try RichTextDocument(rtfd: data)` to restore a trusted local document.
 
 ## Performance Tiers & How to Use Them
 
@@ -412,7 +458,7 @@ SwiftalView DSL (@Signal, @ViewBuilder, VStack/HStack/ZStack, ForEach, Shapes)
 | `SwiftalMetal` | Runtime MSL SDF uber-shader, Retina `GlyphAtlas`, triple-buffered `MetalBackgroundRenderer`, `SwiftalMetalView` |
 | `Swiftal` | Public umbrella (`@_exported import`) + `SwiftalHostView` + headless `SwiftalSnapshot.render(...)` |
 | `SwiftalPreview` | [Code on demand and live views](docs/preview.md) for developer tools. Compile Swift on macOS and share a running view with a Mac or iPhone. |
-| `SwiftalDemo` | Interactive Cyberpunk Hardware HUD + `--panel`, `--3d`, `--render-preview <path.png>`, and `--3d-snapshot <dir>` exporters |
+| `SwiftalDemo` | Interactive hardware HUD + `--text`, `--particles`, `--panel`, `--3d`, `--render-preview <path.png>`, and `--3d-snapshot <dir>` exporters |
 | `SwiftalBench` | 10,000-node declarative UI + 8-stream zero-layout benchmark harness |
 
 ---

@@ -2,12 +2,12 @@
 
 Build a Metal scene with declarative controls, live GPU data and glass effects.
 
-## Install Swiftal 0.17.0
+## Install Swiftal 0.18.0
 
 Use Swift 6.0+ and Metal on macOS 14+, iOS or iPadOS 17+, tvOS 17+ or visionOS 1+.
-Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.17.0`
+Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.18.0`
 and link the `Swiftal` library. For a SwiftPM manifest, use
-`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.17.0")`
+`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.18.0")`
 and add `.product(name: "Swiftal", package: "Swiftal")` to your app target.
 
 Include the SwiftPM resource bundle. macOS uses the precompiled Metal library
@@ -42,12 +42,12 @@ func installPanel(in controller: UIViewController) throws {
 Use stable focus IDs and labeled actions. iPhone and iPad use touch.
 Apple TV uses remote focus and Select. Apple Vision Pro uses indirect input in a
 2D window. Immersive spaces are outside the scope of this host.
-The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.17.0/Samples/Orbit/README.md)
+The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.18.0/Samples/Orbit/README.md)
 is a standalone SwiftPM client in the source release. From `Samples/Orbit`,
 run `./verify.sh ios "$UDID"` for a booted iPhone or iPad simulator.
 Replace `ios` with `tvos` or `visionos` and use the matching simulator ID.
 
-AppKit menus, native text editing bridges, external window composition and
+AppKit menus, the rich text editor, external window composition and
 process measurements are macOS-specific. `SwiftalProcessProbe.sample()` returns
 nil on UIKit platforms. Simulator builds omit drawable presentation timing.
 Use `host.engine` for scene state and `host.metalView.renderer` for renderer
@@ -66,7 +66,7 @@ let package = Package(
     name: "Lens",
     platforms: [.macOS(.v14)],
     dependencies: [
-        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.17.0")
+        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.18.0")
     ],
     targets: [
         .executableTarget(name: "Lens", dependencies: [
@@ -172,6 +172,69 @@ accepts a Metal device. Use `host.engine` to inspect `latestScene` and
   `Surface3D` layers, use `setCamera3D(_:forViewport:)` and `setSpatialTransform(_:forLayer:)`.
   Keep IDs stable across rebuilds.
 
+## Text input and Markdown
+
+Use a stable, unique ID for each field. Bind the source string through
+`onChange` and use `onCommit` for Return in a single-line field. While the user
+composes text, keep the original string intact so the native editor can manage
+marked text and selection.
+
+```swift
+import Swiftal
+
+struct Draft: SwiftalView {
+    let title = Signal("여행 🌏")
+    let source = Signal("**서울**에서 *Tokyo*까지")
+
+    var body: some SwiftalView {
+        VStack {
+            TextField(id: "title", text: title.value, placeholder: "제목",
+                      onChange: { title.value = $0 })
+            TextArea(id: "body", text: source.value,
+                     onChange: { source.value = $0 })
+            Text(markdown: source.value)
+        }
+    }
+}
+```
+
+`TextField` supports native editing on macOS, iOS, iPadOS, tvOS and visionOS.
+`TextArea` uses a native multiline editor except on tvOS, where it is read-only.
+Use `host.beginTextEditing(id:)` and `host.endTextEditing()` on the main actor
+to control focus. The `isSecure` flag masks the idle field and omits its
+accessibility value. The source string remains available in the model.
+
+`Text(markdown:)` displays headings, emphasis, strong text, code, simple list
+markers, quotes and link labels. Links are inert. Tables and HTML have no
+layout support in this preview. `Text(_:)` displays its input literally.
+Font fallback and color emoji depend on installed fonts. Run
+`swift run SwiftalDemo --text` on macOS to edit a multilingual draft.
+
+### Rich documents on macOS
+
+Keep one `RichTextDocument` for each editing session and present it in one
+`RichTextEditor` at a time. The persistent TextKit editor sits above the Metal
+surface and scrolls independently. Native views are outside the GPU effects
+and offscreen snapshot passes.
+
+```swift
+#if os(macOS)
+import Swiftal
+
+@MainActor
+func makeEditorHost() throws -> SwiftalHostView {
+    let document = RichTextDocument(text: "회의록")
+    return try SwiftalHostView(root: RichTextEditor(document))
+}
+#endif
+```
+
+Use `document.onChange` to observe edits outside marked composition.
+`try document.rtfd()` exports styled text and attachments. Restore trusted
+local data with `try RichTextDocument(rtfd: data)`. See the
+[Notes sample](https://github.com/oozoofrog/Swiftal/blob/v0.18.0/Samples/Notes/README.md)
+for formatting commands, tables, attachments, search and local persistence.
+
 ## Choose the glass source
 
 | Desired result | API and limits |
@@ -217,7 +280,7 @@ The initializer returns nil for detached views, a hidden or minimized source win
 a hidden source view or no overlap. Partial overlap clips the image.
 For a known placement, `WindowBackdrop(key:frame:)` takes the entire source
 rectangle in receiver points, including negative origins. It does not copy pixels.
-For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.17.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
+For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.18.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
 
 ### Experimental macOS WindowServer composition
 

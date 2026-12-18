@@ -148,7 +148,7 @@ struct MeshUniforms {
     var model: simd_float4x4
     /// `xyz` camera eye (parallax-shifted), `w` depth brightness.
     var eye: SIMD4<Float>
-    /// debug depth (0 / 1), near, far, opacity.
+    /// debug depth (0 / 1), near (glyph overlay: surface opacity or -1), far, opacity.
     var params: SIMD4<Float>
 
     /// World center, unit, amount. Mode zero disables shading, including for depth inspection.
@@ -161,6 +161,7 @@ struct MeshUniforms {
         eye = SIMD4(m.eye, max(0, min(1, m.brightness)))
         params = SIMD4(m.debugDepth ? 1 : 0, m.near, m.far, m.opacity)
         if !m.debugDepth, let material = m.reliefInk, material.isEnabled {
+            if material.glyphOverlay { params.y = material.surfaceOpacity ?? -1 }
             ink = SIMD4(material.center.x, material.center.y, material.unit, min(1, material.amount))
             let moving: Float = material.animated && !reduceMotion ? 1 : 0
             if let glow = material.anchoredParameters {
@@ -227,7 +228,7 @@ struct SwiftalShaders {
 
     let morph, morphDepth: LazyPipeline
     let shapes, text, spark, emission: MTLRenderPipelineState
-    let glass, glassDepth, copyScene, attraction, glyphDepth: LazyPipeline
+    let glass, glassDepth, copyScene, attraction, tileRays, glyphDepth, glyphSurface: LazyPipeline
     let image: LazyPipeline
     let spatial: Lazy<Spatial>
     let flatSpatial: Lazy<FlatSpatial>
@@ -235,6 +236,7 @@ struct SwiftalShaders {
     var spatialPipelineCount: Int {
         (spatial.isLoaded ? Spatial.pipelineCount : 0) + (flatSpatial.isLoaded ? FlatSpatial.pipelineCount : 0)
             + (glyphDepth.isLoaded ? 1 : 0)
+            + (glyphSurface.isLoaded ? 1 : 0)
     }
 
     let library: MTLLibrary
@@ -300,7 +302,9 @@ struct SwiftalShaders {
         glass = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false) }
         glassDepth = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false, depth: true) }
         glyphDepth = LazyPipeline { try pipeline("mesh3DVertex", nil, blend: false, depth: true) }
+        glyphSurface = LazyPipeline { try pipeline("mesh3DVertex", "mesh3DFragment", depth: true) }
         attraction = LazyPipeline { try pipeline("particleVertex", "particleInk") }
+        tileRays = LazyPipeline { try pipeline("tileRayVertex", "tileRayInk") }
         copyScene = LazyPipeline { try pipeline("screenVertex", "copyScene", blend: false) }
         shapes = try pipeline("shapeVertex", "shape")
         text = try pipeline("glyphVertex", "ink")

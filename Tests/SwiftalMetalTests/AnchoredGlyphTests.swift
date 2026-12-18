@@ -67,6 +67,25 @@ struct AnchoredGlyphTests {
             }
         }
 
+        @Test func thinSurfacePreservesOpaqueMarksAndUsesPremultipliedGaps() throws {
+            let renderer = try renderer()
+            var ink = ReliefInk.anchoredGlyphs(center: center, unit: 3, animated: false)
+            let base = try pixels(renderer, ink, at: 0)
+            ink.glyphSurfaceOpacity = .nan
+            #expect(try pixels(renderer, ink, at: 0) == base)
+            ink.glyphSurfaceOpacity = 0
+            #expect(try pixels(renderer, ink, at: 0) == base)
+            ink.glyphSurfaceOpacity = 0.4
+            let lit = try pixels(renderer, ink, at: 0)
+            #expect(try pixels(renderer, ink, at: 5, reduced: true) == lit)
+            let changes = zip(base, lit).filter { $0 != $1 }
+            #expect(!changes.isEmpty && lit.first == 0)
+            #expect(changes.allSatisfy { old, pixel in
+                let alpha = pixel >> 24
+                return old == 0 && alpha > 0 && alpha <= 102 && (pixel & 255) <= alpha
+            })
+        }
+
         @Test func tremorMovesOnlySomeStrokesAndRespectsReducedMotion() throws {
             let renderer = try renderer()
             var ink = ReliefInk.anchoredGlyphs(center: center, unit: 7)

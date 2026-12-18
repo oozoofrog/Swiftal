@@ -2,18 +2,18 @@
 
 **Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
 
-[Swiftal 0.20.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+[Swiftal 0.21.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
 **[Road to Swiftal 1.0](ROADMAP.md)** · Our goal is to let teams ship a real-time screen
 in an existing SwiftUI, AppKit or UIKit app and keep that screen's source compatible
 throughout 1.x. The roadmap defines the planned API guarantees and the checks for release.
 
-## Install Swiftal 0.20.0
+## Install Swiftal 0.21.0
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.0+ and add this dependency to your package.
 
 ```swift
-.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.20.0")
+.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.21.0")
 ```
 
 Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the Metal resource bundle with the app.
@@ -27,9 +27,15 @@ Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the
 
 UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. Native text fields use AppKit or UIKit. The rich text editor, AppKit menus, process metrics and experimental external window composition require macOS. Ordinary Release builds exclude the private QuartzCore backend.
 
-Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.20.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.20.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
+Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.21.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.21.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
 
-### New in 0.20.0
+### New in 0.21.0
+
+- [Prism transitions](Sources/Swiftal/Swiftal.docc/Swiftal.md#forming-a-prism-and-revealing-a-live-scene) assemble a foreground mesh, pause at progress milestones and reveal the receiving scene. Use two independent vertex offsets and optional ripples at the contact points.
+- [Raster ray fields](Sources/Swiftal/Swiftal.docc/Swiftal.md#configuring-a-raster-ray-field) reveal tiles in physical pixels. Choose the arrival interval, flight duration, emitting edges and shape of the advancing front.
+- `ReliefInk.glyphSurfaceOpacity` controls the surface between glyphs. Leave it unset to keep the existing glyph coverage.
+
+### Added in 0.20.0
 
 - [Plasma formation](Sources/Swiftal/Swiftal.docc/Swiftal.md#a-shared-point-of-origin) gathers particles into a luminous core and sends them out to form the foreground mesh and the layers above it together. Enable it with `ParticleAttraction.plasmaFormation`. It defaults to `false`.
 - [Prism lighting](Sources/Swiftal/Swiftal.docc/Swiftal.md#glass-optics-around-the-emitter) can now skip selected mesh regions. Set `Vertex3D.receivesPrismLight` to `false` on those vertices. The default is `true`.

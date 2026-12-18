@@ -5,12 +5,12 @@ Build a Metal scene with declarative controls, live GPU data and glass effects.
 The [Swiftal 1.0 roadmap](https://github.com/oozoofrog/Swiftal/blob/main/ROADMAP.md)
 describes the planned SwiftUI integration and source compatibility guarantees.
 
-## Install Swiftal 0.20.0
+## Install Swiftal 0.21.0
 
 Use Swift 6.0+ and Metal on macOS 14+, iOS or iPadOS 17+, tvOS 17+ or visionOS 1+.
-Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.20.0`
+Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.21.0`
 and link the `Swiftal` library. For a SwiftPM manifest, use
-`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.20.0")`
+`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.21.0")`
 and add `.product(name: "Swiftal", package: "Swiftal")` to your app target.
 
 Include the SwiftPM resource bundle. macOS uses the precompiled Metal library
@@ -45,7 +45,7 @@ func installPanel(in controller: UIViewController) throws {
 Use stable focus IDs and labeled actions. iPhone and iPad use touch.
 Apple TV uses remote focus and Select. Apple Vision Pro uses indirect input in a
 2D window. Immersive spaces are outside the scope of this host.
-The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.20.0/Samples/Orbit/README.md)
+The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.21.0/Samples/Orbit/README.md)
 is a standalone SwiftPM client in the source release. From `Samples/Orbit`,
 run `./verify.sh ios "$UDID"` for a booted iPhone or iPad simulator.
 Replace `ios` with `tvos` or `visionos` and use the matching simulator ID.
@@ -131,7 +131,7 @@ let package = Package(
     name: "Lens",
     platforms: [.macOS(.v14)],
     dependencies: [
-        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.20.0")
+        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.21.0")
     ],
     targets: [
         .executableTarget(name: "Lens", dependencies: [
@@ -297,7 +297,7 @@ func makeEditorHost() throws -> SwiftalHostView {
 Use `document.onChange` to observe edits outside marked composition.
 `try document.rtfd()` exports styled text and attachments. Restore trusted
 local data with `try RichTextDocument(rtfd: data)`. See the
-[Notes sample](https://github.com/oozoofrog/Swiftal/blob/v0.20.0/Samples/Notes/README.md)
+[Notes sample](https://github.com/oozoofrog/Swiftal/blob/v0.21.0/Samples/Notes/README.md)
 for formatting commands, tables, attachments, search and local persistence.
 
 ## Choose the glass source
@@ -345,7 +345,7 @@ The initializer returns nil for detached views, a hidden or minimized source win
 a hidden source view or no overlap. Partial overlap clips the image.
 For a known placement, `WindowBackdrop(key:frame:)` takes the entire source
 rectangle in receiver points, including negative origins. It does not copy pixels.
-For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.20.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
+For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.21.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
 
 ### Experimental macOS WindowServer composition
 
@@ -460,6 +460,13 @@ or `.confetti` and edit the returned value. For a custom effect, start with
   rebase the timestamps, including scheduled orbit events. Zero freezes the frame.
   Use `orbitSpeed` for independent rotation and `curve` for linear, ease-in-out or
   ease-out progress during absorption and burst.
+- For an orbit with no commit or release, set `timing.absorptionLimit` to a
+  fraction of the absorption duration before easing. A value of 0.5 holds the
+  halfway frame until the next progress event. Finite values clamp to 0–1,
+  nonfinite values hold at zero, and the default `nil` keeps playback unchanged.
+  When raising a limit after a pause, shift `pulseStart` forward by the pause
+  duration to resume from the held frame. The same clock can follow a scrubber
+  or the progress of a background operation.
 - `style` controls density (0.01–4), size (0.1–8), opacity (0–1), stretch and
   brightness (0–4), shape, tint and seed. Tint alpha mixes the sampled color.
   Density is relative to the viewport grid and rounds to backing pixels.
@@ -527,6 +534,15 @@ ignores `pattern`. Set `glyphMotion = .stream` to restore directional motion,
 the default for existing materials. Without `glyphOverlay`, `glyphMotion` has
 no effect on world-space ink.
 
+### Translucent surfaces between glyphs
+
+Set `ink.glyphSurfaceOpacity = 0.4` on a glyph overlay to expose a thin
+surface between its marks. In this mode vertex alpha masks the surface,
+emissive controls mark density, and nearby strokes softly reinforce the
+surface tint. Set opacity to zero to inspect the same marks in isolation.
+The default `nil` uses the original emissive × alpha density and clear gaps.
+Finite values clamp to 0...1. Nonfinite values behave like `nil`.
+
 ### Local motion and convergence
 
 Use `.tremor` for small, independent displacements within each cell. The color
@@ -571,6 +587,99 @@ occupied tile then receives a fragment from the core, including the bands
 drawn above the mesh. Timing follows `flow.timing.absorption` and the
 configured curve. The default is off. The settled orbit, commit and
 subsequent burst use their usual clocks.
+
+### Forming a prism and revealing a live scene
+
+Set `prismTransition` together with `orbitLight.prism` to opt in. Existing
+callers need no migration. A valid transition takes precedence over
+`plasmaFormation`. With an isolated orbit, the shader draws the glass and
+its edges. Keep the emitter out of the mesh. Provide its projected
+`extent` in points and two local contact offsets as `(x0, y0, x1, y1)`.
+Set `focusLayerID` to a spatial layer whose scale animates from 1 to 1.3
+to highlight the prism independently of hit testing.
+
+The normalized orbit clock starts rotating the glass at 0.44, leaves
+the seam closed through 0.80, and completes the forward reach at 1.
+Use a linear timing curve and raise `timing.absorptionLimit` at external
+milestones. At and above the first turn the prism keeps animating while
+the mesh waits. Commit retracts the reflected light over `timing.compression`.
+
+For the sending mesh, assign `ApproachOffsets` in vertex order. Each pair
+adds two independent displacements to a vertex's final position in mesh
+coordinates. Supply a prefix of `mesh.vertices`. Missing offsets are zero,
+extra entries are ignored, and line endpoints do not consume offsets.
+Appending another mesh preserves the vertex indices of both offset lists
+relative to their own mesh.
+
+```swift
+mesh.approachOffsets = mesh.vertices.map { vertex in
+    ApproachOffsets(primary: -vertex.position * 0.25, secondary: [0, 6, 0])
+}
+flow.prismTransition?.approachWindow = [0.2, 0.7, 0.5, 1]
+flow.prismTransition?.contactWake = true
+```
+
+The first two values give the start and end of the primary movement.
+The last two control the secondary movement. Each offset eases to zero
+over its own interval of normalized assembly progress. The intervals may
+overlap. Both need a start strictly below the end within 0...1. A missing
+or invalid window disables the offsets. Enable `contactWake` for a shallow
+ripple at each contact. It defaults to `false`.
+
+On the receiving surface, use `.burst` with the same prism, transition,
+center and shared release time as `pulseStart`. Leave `burstSource` empty.
+The receiving pass samples its own live raster. Its lead time follows
+`timing.launch` and the unfolding interval follows `timing.burst`.
+Only the sending renderer draws the relief. At the deadline the pass
+returns the unfiltered scene. Reduce Motion bypasses both passes.
+
+With both `drawing` and `rayField` unset, the receiver unfolds ordered bands.
+To write the live raster with moving light, set `flow.prismTransition?.drawing = .refraction`
+on the receiver. `.scan` follows alternating rows, `.refraction` splits
+each rotating edge into two oblique tracks, and `.resonance` seeks bright
+samples in each successive cell. All three keep the final texture coordinates
+and alpha of the live content. The glass shrinks with the writing progress.
+After the last track finishes, the remaining glass collapses to a line and
+then a point. Only the prism goes dark. The drawn area needs no previous
+frame, snapshot or extra layer. Seeking the same clock with the same
+scene produces the same result.
+
+#### Configuring a raster ray field
+
+For a tiled reveal, assign a `RasterRayField` to the receiving transition.
+The type is available through `import Swiftal` or `import SwiftalCore`.
+Existing transitions need no changes. The following example assumes the
+receiver already has a prism and a transition.
+
+```swift
+var rays = RasterRayField(tilePixels: 8, firstArrival: 0.2, lastArrival: 0.9,
+                          flightDuration: 0.1, spread: 0.4, intensity: 0.8,
+                          tail: 0.3, seed: 17)
+rays.front = [0.2, 0.8, 0.8, 0.2]
+rays.edges = [1, 4, 7, 10]
+flow.prismTransition?.rayField = rays
+```
+
+`tilePixels` is the side of a square in physical pixels, from 1 through 256.
+Pass the output texture's pixel dimensions to `grid(width:height:)` to get
+the column and row counts. Each partial edge tile counts once. For example,
+an 8-pixel tile spans 4 points at 2×, and a 101 × 59 pixel target uses
+13 columns and 8 rows. A valid field takes priority over `drawing`.
+When a ray reaches a tile, the entire tile starts sampling the current
+frame at its final coordinates. The emitter shrinks with the number of
+completed tiles. Set `intensity` to zero to inspect the tile mask alone.
+The remaining interval after `lastArrival` is used for the optical close.
+
+Arrival times and flight duration are fractions of the full burst.
+Use `0 < flightDuration <= firstArrival < lastArrival <= 1`. The field
+does not extend the burst deadline. The four `front` values define a cubic
+Bézier curve. At each normalized coordinate along the short axis, the curve
+gives the first position to fill along the long axis. All four values default
+to 0.5. The four emitting prism edges default to `[0, 3, 6, 9]`.
+
+Validation rejects nonfinite values, invalid timing and out-of-range tile
+sizes. It clamps `spread`, `intensity`, `tail` and each `front` value to 0...1
+and reduces each edge index modulo 12. The original configuration is unchanged.
 
 ### Glass optics around the emitter
 

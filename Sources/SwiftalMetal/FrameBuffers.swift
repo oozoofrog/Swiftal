@@ -140,6 +140,8 @@ final class FrameBuffers {
     struct MeshDraw: Equatable {
         var instance: Int
         var vertexOffset: Int
+        var approachOffset: Int = 0
+        var approachCount: Int = 0
         var indexOffset: Int
         var indexCount: Int
         var lineOffset: Int
@@ -396,6 +398,8 @@ final class FrameBuffers {
         var vertexBytes = 0, indexBytes = 0, lineBytes = 0
         for instance in instances {
             vertexBytes += instance.mesh.vertices.count * MemoryLayout<Vertex3D>.stride
+            vertexBytes += min(instance.mesh.vertices.count, instance.mesh.approachOffsets.count)
+                * MemoryLayout<ApproachOffsets>.stride
             indexBytes += instance.mesh.indices.count * MemoryLayout<UInt32>.stride
             lineBytes += instance.mesh.lines.count * MemoryLayout<Line3DVertex>.stride
         }
@@ -408,13 +412,24 @@ final class FrameBuffers {
         var v = 0, i = 0, l = 0
         for (index, instance) in instances.enumerated() where !instance.mesh.isEmpty {
             let mesh = instance.mesh
-            let draw = MeshDraw(instance: index, vertexOffset: v, indexOffset: i, indexCount: mesh.indices.count,
+            var draw = MeshDraw(instance: index, vertexOffset: v, indexOffset: i, indexCount: mesh.indices.count,
                                 lineOffset: l, segmentCount: mesh.lines.count / 2)
             mesh.vertices.withUnsafeBytes { bytes in
                 if let vertices, let base = bytes.baseAddress {
                     (vertices.contents() + v).copyMemory(from: base, byteCount: bytes.count)
                 }
                 v += bytes.count
+            }
+            // Append the optional pose stream to the same allocation. Draw offsets
+            // (including the next mesh) stay 16-byte aligned and share its lifetime.
+            let approach = mesh.approachOffsets.prefix(mesh.vertices.count)
+            if !approach.isEmpty, let vertices {
+                draw.approachOffset = v
+                draw.approachCount = approach.count
+                approach.withUnsafeBytes { bytes in
+                    (vertices.contents() + v).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+                    v += bytes.count
+                }
             }
             mesh.indices.withUnsafeBytes { bytes in
                 if let indices, let base = bytes.baseAddress {

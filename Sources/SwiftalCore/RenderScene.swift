@@ -323,6 +323,36 @@ public struct ParticleAttraction: Equatable, Sendable {
     /// During an isolated orbit, gather the source into one luminous core
     /// before sending fragments to the overlay and its following bands together.
     public var plasmaFormation: Bool = false
+
+    /// Optional paired transition. During an isolated orbit, form a prism and
+    /// reveal a relief from its nearest vertices. During burst, reveal the
+    /// receiving raster in place. Contact offsets are in viewport points.
+    public struct PrismTransition: Equatable, Sendable {
+        /// How the receiving prism writes the live raster when no ray field is configured.
+        public enum Drawing: Int, Sendable {
+            case scan = 1
+            case refraction
+            case resonance
+        }
+        public var drawing: Drawing? = nil
+        /// Optional tile and ray parameters for the receiving raster.
+        public var rayField: RasterRayField? = nil
+        /// Normalized assembly progress in 0...1. The primary offset fades to zero
+        /// from x to y and the secondary from z to w. Nil disables vertex approach.
+        public var approachWindow: SIMD4<Float>? = nil
+        /// Emit a shallow ripple as the assembly passes each contact.
+        public var contactWake: Bool = false
+        public var extent: Float
+        public var contacts: SIMD4<Float>
+        public var focusLayerID: String?
+        public init(extent: Float, contacts: SIMD4<Float>, focusLayerID: String? = nil) {
+            self.extent = extent
+            self.contacts = contacts
+            self.focusLayerID = focusLayerID
+        }
+    }
+    public var prismTransition: PrismTransition?
+
     /// In an assembled orbit the mesh's RGB encodes its fully illuminated
     /// vertex colors. Pulse between the unlit tint and that baked light map.
     public struct OrbitLight: Equatable, Sendable {

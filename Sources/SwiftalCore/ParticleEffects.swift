@@ -2,6 +2,9 @@ extension ParticleAttraction {
     /// Durations are in local seconds. Set speed before playback or call setSpeed(_:at:) in flight.
     public struct Timing: Equatable, Sendable {
         public var absorption = ParticleAttraction.absorptionDuration
+        /// Upper bound on normalized time before easing in an uncommitted orbit.
+        /// Nil runs freely. A capped frame remains visible without requesting redraws.
+        public var absorptionLimit: Double?
         public var compression = ParticleAttraction.compressionDuration
         /// Time from release to the end of the orbit. Scales the lead-in as well.
         public var release = 0.65
@@ -180,6 +183,7 @@ extension ParticleAttraction {
         package var release: Double = -10
         package var burst: Double = 0
         package var finished = false
+        var paused = false
     }
 
     package func frame(at time: Double) -> Frame {
@@ -203,11 +207,20 @@ extension ParticleAttraction {
             }
         }
         let delta = seconds(from: start)
-        let elapsed = max(0, delta)
+        var elapsed = max(0, delta)
         let length = duration(timing.absorption, Self.absorptionDuration)
+        var paused = false
+        if case .orbit(nil, nil) = playback, let limit = timing.absorptionLimit {
+            let end = length * (limit.isFinite ? min(1, max(0, limit)) : 0)
+            if elapsed >= end || (speed > 0 && now >= start + end / speed) {
+                elapsed = end
+                paused = true
+            }
+        }
         let cycle = playback == .repeating ? elapsed.truncatingRemainder(dividingBy: length) : elapsed
         var frame = Frame(phase: curved(cycle, over: length, reference: Self.absorptionDuration),
-                          orbitTime: elapsed * (timing.orbitSpeed.isFinite ? timing.orbitSpeed : 1))
+                          orbitTime: elapsed * (timing.orbitSpeed.isFinite ? timing.orbitSpeed : 1),
+                          paused: paused)
         switch playback {
         case .repeating: break
         case .hold: frame.finished = delta >= length
@@ -238,6 +251,9 @@ extension ParticleAttraction {
     }
 
     public func isAnimating(at time: Double = GPUMotionClock.now()) -> Bool {
-        strength.isFinite && strength > 0 && timing.rate > 0 && !frame(at: time).finished
+        guard strength.isFinite, strength > 0, timing.rate > 0 else { return false }
+        let sample = frame(at: time)
+        // The formation can wait at a milestone while the glass still turns.
+        return !sample.finished && (!sample.paused || (prismTransition != nil && sample.phase >= Self.absorptionDuration * 0.44))
     }
 }

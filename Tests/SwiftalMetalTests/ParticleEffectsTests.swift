@@ -18,6 +18,33 @@ struct ParticleEffectsTests {
         return image.dataProvider!.data! as Data
     }
 
+    @Test func boundedOrbitFreezesAtReportedProgressWithoutEndingItsPass() throws {
+        let renderer = try MetalBackgroundRenderer()
+        var flow = ParticleAttraction(center: center, protectedRadius: 12, strength: 1, pulseStart: 10)
+        flow.playback = .orbit(commit: nil, release: nil)
+        flow.timing.absorption = 8
+        flow.timing.speed = 2
+        let midpoint = try pixels(renderer, flow, 12)
+        flow.timing.absorptionLimit = 0.5
+        #expect(flow.isAnimating(at: 11.9))
+        #expect(!flow.isAnimating(at: 12))
+        #expect(!flow.frame(at: 80).finished)
+        #expect(try pixels(renderer, flow, 80) == midpoint)
+        flow.pulseStart = 78
+        flow.timing.absorptionLimit = 0.75
+        #expect(flow.isAnimating(at: 80))
+        #expect(try pixels(renderer, flow, 80) == midpoint)
+        #expect(try pixels(renderer, flow, 80.5) != midpoint)
+        for value in [-1.0, .nan, .infinity] {
+            flow.timing.absorptionLimit = value
+            #expect(flow.frame(at: 90).phase == 0)
+        }
+        flow.timing.absorptionLimit = 2
+        #expect(flow.frame(at: 90).phase == ParticleAttraction.absorptionDuration)
+        flow.playback = .orbit(commit: 89, release: nil)
+        #expect(flow.isAnimating(at: 90))
+    }
+
     @Test func legacyAndScaledFrames() throws {
         let renderer = try MetalBackgroundRenderer()
         let original = ParticleAttraction(center: center, protectedRadius: 12, strength: 1, pulseStart: 0)

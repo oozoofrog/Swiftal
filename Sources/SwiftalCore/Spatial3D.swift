@@ -365,6 +365,18 @@ public struct Vertex3D: Equatable, Sendable {
     }
 }
 
+/// Two displacements added to a vertex's final position at the start of assembly.
+/// Each falls independently to zero over its approach window. GPU stride is 32 bytes.
+public struct ApproachOffsets: Sendable, Equatable {
+    public var primary: SIMD3<Float>
+    public var secondary: SIMD3<Float>
+
+    public init(primary: SIMD3<Float>, secondary: SIMD3<Float> = .zero) {
+        self.primary = primary
+        self.secondary = secondary
+    }
+}
+
 /// Endpoint of a 3D line segment, 32 bytes. Matches `Line3DVertex` in SwiftalShaders.metal.
 public struct Line3DVertex: Equatable, Sendable {
     /// `xyz` position, `w` stroke width in points (0 = 1.5 pt).
@@ -391,6 +403,9 @@ public struct Line3DVertex: Equatable, Sendable {
 /// `lines` holds segment endpoint pairs: `lines[2k]` → `lines[2k + 1]`.
 public struct Mesh3D: Sendable, Equatable {
     public var vertices: [Vertex3D]
+    /// Offsets for a prefix of `vertices`. Missing entries are zero, extra entries are ignored.
+    /// Line endpoints do not consume entries.
+    public var approachOffsets: [ApproachOffsets] = []
     public var indices: [UInt32]
     public var lines: [Line3DVertex]
     /// One optional material per mesh draw. Assign after combining geometry
@@ -416,6 +431,17 @@ public struct Mesh3D: Sendable, Equatable {
     public mutating func append(_ other: Mesh3D) {
         if isEmpty && reliefInk == nil { reliefInk = other.reliefInk }
         let base = UInt32(vertices.count)
+        // Discard overflow before it can bind to new vertices. Only materialize
+        // an implicit zero suffix when another offset prefix follows it.
+        if approachOffsets.count > vertices.count {
+            approachOffsets.removeSubrange(vertices.count...)
+        }
+        let incoming = other.approachOffsets.prefix(other.vertices.count)
+        if !incoming.isEmpty {
+            let gap = vertices.count - approachOffsets.count
+            approachOffsets.append(contentsOf: repeatElement(ApproachOffsets(primary: .zero), count: gap))
+            approachOffsets.append(contentsOf: incoming)
+        }
         vertices += other.vertices
         indices += other.indices.map { $0 + base }
         lines += other.lines

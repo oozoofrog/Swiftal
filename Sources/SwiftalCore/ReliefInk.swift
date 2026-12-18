@@ -37,6 +37,17 @@ public struct ReliefInk: Equatable, Sendable {
     /// declaration, independently of earlier scene depth. Gaps preserve the scene.
     public var glyphOverlay: Bool = false
 
+    /// Optional translucent support for glyphs on the frontmost triangles.
+    /// When set, emissive controls glyph occupancy on its own. Vertex alpha
+    /// masks the surface between glyphs. Zero keeps the same marks without
+    /// the surface. Nil retains the original emissive × alpha occupancy.
+    public var glyphSurfaceOpacity: Float? = nil
+
+    package var surfaceOpacity: Float? {
+        guard glyphOverlay, let opacity = glyphSurfaceOpacity, opacity.isFinite else { return nil }
+        return min(1, max(0, opacity))
+    }
+
     /// Only affects `glyphOverlay`. Anchored glyphs ignore `pattern` and retain
     /// their base color when animation is disabled or Reduce Motion is enabled.
     public var glyphMotion: GlyphMotion = .stream

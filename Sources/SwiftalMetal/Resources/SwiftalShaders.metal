@@ -313,9 +313,19 @@ struct ParticleControls {
     float4 rotor;
     float4 orientation;
     float4 formation; // plasma radius, compression, launch, final landing
+    float4 fold; // size, normalized formation, compression, outgoing focus / incoming drawing
+    float4 contacts; // two projected offsets
     float4 afterglow; // center, half length, local age
     float4 convergence; // flat center, radius, half of the tip-to-tip extent
     float4 event;       // age, rotation sign, first extra vertex, sample grid width
+    uint4 rayGrid;      // columns, rows, physical tile side, seed
+    float4 rayTime;     // first hit, last hit, flight, duration
+    float4 rayStyle;    // spread, intensity, tail, reserved
+    float4 rayFront;
+    uint4 rayEdges;
+    float2 approach;
+    uint approachCount;
+    uint contactWake;
 };
 
 // Three reversible shears permute the source raster without collisions.
@@ -343,12 +353,139 @@ float dockingPhase(float2 tile, constant ParticleControls &flow) {
     return 9.5f + 4.5f*reach + 2.f*wave + 4.5f*crtHash(tile+317.f);
 }
 
+// A prism lives in the same camera as the input raster. The first four
+// corners are the far face, the second four are the near face.
+float foldAngle(constant ParticleControls &f, float clock) {
+    float phase = fract(f.rotor.w*clock+.5f)-.5f;
+    float gain = f.orbit.x < 0 ? 1.f : smoothstep(.44f,.46f,f.fold.y);
+    return 2*M_PI_F*phase*gain;
+}
+
+// Receiver times use the normalized 3.2 s burst clock.
+constant float writingEnd = 2.62f;
+constant float lineTime = 2.76f;
+constant float darkTime = 3.18f;
+constant float4 penStarts = float4(.105f,0.f,.21f,.33f);
+float4 drawingTimes(float e) {
+    // Equal-area tracks start and settle separately. The same four clocks
+    // locate the writing heads and determine the volume left in the prism.
+    float4 duration = float4(2.29f,2.52f,2.39f,writingEnd)-penStarts-.115f;
+    return saturate((e-penStarts-.115f)/duration);
+}
+
+uint landedTiles(constant ParticleControls &f) {
+    uint n = f.rayGrid.x*f.rayGrid.y;
+    if (f.orbit.z<f.rayTime.x) return 0;
+    if (f.orbit.z>=f.rayTime.y) return n;
+    float t = (f.orbit.z-f.rayTime.x)/(f.rayTime.y-f.rayTime.x);
+    return min(n,1+uint(t*float(n-1)));
+}
+
+float foldScale(constant ParticleControls &f) {
+    if (f.orbit.x < 0 && (f.fold.w>0 || f.rayGrid.z>0)) {
+        float area = f.rayGrid.z>0 ? float(landedTiles(f))/float(f.rayGrid.x*f.rayGrid.y)
+                                   : dot(drawingTimes(f.orbit.z),float4(.25f));
+        // Keep a 1.1% glass seed for the final CRT contraction.
+        return 2.36f*pow(1-.989f*area,1.f/3.f);
+    }
+    if (f.orbit.x < 0) return 2.36f;
+    return 1.22f + .49f*smoothstep(.44f,.72f,f.fold.y)
+         + .33f*smoothstep(.91f,1.f,f.fold.y) + .32f*smoothstep(0.f,1.f,f.fold.z) + .19f*f.fold.w;
+}
+
+float2 foldCorner(uint i, constant ParticleControls &f, float clock) {
+    float3 p = float3((i&1)?1:-1,(i&2)?1:-1,(i&4)?1:-1);
+    float3 q = f.orientation.xyz;
+    p += 2*cross(q,cross(q,p)+f.orientation.w*p);
+    float a = foldAngle(f,clock);
+    float3 n = f.rotor.xyz;
+    p = p*cos(a) + cross(n,p)*sin(a) + n*dot(n,p)*(1-cos(a));
+    return p.xy*(f.prism.x*foldScale(f)/max(.25f,1.f-p.z*f.prism.x/max(.01f,f.prism.y)));
+}
+
+float2 edgePoint(uint edge, float along, constant ParticleControls &f, float clock) {
+    const uint order[] = {0,1,3,2,0};
+    uint k = edge%4;
+    uint a = order[k] + (edge>=8 ? 4 : 0);
+    uint b = (edge>=4 && edge<8) ? a+4 : order[k+1]+(edge>=8 ? 4 : 0);
+    return mix(foldCorner(a,f,clock),foldCorner(b,f,clock),along);
+}
+
+// Adjacent raster chips depart in groups. A small population supplies the
+// edges. The rest recoil, stop, then follow the depth-resolved drawing.
+float foldLift(float2 cell, constant ParticleControls &f) {
+    float grain = crtHash(floor(cell/float2(4,1))+43.f);
+    float group = crtHash(floor(cell/float2(8,2))+29.f);
+    float t = f.fold.y;
+    float start = grain < .045f ? .046f+.24f*group : .464f+.074f*group+.025f*grain;
+    return smoothstep(start,start+.024f,t);
+}
+
+// Local surface slope and its reflected light. The long tangent follows
+// the contact, while short crossing crests travel at unequal speeds. There
+// is no distance contour or opaque fill between the reflected fragments.
+float2 contactSurface(float2 ray, constant ParticleControls &f, float pixel) {
+    float e = f.orbit.z, t = f.fold.y;
+    bool leaving = e > -.87f;
+    float age = leaving ? (e+.87f)/.87f : (t-.444f)/.115f;
+    if (f.contactWake == 0 || e >= 0 || age <= 0 || age >= 1) return 0;
+    float unit = max(1.f,f.fold.x);
+    float2 result = 0;
+    for (int i=0; i<2; ++i) {
+        float side = i==0 ? -1.f : 1.f;
+        float2 pad = (i==0 ? f.contacts.xy : f.contacts.zw);
+        float2 q = (ray-pad*(leaving ? .78f : .84f))/unit;
+        q.x *= side;
+        q.y -= (leaving ? .005f : .012f) + .074f*q.x;
+        if (abs(q.x)>.135f || abs(q.y)>.065f) continue;
+        float x = q.x;
+        float k = age*4.6f+side*.65f;
+        float drift = sin(x*67.f-1.18f*k);
+        float cross = sin(x*138.f+1.56f*k);
+        float y = q.y + .0044f*drift + .0015f*cross;
+        float width = .030f+.086f*sqrt(age);
+        float envelope = (1-smoothstep(.14f,1.f,abs(x-.01f*age)/width))
+                        *smoothstep(.04f,.40f,age)*(1-smoothstep(leaving ? .65f : .43f,1.f,age));
+        float a = y - (age-.26f)*.032f + x*x*1.33f;
+        float b = y + (age-.22f)*.021f - .0038f*sin(92.f*x-.8f*k);
+        float slope = sin(408.f*a)*exp(-sq(a/.018f))+.64f*sin(645.f*b)*exp(-sq(b/.012f));
+        float glint = 0;
+        float aa = pixel/unit;
+        for (int j=0; j<3; ++j) {
+            float h = j==0 ? a : j==1 ? b : a+.010f-.002f*cross;
+            float light = .52f+.26f*sin(106.f*x+2.1f*j+side-k)+.22f*sin(257.f*x+3.72f*j+k);
+            float spec = exp(-sq(h/max(.0011f,aa*.8f)));
+            float haze = exp(-sq(h/max(.0048f,aa*1.45f)));
+            glint += (.83f*spec+.22f*haze)*smoothstep(.16f,.87f,light)*(1.f-.19f*j);
+        }
+        result += float2(slope,glint)*envelope;
+    }
+    return result;
+}
+
+float foldSeat(float2 p, constant ParticleControls &f) {
+    float2 a = f.contacts.xy*.79f, b = f.contacts.zw*.79f;
+    float d = min(length(p-a),length(p-b))/f.fold.x;
+    float near = 1-smoothstep(.022f,.142f,d);
+    float grain = crtHash(floor(p/f.grid.x));
+    float band = crtHash(floor(p/(4.f*f.grid.x)));
+    float far = .585f+.098f*saturate(length(p)/(.41f*f.fold.x));
+    return mix(far,.455f,near)+(.065f*grain+.026f*band)*(1-.87f*near);
+}
+
+float surfaceLight(constant ParticleControls &f) {
+    float t = f.fold.y;
+    return (.20f*smoothstep(.50f,.69f,t)+.80f*smoothstep(.812f,.848f,t))*(1-smoothstep(.03f,.91f,f.fold.z));
+}
+
 float assemblyLight(constant ParticleControls &flow) {
+    if (flow.fold.x > 0) return surfaceLight(flow);
     return flow.formation.x > 0 ? smoothstep(flow.formation.z+.19f,flow.formation.z+1.97f,flow.grid.z)
                                 : smoothstep(21.9f,22.f,flow.grid.z);
 }
 
 float2 orbitSample(float2 ray, constant ParticleControls &flow, float pulse, thread float &focus) {
+    if (flow.fold.x > 0) { focus = 0; return ray; }
     float extent = max(3.f*flow.field.z,length(flow.segment.xy)+1.5f*flow.field.z);
     float outer = smoothstep(1.f,1.65f,length(ray)/(extent*flow.orbit.x));
     float2 local = ray / mix(flow.orbit.x,1.f,outer);
@@ -365,7 +502,7 @@ float readable(float2 p, constant ParticleControls &flow) {
     float fade = flow.limits.x < flow.limits.w ? smoothstep(0.f,28.f,flow.limits.x-p.y) : 1.f;
     if (flow.keep.z > flow.keep.x) {
         float2 delta = max(max(flow.keep.xy-p, p-flow.keep.zw),float2(0));
-        fade *= smoothstep(0.f,26.f,length(delta));
+        fade *= flow.fold.x > 0 ? step(.001f,length(delta)) : smoothstep(0.f,26.f,length(delta));
     }
     if (all(p >= flow.focus.xy) && all(p <= flow.focus.zw)) return 0;
     if (flow.pointer.w == 0) return fade;
@@ -709,6 +846,81 @@ vertex ParticleVertex particleVertex(uint id [[vertex_id]],
         uint index = id - uint(flow.lens.w);
         pos = launchPoint(index,points[index],flow,u,v);
         if (v.weight < .003f) return v;
+    } else if (flow.fold.x > 0 && inward) {
+        float t = flow.fold.y;
+        float seed = crtHash(floor(cell/float2(4,1))+43.f);
+        float h = crtHash(cell+17.f);
+        float companion = step(h, min(.039f, (.57f*flow.fold.x+46.f)/max(1.f,flow.grid.y*ceil(u.viewport.y/flow.grid.x))));
+        if (t >= .78f && companion==0) return v;
+        float2 source = (cell+.5f)*flow.grid.x;
+        float2 d = source-flow.field.xy;
+        float2 room = min(flow.field.xy,u.viewport-flow.field.xy);
+        float release = smoothstep(-1.55f,0.f,flow.orbit.z);
+        float lift = foldLift(cell,flow);
+        if (lift <= 0 || release >= 1 || readable(source,flow)==0) return v;
+        v.source = source/u.viewport;
+        v.texelSpan = pitch;
+        v.weight = lift;
+        if (seed < .045f) {
+            float group = crtHash(floor(cell/float2(8,2))+29.f);
+            float progress = smoothstep(.046f+.24f*group,.14f+.30f*group,t);
+            if (progress >= 1) return v;
+            uint edge = min(11u, uint(group*12));
+            float2 seat = edgePoint(edge,h,flow,u.clock);
+            float2 normal = float2(-d.y,d.x);
+            pos = flow.field.xy+mix(d,seat,progress)+normal*sin(M_PI_F*progress)*.15f;
+            v.age = progress;
+            v.glow = flow.emission.rgb*smoothstep(.3f,1.f,progress)*.84f;
+            v.size = mix(pitch,1.5f,progress);
+        } else {
+            float2 seat = (assemblyTile(cell,flow)+.5f)*flow.grid.x-flow.field.xy;
+            float land = foldSeat(seat,flow);
+            float pull = smoothstep(.567f+.024f*h,max(.636f,land),t);
+            float out = smoothstep(.464f,.544f+.011f*h,t);
+            float2 bank = d+float2(sign(d.x)*min(.13f*room.x, .16f*abs(d.x)+6.f),-.035f*d.x)*out;
+            float2 target = seat;
+            float4 dye = 0;
+            if (pull > 0 && pull < 1) {
+                float2 dock = 0;
+                dye = assemblyInk(flow.field.xy+seat,artwork,flow,u,dock);
+                if (dye.a > .025f) target = dock-flow.field.xy;
+            }
+            if (dye.a <= .025f) target = .17f*seat;
+            float pair = (1-smoothstep(1.f,flow.grid.x*1.5f,abs(d.y)))*(1-smoothstep(.08f,.13f,abs(d.x)/flow.fold.x));
+            target = mix(target,(d.x<0 ? flow.contacts.xy : flow.contacts.zw)*.79f,pair);
+            float2 bend = float2(-bank.y,bank.x)*(.10f+.24f*seed);
+            float2 path = mix(bank,target,pull)+sin(M_PI_F*pull)*bend;
+            float settle = smoothstep(.28f,1.f,pull);
+            float orbit = companion*smoothstep(.56f,.79f,t);
+            if (pull >= 1 && companion == 0) return v;
+            float angle = 2*M_PI_F*(seed + fract(u.clock*(16+floor(seed*13))/256.f)) + release*1.6f;
+            float2 ring = float2(cos(angle),.46f*sin(angle)-.22f*cos(angle));
+            ring *= min(room*.92f,float2(flow.fold.x*.235f))*(.54f+.55f*seed+.7f*release);
+            pos = flow.field.xy+mix(path,ring,orbit);
+            // The incoming sheet passes behind the visible contact surface.
+            // Attenuate in the band of the two pads before the focal crossing
+            // so the compression does not blot out the approaching relief.
+            if (flow.contactWake && t < .78f) {
+                float2 uv = (pos-flow.field.xy)/flow.fold.x;
+                float2 a = (uv-flow.contacts.xy/flow.fold.x)*float2(7,10);
+                float2 b = (uv-flow.contacts.zw/flow.fold.x)*float2(7,10);
+                float cover = exp(-1.22f*min(dot(a,a),dot(b,b)));
+                v.weight *= 1-.92f*cover*smoothstep(.46f,.56f,t)*(1-orbit);
+            }
+            v.age = max(.38f*out,pull);
+            v.weight *= (1-.37f*out)*mix(1-smoothstep(.74f,1.f,pull),.86f,companion)*(1-release);
+            v.size = mix(pitch,max(1.15f,pitch*.37f),saturate(.25f*out+settle));
+            float trail = sin(M_PI_F*pull);
+            float2 tangent = target-bank;
+            v.squeeze = float2(-tangent.y,tangent.x)/max(length(tangent),1.f)*trail*1.5f;
+            v.size *= 1+1.32f*trail;
+            float proximity = 1-smoothstep(.66f,1.65f,length(ring)/max(1.f,flow.prism.x*foldScale(flow)));
+            float3 ink = mix(flow.ambient.rgb,flow.emission.rgb,proximity*surfaceLight(flow));
+            float front = smoothstep(-.36f,.37f,sin(angle));
+            v.weight *= mix(1.f,.14f+.86f*front,orbit);
+            ink *= 1+flow.fold.w*proximity*.51f;
+            v.glow = mix(flow.ambient.rgb*(.16f+.72f*dye.a)*settle,ink*(.28f+.40f*seed),orbit);
+        }
     } else if (outward) {
         if (flow.orbit.z <= 0) return v;
         float t = arrival(cell,flow);
@@ -979,7 +1191,106 @@ static float4 crtLayer(float4 pixel, texture2d<float> scene,
     float2 ray = uv*u.viewport-flow.field.xy;
     float focusLight = 0;
     bool affected = insideParticles(uv*u.viewport,flow);
-    if (affected && flow.orbit.x > 0 && !background) {
+    if (affected && flow.fold.x > 0) {
+        float2 p = uv*u.viewport;
+        float t = flow.fold.y;
+        if (flow.orbit.x < 0 && ((flow.fold.w == 0 && flow.rayGrid.z == 0) || flow.orbit.z < 0)) {
+            // Unroll connected bands with a positive spatial derivative.
+            // At the deadline the ray-to-texel mapping is exactly identity.
+            float e = flow.orbit.z;
+            float s = saturate(e / 3.2f);
+            float r = max(u.pixel,flow.prism.x*foldScale(flow));
+            float2 room = max(float2(1),max(flow.field.xy,u.viewport-flow.field.xy));
+            if (e < 0) {
+                float2 q = ray/r;
+                float line = 1-smoothstep(.035f,.10f,abs(abs(q.y+.27f*q.x)-.13f));
+                float cover = line*smoothstep(-1.08f,-.82f,e)*(1-smoothstep(.46f,.84f,abs(q.x)));
+                return scene.sample(linearClamp,clamp(.5f+.34f*q,0.f,1.f))*cover;
+            }
+            // The middle is already in register. Only the leading folds
+            // compress an ordered interval of the source. Neighbouring rows
+            // open from different sides, without ever swapping samples.
+            float pitch = clamp(u.viewport.y/15.f,8.f,41.f);
+            float stripe = ray.y/pitch;
+            float group = floor(stripe);
+            float wing = ray.x < 0 ? -1.f : 1.f;
+            float delay = .21f*crtHash(float2(group,wing))+.17f*saturate(abs(ray.y)/room.y);
+            float row = smoothstep(delay,.64f+delay*.82f,s);
+            float height = smoothstep(0.f,.89f,s);
+            float2 side = mix(flow.field.xy,u.viewport-flow.field.xy,step(float2(0),ray));
+            float2 span = min(side,float2(r*.65f)) + max(side-r*.65f,0.f)*float2(row,height);
+            float2 margin = span-abs(ray);
+            if (min(margin.x,margin.y)<0) return 0;
+            float2 foldWidth = min(.93f*span,float2(pitch*1.12f,pitch*.67f));
+            float2 curl = 1-smoothstep(float2(0),max(float2(u.pixel),foldWidth),margin);
+            float2 pressure = curl*(1-float2(row,height));
+            float2 q = ray+sign(ray)*min(side-span,foldWidth*1.32f)*curl*curl;
+            float rib = fract(stripe);
+            float pleat = (1-smoothstep(.02f,.30f,rib))*pressure.x;
+            float join = 1-smoothstep(0.f,.095f,min(rib,1-rib));
+            float hinge = smoothstep(.48f,.89f,s)*(1-smoothstep(.91f,1.f,s));
+            q.y += 2.4f*hinge*exp(-sq(q.y/7.f)-sq(q.x/(r*2.2f)));
+            uv = (flow.field.xy+q)/u.viewport;
+            float ripple = exp(-sq(q.y/1.08f)-sq(q.x/(r*1.7f)))*.26f*hinge;
+            float bevel = .56f*pressure.x+.4f*pressure.y+.26f*pleat;
+            coverage *= (1-saturate(bevel))*(1-join*(1-row)*.46f);
+            float glint = (1-smoothstep(.18f,1.35f,margin.x))*(1-row);
+            light = float4(.12f,.70f,.94f,1)*saturate(ripple+.60f*glint+.21f*bevel);
+        } else if (flow.orbit.x > 0 && foreground) {
+            if (t < .45f || flow.orbit.z >= 0) return 0;
+            float seat = foldSeat(ray,flow);
+            float phase = smoothstep(seat-.013f,seat+.014f,t);
+            if (phase == 0) return 0;
+            float retreat = smoothstep(-1.55f,0.f,flow.orbit.z);
+            float d = min(length(ray-flow.contacts.xy*.78f),length(ray-flow.contacts.zw*.78f));
+            float near = 1-smoothstep(.024f,.15f,d/flow.fold.x);
+            float grain = crtHash(floor(p/flow.grid.x));
+            float wave = contactSurface(ray,flow,u.pixel).x;
+            float depth = .29f+.48f*near+.19f*grain+.06f*wave;
+            uv.y += wave*min(4.2f,.0075f*flow.fold.x)/u.viewport.y;
+            float rim = exp(-sq((depth-retreat)/.044f));
+            uv += rim*float2(sin(ray.y*.74f),cos(ray.x*.39f))*1.8f/u.viewport;
+            coverage *= phase*(1-smoothstep(depth-.035f,depth+.045f,retreat));
+            focusLight = .32f*rim+1.38f*exp(-sq((t-.814f)/.009f));
+        } else if (flow.orbit.x > 0) {
+            bool kept = flow.keep.z>flow.keep.x && all(p>=flow.keep.xy) && all(p<flow.keep.zw);
+            if (!kept) {
+                if (t >= .59f) return 0;
+                float2 cell = floor(p/flow.grid.x);
+                float lift = foldLift(cell,flow);
+                float dip = smoothstep(0.f,.0625f,t)*(1-smoothstep(.35f,.5f,t));
+                float span = max(10.f,min(.108f*flow.fold.x,.26f*u.viewport.y));
+                float rr = length(ray)/span;
+                float2 sampleAt = p + .51f*dip*ray*exp(-1.8f*rr*rr);
+                // A passing glint borrows the actual contrast of the bent rule.
+                float2 tap = sampleAt/u.viewport;
+                float2 tex = float2(0,1.1f)/u.viewport;
+                float contrast = length(scene.sample(linearClamp,tap-tex).rgb-scene.sample(linearClamp,tap+tex).rgb);
+                float flash = exp(-sq((rr-.89f)/.12f)-sq((t-.040f)/.012f))
+                              *(.13f+.87f*saturate(contrast*3.f));
+                float bulge = smoothstep(.436f,.46f,t)*(1-smoothstep(.485f,.558f,t));
+                for (int i=0;i<2;i++) {
+                    float2 q = ray-(i==0 ? flow.contacts.xy : flow.contacts.zw)*.79f;
+                    float h = length(q)/max(2.f,flow.fold.x*.029f);
+                    sampleAt -= .49f*q*bulge*exp(-h*h*.69f);
+                    if (!flow.contactWake) flash += .42f*bulge*exp(-sq((h-(t-.435f)*18)/.09f));
+                }
+                float2 wake = contactSurface(ray,flow,u.pixel);
+                sampleAt.y += wake.x*min(3.4f,.006f*flow.fold.x);
+                flash += wake.y*.45f;
+                float tension = smoothstep(.46f,.533f,t);
+                sampleAt.x -= sign(ray.x)*min(.02f*flow.fold.x,.077f*abs(ray.x))*tension;
+                float split = smoothstep(0.f,.09f,t);
+                float glitch = crtHash(float2(floor(p.y/3),floor(t*146.f)));
+                if (glitch > .974f) sampleAt.x += (glitch-.987f)*410.f*split;
+                float2 snapped = (floor(sampleAt/flow.grid.x)+.5f)*flow.grid.x;
+                uv = mix(sampleAt,snapped,.49f*split)/u.viewport;
+                light = float4(.41f,.88f,1,1)*saturate(flash)*(1-lift);
+                coverage *= 1-lift;
+            }
+        }
+    } else if (affected && flow.orbit.x > 0 && !background) {
+
         // Hand the focus to the receiving emitter before its second cube
         // becomes visible. The detached shell continues into the explosion.
         float spread = foreground ? smoothstep(-1.48f,-.70f,flow.orbit.z)
@@ -1125,7 +1436,8 @@ static float4 crtLayer(float4 pixel, texture2d<float> scene,
         float3 ink = mix(float3(0), float3(.55f, 0, .06f), n);
         rgb = mix(rgb, ink, fx.blackwall * depth * smoothstep(.2f, .8f, n));
     }
-    if (!foreground && affected && flow.field.w > 0 && flow.orbit.x >= 0) {
+    if (foreground && flow.fold.x > 0) rgb *= 1+focusLight;
+    if (!foreground && affected && flow.field.w > 0 && flow.orbit.x >= 0 && flow.fold.x == 0) {
         ParticleCell cell = particleCell(floor(uv*u.viewport/flow.grid.x),flow,true);
         // Clear premultiplied color and alpha together. Even inside the
         // sink, lift the dark backing beneath the luminous focal detail.
@@ -1138,7 +1450,7 @@ static float4 crtLayer(float4 pixel, texture2d<float> scene,
 
 // Inverse of the cloud rotation, followed by the inverse initial pose.
 float3 prismLocal(float3 p, constant ParticleControls &flow, float clock) {
-    float angle = -2*M_PI_F*fract(flow.rotor.w*clock);
+    float angle = flow.fold.x > 0 ? -foldAngle(flow,clock) : -2*M_PI_F*fract(flow.rotor.w*clock);
     float3 n = flow.rotor.xyz;
     p = p*cos(angle) + cross(n,p)*sin(angle) + n*dot(n,p)*(1-cos(angle));
     float3 q = -flow.orientation.xyz;
@@ -1271,12 +1583,446 @@ float4 exposeCluster(float4 front, float2 pixel, constant ParticleControls &flow
     return light + front*(1-light.a);
 }
 
+// A rank identifies one physical tile. The forward and inverse maps use
+// the same column rotation and alternate above / below the requested front.
+// Even partial last rows and odd host sizes have exactly one destination.
+uint rayHash(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+float rayUnit(uint x) { return float(rayHash(x) & 65535u) / 65536.f; }
+
+uint rayOrigin(uint x, uint2 size, constant ParticleControls &f) {
+    float s = (float(x)+.5f)/float(size.x), a = 1-s;
+    float b = dot(f.rayFront, float4(a*a*a,3*a*a*s,3*a*s*s,s*s*s));
+    float jitter = rayUnit(x ^ f.rayGrid.w)-.5f;
+    return min(size.y-1,uint(saturate(b+f.rayStyle.x*jitter)*float(size.y)));
+}
+
+// A rotation within each row breaks up vertical combs in the ray fan.
+uint rayOffset(uint row, uint width, uint seed) {
+    return rayHash(row+seed)%width;
+}
+
+// Shuffle neighbours independently in each row so adjacent hits do
+// not switch on entire vertical slits. XOR is its own inverse; leave an
+// unpaired tile in the partial block at its original address.
+uint scatterColumn(uint x, uint y, uint width, constant ParticleControls &f) {
+    uint mask = min(31u,uint(float(width)*f.rayStyle.x));
+    uint peer = x^(rayHash(y^f.rayGrid.w^0x91u)&mask);
+    return peer<width ? peer : x;
+}
+
+uint2 rayTile(uint rank, constant ParticleControls &f) {
+    bool wide = f.rayGrid.x>f.rayGrid.y;
+    uint2 size = wide ? f.rayGrid.yx : f.rayGrid.xy;
+    uint step = rank/size.x;
+    uint x = (rank%size.x+rayOffset(step,size.x,f.rayGrid.w))%size.x;
+    uint y = (rayOrigin(x,size,f)+((step&1u) ? (step+1)/2 : size.y-step/2))%size.y;
+    x = scatterColumn(x,y,size.x,f);
+    return wide ? uint2(y,x) : uint2(x,y);
+}
+
+uint tileRank(uint2 tile, constant ParticleControls &f) {
+    bool wide = f.rayGrid.x>f.rayGrid.y;
+    uint2 size = wide ? f.rayGrid.yx : f.rayGrid.xy;
+    uint2 xy = wide ? tile.yx : tile;
+    xy.x = scatterColumn(xy.x,xy.y,size.x,f);
+    uint dy = (xy.y+size.y-rayOrigin(xy.x,size,f))%size.y;
+    uint step = dy==0 ? 0 : min(2*dy-1,2*(size.y-dy));
+    uint col = (xy.x+size.x-rayOffset(step,size.x,f.rayGrid.w))%size.x;
+    return step*size.x+col;
+}
+
+struct TileRay {
+    float4 position [[position]];
+    float2 uv;
+    float4 tint [[flat]];
+};
+
+vertex TileRay tileRayVertex(uint v [[vertex_id]], uint index [[instance_id]],
+                             constant float2 &raster [[buffer(0)]],
+                             constant ParticleControls &f [[buffer(1)]],
+                             constant Uniforms &u [[buffer(2)]]) {
+    TileRay o = {};
+    o.position = float4(-2,-2,0,1);
+    uint count = f.rayGrid.x*f.rayGrid.y;
+    uint rank = landedTiles(f)+index;
+    if (rank>=count) return o;
+    float hit = mix(f.rayTime.x,f.rayTime.y,float(rank)/max(1.f,float(count-1)));
+    float flight = saturate(1-(hit-f.orbit.z)/f.rayTime.z);
+    if (flight<=0 || flight>=1) return o;
+    float2 lo = float2(rayTile(rank,f))*float(f.rayGrid.z);
+    float2 destination = .5f*(lo+min(lo+float(f.rayGrid.z),raster));
+    uint seed = rayHash(rank^f.rayGrid.w);
+    float2 source = f.field.xy+edgePoint(f.rayEdges[seed&3u],rayUnit(seed),f,u.clock);
+    // Project the emitting edge through the lens. The destination already
+    // belongs to the output grid, so a second deflection would miss the tile.
+    float2 flat = source/u.viewport*2-1;
+    float2 ndc = flat;
+    for (int i=0;i<3;i++) ndc = flat/(1+f.grid.w*dot(ndc,ndc));
+    source = (ndc*.5f+.5f)*raster;
+    float2 delta = destination-source;
+    float span = length(delta);
+    if (span<1) return o;
+    float2 direction = delta/span;
+    float weight = rayUnit(seed+2);
+    float reach = flight*(1.34f-.34f*flight);
+    float tail = min(reach*span,2+f.rayStyle.z*(.11f+.89f*weight*weight)*span);
+    float2 uv = corner(v);
+    float width = .86f+.94f*weight;
+    float2 px = source+direction*(reach*span-tail*(1-uv.x))
+              +float2(-direction.y,direction.x)*((2*uv.y-1)*width);
+    o.position = float4(px/raster*float2(2,-2)+float2(-1,1),0,1);
+    o.uv = uv;
+    float hot = pow(weight,4.f);
+    float power = f.rayStyle.y*(.14f+.86f*hot)*smoothstep(0.f,.29f,flight);
+    o.tint = float4(mix(f.emission.rgb,float3(.70f,.96f,1),hot*.69f),power);
+    return o;
+}
+
+fragment float4 tileRayInk(TileRay v [[stage_in]],
+                           constant ParticleControls &f [[buffer(1)]],
+                           constant Uniforms &u [[buffer(2)]]) {
+    float2 q = v.position.xy*u.pixel/u.viewport*2-1;
+    q *= 1+f.grid.w*dot(q,q);
+    float2 p = (q*.5f+.5f)*u.viewport;
+    if (any(abs(q)>1) || !insideParticles(p,f)) return 0;
+    float r = length(p-f.field.xy)/max(.01f,f.prism.x*foldScale(f));
+    float head = smoothstep(.93f,1.f,v.uv.x);
+    float opacity = v.tint.w*(1-abs(2*v.uv.y-1))*smoothstep(1.22f,2.60f,r)
+                  * (v.uv.x*v.uv.x*.80f+head);
+    return float4(mix(v.tint.rgb,float3(.81f,.99f,1),head*.80f),1)*saturate(opacity);
+}
+
+// Map four equal areas to a local writing surface. Short hosts turn this
+// surface sideways. The address belongs to the destination, never a scaled
+// or cached copy of the source.
+float2 writingUV(float2 local, uint lane, bool wide) {
+    if (lane == 0) local.y = 1-local.y;
+    local.y = (float(lane)+local.y)*.25f;
+    return wide ? local.yx : local;
+}
+
+// A lobe in the middle of a band tilts the track without cutting a hole
+// at either end. This is the inverse of y + k*y*(1-y) used by the nib.
+float untilt(float y, float k) {
+    return 2*y / (1+k+sqrt(max(0.f,sq(1+k)-4*k*y)));
+}
+
+float strokeTime(float2 uv, float rows, float tilt) {
+    float y = (uv.y+tilt*(2*uv.x-1)*uv.y*(1-uv.y))*rows;
+    float row = min(rows-1.f,floor(y));
+    float x = (uint(row)&1) ? 1-uv.x : uv.x;
+    return (row+x)/rows;
+}
+
+float2 penPosition(float t, float rows, float tilt) {
+    float s = t*rows;
+    float x = 1-abs(2*fract(s*.5f)-1);
+    float y = (floor(s)+.5f+.5f*smoothstep(.84f,1.f,fract(s))
+               -.5f*(1-smoothstep(0.f,.16f,fract(s))))/rows;
+    return float2(x,untilt(y,tilt*(2*x-1)));
+}
+
+// A thin shaft with a short, much brighter tip. Distance here is in flat
+// points; the entire stroke, including the tip, follows the host's lens.
+float shaft(float2 p, float2 source, float2 tip, float width) {
+    float2 v = tip-source;
+    float along = saturate(dot(p-source,v)/max(.001f,dot(v,v)));
+    float2 off = p-(source+along*v);
+    float r2 = dot(off,off)/sq(width);
+    if (r2>100.f) return 0;
+    float core = exp(-1.65f*r2);
+    float2 end = p-tip;
+    return (.51f+.56f*along)*(core+.20f*exp(-.066f*r2))
+         + 1.05f*exp(-dot(end,end)/(7*sq(width)));
+}
+
+// Resonance uses the actual scene to seek a luminous sample in each cell.
+// Only the active cell is searched. Completed cells never depend on the
+// brightness of a previous value of a counter or chart.
+float2 beacon(texture2d<float> scene, float2 tile, float2 count, uint lane, bool wide) {
+    constexpr sampler linearClamp(filter::linear, address::clamp_to_edge);
+    float best = -1;
+    float2 selected = .5f;
+    for (int i=0;i<9;i++) {
+        float2 candidate = .5f+.31f*float2(i%3-1,i/3-1);
+        float2 uv = writingUV((tile+candidate)/count,lane,wide);
+        float3 rgb = scene.sample(linearClamp,uv,level(0)).rgb;
+        float score = max3(rgb.r,rgb.g,rgb.b)-.08f*length(candidate-.5f);
+        if (score>best) { best = score; selected = candidate; }
+    }
+    return selected;
+}
+
+float4 writeRaster(float4 live, float2 p, texture2d<float> scene,
+                   constant ParticleControls &f, constant Uniforms &u) {
+    float e = f.orbit.z;
+    bool wide = u.viewport.x>u.viewport.y;
+    float2 uv = saturate(p/u.viewport);
+    if (wide) uv = uv.yx;
+    uint owner = min(uint(4*uv.y),3u);
+    uv.y = 4*uv.y-float(owner);
+    if (owner==0) uv.y = 1-uv.y;
+    bool split = f.fold.w == 2;
+    bool resonant = f.fold.w == 3;
+    float rows = wide ? 6.f : (split ? 7.f : 11.f);
+    float4 laneTime = drawingTimes(e);
+    float painted = 0, trace = 0, rays = 0;
+    float lit = max3(live.r,live.g,live.b);
+    float width = max(.91f*u.pixel,wide ? .55f : .71f);
+    for (uint lane=0;lane<4;lane++) {
+        float t = laneTime[lane];
+        if (t>=1) { if (lane==owner) painted = 1; continue; }
+        float reach = smoothstep(0.f,.115f,e-penStarts[lane]);
+        if (reach<=0) continue;
+        float energy = reach*(1-smoothstep(.966f,1.f,t));
+        float2 source = f.field.xy+edgePoint(1+lane*3,.18f+.64f*t,f,u.clock);
+        if (split) {
+            // Opposite time offsets cancel, so each pair spends exactly the
+            // volume of its track even when one nib runs ahead of the other.
+            const float lag[] = {.41f,-.56f,.53f,-.38f};
+            float offset = lag[lane]*t*(1-t);
+            float2 second = f.field.xy+edgePoint(1+lane*3,.89f-.67f*t,f,u.clock);
+            for (uint arm=0;arm<2;arm++) {
+                float clock = arm ? t+offset : t-offset;
+                float slope = ((lane+arm)&1) ? -.39f : .52f;
+                float passes = rows+float((lane+arm)%3);
+                float2 point = penPosition(clock,passes,slope);
+                point.x = .5f+(arm ? .5f : -.5f)*point.x;
+                if (owner==lane && uint(uv.x>=.5f)==arm && t>0) {
+                    float2 q = float2(abs(2*uv.x-1),uv.y);
+                    float age = (clock-strokeTime(q,passes,slope))*passes;
+                    painted = smoothstep(-.009f,.009f,age);
+                    trace = exp(-abs(age)*13.f)*energy;
+                }
+                float2 end = writingUV(point,lane,wide)*u.viewport;
+                float2 start = arm ? second : source;
+                float2 head = mix(start,end,reach);
+                float strength = arm ? .72f : .93f;
+                rays += energy*strength*shaft(p,start,head,width);
+                // Short fan of light behind the moving head. The pen and
+                // its tail follow the same turn at the end of every pass.
+                float2 trail = penPosition(max(0.f,clock-.10f/passes),passes,slope);
+                trail.x = .5f+(arm ? .5f : -.5f)*trail.x;
+                float2 tail = mix(start,writingUV(trail,lane,wide)*u.viewport,reach);
+                float tailLight = saturate(1-length(p-head)/max(1.f,length(head-tail)));
+                rays += energy*tailLight*.54f*exp(-segment(p,head,tail)/(2.3f*width));
+            }
+            continue;
+        }
+        float2 point;
+        if (resonant) {
+            float2 count = wide ? float2(2,4) : float2(6,4);
+            float s = t*count.x*count.y;
+            float row = floor(s/count.x);
+            float col = floor(s-row*count.x);
+            float2 tile = float2((uint(row)&1) ? count.x-1-col : col,row);
+            float2 target = beacon(scene,tile,count,lane,wide);
+            point = (tile+target)/count;
+            if (lane==owner) {
+                float2 cell = uv*count;
+                float2 id = min(count-1,floor(cell));
+                float index = id.y*count.x+((uint(id.y)&1) ? count.x-1-id.x : id.x);
+                float radius = length(max(target,1-target));
+                float age = s-index-length(cell-id-target)/radius;
+                painted = t>0 ? smoothstep(-.06f,.01f,age) : 0;
+                trace = t>0 ? exp(-abs(age)*7.f)*energy : 0;
+            }
+        } else {
+            point = penPosition(t,rows,0);
+            if (lane==owner && t>0) {
+                float age = (t-strokeTime(uv,rows,0))*rows;
+                painted = smoothstep(-.008f,.008f,age);
+                trace = exp(-abs(age)*17.f)*energy;
+            }
+        }
+        float2 end = writingUV(point,lane,wide)*u.viewport;
+        rays += energy*shaft(p,source,mix(source,end,reach),width);
+    }
+    // Only the struck part of a glyph glows. Outside the shafts, holes
+    // in the app stay transparent even as the pen moves across them.
+    float pen = rays+trace*(.21f*live.a+.85f*lit);
+    float3 color = mix(float3(.08f,.72f,1),float3(1),smoothstep(.30f,1.06f,pen));
+    return mix(live*painted,float4(color,1),saturate(pen));
+}
+
+float4 quench(float4 live, float2 d, float r, float pixel, float e) {
+    // First the deflection collapses vertically. Hold one fine horizontal
+    // line, pinch it to a phosphor point, then let the point cool in place.
+    float flash = smoothstep(writingEnd,lineTime,e);
+    float pinch = smoothstep(2.80f,2.99f,e);
+    float fall = 1-smoothstep(3.f,darkTime,e);
+    float spot = max(1.2f*pixel,.78f);
+    float lengthX = mix(1.35f*r,3.4f*r+3.f,flash)*(1-pinch);
+    float2 delta = float2(max(0.f,abs(d.x)-lengthX),d.y);
+    float beam = length(delta)/mix(spot*.73f,spot*1.48f,pinch);
+    // Finite support matters over transparent hosts: even the faintest
+    // remaining alpha must contract with the point.
+    float halo = exp(-.14f*sq(beam))*(1-smoothstep(3.f,4.6f,beam));
+    float value = flash*fall*(exp(-sq(beam))+.39f*halo);
+    return mix(live,float4(mix(float3(.16f,.82f,1),float3(1),smoothstep(.28f,.90f,value)),1),saturate(value));
+}
+
+// Ray-cast the lattice and the volume with the same rigid transform. Neither
+// handoff process requires a bitmap of the other process's window.
+float4 prismTransition(float4 front, float4 pixel, texture2d<float> scene,
+                       constant ParticleControls &f, constant Uniforms &u) {
+    float2 ndc = pixel.xy*u.pixel/u.viewport*2-1;
+    ndc *= 1+f.grid.w*dot(ndc,ndc);
+    float2 p = (ndc*.5f+.5f)*u.viewport;
+    if (!insideParticles(p,f) || any(abs(ndc)>1)) return front;
+    float2 d = p-f.field.xy;
+    float r = max(u.pixel,f.prism.x*foldScale(f));
+    bool incoming = f.orbit.x < 0;
+    float e = f.orbit.z;
+    float t = incoming ? 1.f : f.fold.y;
+    float arrival = incoming ? smoothstep(-1.08f,-.97f,e) : 1-smoothstep(-1.55f,-1.39f,e);
+    bool tiles = f.rayGrid.z>0;
+    bool drawing = incoming && (tiles || f.fold.w>0);
+    float focus = incoming ? 0.f : f.fold.w;
+    float unfold = incoming && !drawing ? smoothstep(0.f,1.46f,e) : 0;
+    if (tiles && e>=0) {
+        if (e<f.rayTime.y) {
+            uint2 tile = uint2(pixel.xy)/f.rayGrid.z;
+            if (tileRank(tile,f)>=landedTiles(f)) front = 0;
+            e = 0;
+        } else {
+            // Fit the optical close into whatever portion the caller reserved.
+            float duration = max(.00001f,f.rayTime.w-f.rayTime.y);
+            e = mix(writingEnd,f.rayTime.w,saturate((e-f.rayTime.y)/duration));
+        }
+    } else if (drawing && e>=0 && e<writingEnd) front = writeRaster(front,p,scene,f,u);
+    if (drawing && e>=writingEnd) {
+        if (e>=darkTime || length(d)>r*4.f+24.f) return front;
+        front = quench(front,d,r,u.pixel,e);
+        if (e>=lineTime) return front;
+        d.y /= max(.025f,1-smoothstep(writingEnd,lineTime,e));
+    }
+    float pulseAge = f.event.x;
+    float heldPeak = smoothstep(1.24f,1.32f,pulseAge)*(1-smoothstep(1.32f,1.49f,pulseAge));
+    float exposure = exp(-sq((t-.835f)/.012f));
+    float crossLight = max(exposure,.52f*heldPeak);
+    // Two points cross the previously blocked seam. The axial trace holds
+    // briefly after its white center has cooled, without moving the figure.
+    if (t > .80f && t < .89f) {
+        float height = min(f.fold.x*.159f,u.viewport.y*.22f);
+        float axial = abs(d.y)/height;
+        float core = exp(-sq((t-.836f)/.010f));
+        float tail = exp(-sq((t-.843f-.010f*axial)/.014f));
+        float radial = abs(d.x)/max(u.pixel,r*.042f);
+        float blade = (1-smoothstep(.43f,1.f,axial))*(exp(-radial)*tail+.27f*exp(-radial*.21f)*core);
+        front = mix(front,float4(1,.74f+.26f*core,.85f+.15f*core,1),saturate(blade));
+        for (int i=0;i<2;i++) {
+            float tick = smoothstep(.842f+.009f*i,.870f+.009f*i,t);
+            float2 side = (i==0 ? f.contacts.xy : f.contacts.zw)*.79f;
+            float2 bead = mix(side,-side*.82f,tick);
+            float w = exp(-length(bead-d)/(1.9f*u.pixel))*sin(tick*M_PI_F);
+            front = mix(front,float4(1),w);
+        }
+    }
+    float unlocked = smoothstep(.809f,.834f,t);
+    float2 lhs = f.contacts.xy*.79f, rhs = f.contacts.zw*.79f;
+    float gap = min(length(d-lhs),length(d-rhs))/f.fold.x;
+    if (!incoming && f.contactWake) {
+        float glint = contactSurface(d,f,u.pixel).y;
+        float3 highlight = mix(f.ambient.rgb,float3(1,.26f,.35f),saturate(glint*.82f));
+        front = mix(front,float4(highlight,1),saturate(glint*(e>-.87f ? .92f : .60f)));
+    } else if (!incoming && e<0 && (e>-.50f || (t>.46f && t<.56f))) {
+        float age = e>-.50f ? saturate((e+.5f)*2.f) : saturate((t-.46f)*10.f);
+        float wave = exp(-sq((gap-.048f*age)/.0022f))*sin(age*M_PI_F);
+        front = mix(front,float4(f.ambient.rgb,1),.55f*wave);
+    }
+    if (t<.082f || arrival<=0 || unfold>=1) return front;
+    float dist = length(d);
+    float3 ice = mix(f.emission.rgb,float3(.1f,.94f,1),.61f);
+    if (crossLight>.001f && abs(d.y)<r) {
+        float flare = crossLight*exp(-abs(d.y)/max(1.55f*u.pixel,.057f*r))*(1-smoothstep(0.f,8.f*r,abs(d.x)));
+        front = mix(front,float4(ice,1),flare);
+    }
+    if (dist>r*3.8f) return front;
+    float4 glass = 0;
+    float edge = 9.f*r;
+    float seam = 1-smoothstep(.801f,.823f,t);
+    if (dist<2.5f*r) {
+        float2 corners[8];
+        for (uint k=0;k<8;k++) {
+            corners[k] = foldCorner(k,f,u.clock);
+            corners[k] = mix(corners[k],float2((k&1)?1:-1,(k&2)?1:-1)*r*.68f,unfold);
+        }
+        const uint order[] = {0,1,3,2,0};
+        for (uint i=0;i<12;i++) {
+            uint k = i%4;
+            float amount = i<4 ? saturate((t-.082f)*32.f-float(i))
+                         : i<8 ? smoothstep(.19f,.37f,t)
+                         : saturate((t-.354f)*45.f-float(k));
+            if (amount<=0) continue;
+            float2 a = corners[order[k]+(i>=8?4:0)];
+            float2 b = corners[i>=4 && i<8 ? order[k]+4 : order[k+1]+(i>=8?4:0)];
+            float dist = segment(d,a,mix(a,b,amount));
+            edge = min(edge,dist);
+        }
+        float width = max(.85f*u.pixel,r*.030f);
+        float line = 1-smoothstep(.34f*width,1.45f*width,edge);
+        float glow = exp(-edge/(width*2.85f))*(1-smoothstep(3.f,7.f,edge/width));
+        float gap = seam*(1-smoothstep(.038f,.094f,abs(d.y+.12f*d.x)/r));
+        float2 aim = f.pointer.w > 0 ? (f.pointer.xy-f.field.xy)/r : float2(.62f,-.45f);
+        float highlight = focus*exp(-.6f*length(aim-d/r));
+        glow *= 1+highlight*(1.3f+.57f*cos(2*M_PI_F*fract(411.f*u.clock/256.f)));
+        float4 wire = float4(mix(ice,float3(1),line*(.32f+.53f*unlocked)),1)
+              *saturate(line+.49f*glow)*(1-gap)*(.72f+.28f*unlocked);
+        if (t>.36f && dist<1.94f*r) {
+            float3 eye = prismLocal(float3(0,0,f.prism.y),f,u.clock);
+            float3 ray = prismLocal(float3(d/foldScale(f),-f.prism.y),f,u.clock);
+            float3 inv = copysign(1.f/max(abs(ray),float3(.0001f)),ray);
+            float3 a = (-f.prism.x-eye)*inv, b = (f.prism.x-eye)*inv;
+            float3 lo = min(a,b), hi = max(a,b);
+            float hit = max3(lo.x,lo.y,lo.z);
+            if (hit<min3(hi.x,hi.y,hi.z)) {
+                float3 q = (eye+hit*ray)/f.prism.x;
+                float3 axis = step(float3(hit),lo);
+                float3 pattern = abs(fract(q*2+.5f)-.5f)+axis;
+                float grid = 1-smoothstep(.025f,.102f,min3(pattern.x,pattern.y,pattern.z));
+                float graze = pow(saturate(1-abs(dot(normalize(ray),axis))),3.f);
+                float rim = incoming ? 0.f : graze*(1-smoothstep(-1.55f,-.48f,e));
+                float3 color = mix(mix(f.emission.rgb,ice,grid),f.ambient.rgb,rim);
+                float mark = 1-smoothstep(.06f,.16f,length(q-float3(.49f,-.32f,1)));
+                color = mix(color,float3(1),saturate(highlight*.65f+mark*f.fold.z));
+                glass = float4(color,1)*(.23f+.33f*grid+.16f*graze)*smoothstep(.36f,.55f,t)*(1-gap);
+            }
+        }
+        glass = wire+glass*(1-wire.a);
+    }
+    float pulse = .5f+.5f*cos(2*M_PI_F*fract(69.f*u.clock/256.f));
+    float power = .73f+.13f*pulse+.19f*focus+.65f*exposure;
+    float core = unlocked*(1-smoothstep(.07f,.32f,dist/(power*r)));
+    float glow = min(1.f,(unlocked+.17f*smoothstep(.37f,.76f,t))*power*exp(-2.36f*dist/r))*(1-smoothstep(1.4f,1.96f,dist/r));
+    float4 light = float4(1)*core+float4(ice,1)*glow*(1-core);
+    float4 result = (light+glass*(1-light.a))*arrival*(1-unfold);
+    return result+front*(1-result.a);
+}
+
 fragment float4 crtPostProcess(float4 pixel [[position]], texture2d<float> scene [[texture(0)]],
                                texture2d<float> artwork [[texture(1)]],
                                constant CRTControls &controls [[buffer(0)]],
                                constant ParticleControls &flow [[buffer(1)]],
                                constant Uniforms &u [[buffer(2)]],
                                constant Presentation &a [[buffer(3)]]) {
+    if (flow.fold.x > 0) {
+        if (flow.orbit.x < 0) {
+            float4 live = crtLayer(pixel,scene,controls,flow,u,a,false);
+            return prismTransition(live,pixel,scene,flow,u);
+        }
+        float4 front = 0;
+        if (flow.lens.w > 0 && flow.fold.y >= .45f && flow.orbit.z < 0)
+            front = crtLayer(pixel,artwork,controls,flow,u,a,true);
+        front = prismTransition(front,pixel,scene,flow,u);
+        if (flow.event.w > 0) front = exposeCluster(front,pixel.xy,flow,u);
+        if (flow.fold.y >= .59f && flow.keep.z <= flow.keep.x) return front;
+        return front + (1-front.a)*crtLayer(pixel,scene,controls,flow,u,a,false);
+    }
     if (flow.orbit.x > 0 && flow.lens.w > 0) {
         float4 front = crtLayer(pixel, artwork, controls, flow, u, a, true);
         if (flow.formation.x > 0) front = plasmaCore(front,pixel.xy,flow,u);
@@ -2113,7 +2859,7 @@ struct MeshUniforms {
     float4x4 mvp;   // mesh vertex -> clip space of the whole view
     float4x4 model; // mesh vertex -> viewport world (lighting)
     float4 eye;     // xyz: (parallax-shifted) camera position in the viewport world, w: depth brightness
-    float4 params;  // debug depth, near, far, opacity
+    float4 params;  // debug depth, near (glyphs: surface opacity or -1), far, opacity
     float4 ink;     // center.xy, world unit, amount
     float4 inkMode; // pattern, animated, particles only, overlay. Anchored: activity, animated, intensity, 2
 };
@@ -2128,12 +2874,37 @@ struct MeshVertex {
     float prismReception;
     float depth;
 };
+struct ApproachOffsets { float3 primary; float3 secondary; };
 vertex MeshVertex mesh3DVertex(uint v [[vertex_id]], device const Vertex3D *vertices [[buffer(0)]],
                                constant Uniforms &base [[buffer(1)]], constant Presentation &a [[buffer(3)]],
+                               constant ParticleControls &flow [[buffer(8)]],
+                               device const ApproachOffsets *offsets [[buffer(9)]],
                                constant MeshUniforms &m [[buffer(6)]]) {
     Uniforms u = envelope(base, a);
     Vertex3D vx = vertices[v];
     float4 local = float4(vx.positionEmissive.xyz, 1);
+    if (flow.fold.x > 0 && flow.orbit.x > 0) {
+        // The geometry already carries the authored projection. Additional
+        // travel is measured along its depth axis, identically in both passes.
+        float depthRank = saturate(vx.positionEmissive.z*150.f*length(m.model[0].xyz)/flow.fold.x/18.f);
+        float near = smoothstep(.48f,.89f,depthRank);
+        float t = flow.fold.y;
+        bool authored = flow.approachCount != 0;
+        if (v < flow.approachCount && any(flow.approach > 0)) {
+            ApproachOffsets delta = offsets[v];
+            float3 shift = delta.primary*flow.approach.x + delta.secondary*flow.approach.y;
+            if (all(isfinite(shift))) local.xyz += shift;
+        }
+        float emergence = smoothstep(.43f,.74f,t+.094f*near);
+        // Authored motion replaces the second depth push. Let the rest of
+        // the surface emerge behind it without accelerating the near plane.
+        if (authored) emergence = mix(emergence,1.f-.62f*flow.approach.x,near);
+        float offer = authored ? 1.f : smoothstep(.878f,.968f,t);
+        float retreat = smoothstep(-1.55f,-.10f,flow.orbit.z);
+        float recession = (1-emergence)*.39f + (1-offer)*near*.19f + retreat*(.45f-.15f*near);
+        local.xy /= 1+recession;
+        local.y += (1-offer)*near*1.32f - retreat*3.8f;
+    }
     float4 clip = m.mvp * local;
     float depth = clip.w;
     clip.xy *= u.scale;
@@ -2197,7 +2968,8 @@ fragment float4 mesh3DFragment(MeshVertex in [[stage_in]], constant Uniforms &ba
     }
     if (m.inkMode.w > 0) {
         float2 point = (in.position.xy*u.pixel-m.ink.xy)*(7.f/max(.01f,m.ink.z));
-        float density = saturate(in.emissive)*saturate(in.color.a)*m.ink.w*m.params.w;
+        bool surface = m.params.y >= 0;
+        float density = saturate(in.emissive)*(surface ? 1.f : saturate(in.color.a))*m.ink.w*m.params.w;
         bool assembling = flow.orbit.x > 0 && flow.lens.w > 0;
         float time = assembling ? flow.orbit.y*256.f : u.clock;
         bool anchored = m.inkMode.w >= 2.f;
@@ -2215,6 +2987,20 @@ fragment float4 mesh3DFragment(MeshVertex in [[stage_in]], constant Uniforms &ba
         // displacement loops on the orbit clock. The central grid stays put.
         float2 offsetPt = in.position.xy*u.pixel-m.ink.xy;
         float optics = assembling ? flow.prism.w*assemblyLight(flow) : 0;
+        if (flow.fold.x > 0) {
+            float depth = saturate(in.world.z*150.f/flow.fold.x/18.f);
+            float release = smoothstep(-1.55f,-.07f,flow.orbit.z);
+            float near = smoothstep(.48f,.89f,depth);
+            float forward = smoothstep(.45f,.49f,flow.fold.y);
+            float arrive = smoothstep(.56f,.72f,flow.fold.y+.035f*depth);
+            float exposed = mix(arrive,forward,near)*(1-smoothstep(.25f+.65f*near,.48f+.52f*near,release));
+            if (exposed<=0) discard_fragment();
+            density *= exposed;
+            float withdraw = 1-smoothstep(.025f,.92f,flow.fold.z+length(offsetPt)/flow.fold.x-.075f);
+            float side = flow.pointer.w > 0 ? clamp((flow.pointer.x-flow.field.x)/max(1.f,flow.prism.x*2),-1.f,1.f) : 0.f;
+            float response = near*flow.fold.w*(.52f+.33f*side*sign(offsetPt.x));
+            optics *= withdraw*(1+response);
+        }
         if (optics > 0 && m.inkMode.y > 0 && flow.prism.z > 0) {
             float lane = crtHash(float2(floor(offsetPt.x/1.62f),84.f));
             float lift = smoothstep(1.f,1.37f,-offsetPt.y/flow.prism.z);
@@ -2225,11 +3011,31 @@ fragment float4 mesh3DFragment(MeshVertex in [[stage_in]], constant Uniforms &ba
                 density *= 1-drift*(1-smoothstep(0,.15f,phase)*(1-smoothstep(.84f,1.f,phase)));
             }
         }
-        if (!glyphMark(point, density, !anchored && m.inkMode.y > 0 ? time : 0.f,
-                       anchored ? 3 : int(m.inkMode.x), m.ink.z/u.pixel, tremor, cell, offset)) discard_fragment();
+        float seconds = !anchored && m.inkMode.y > 0 ? time : 0.f;
+        int pattern = anchored ? 3 : int(m.inkMode.x);
+        if (!glyphMark(point, density, seconds, pattern, m.ink.z/u.pixel, tremor, cell, offset)) {
+            if (!surface || in.color.a <= 0 || m.params.y <= 0) discard_fragment();
+            // Reconstruct a short falloff from adjacent strokes on this
+            // visible triangle. No rear samples or screen-space blur pass.
+            float weight = .65f;
+            float step = 7.f*u.pixel/m.ink.z;
+            for (int k = 0; k < 4; ++k) {
+                float2 delta = (k < 2 ? float2(step,0) : float2(0,step)) * ((k & 1) ? -1.f : 1.f);
+                if (glyphMark(point+delta,density,seconds,pattern,m.ink.z/u.pixel,tremor,cell,offset))
+                    weight += .0875f;
+            }
+            float alpha = saturate(in.color.a * m.params.y * m.params.w * m.ink.w * weight);
+            float3 tint = in.color.rgb;
+            if (flow.fold.x > 0) {
+                alpha *= smoothstep(.50f,.77f,flow.fold.y)*(1-smoothstep(-1.51f,-.56f,flow.orbit.z));
+                tint = mix(flow.ambient.rgb,tint,saturate(optics));
+            }
+            return float4(saturate(tint),1) * (alpha * u.alpha);
+        }
         float3 color = in.color.rgb;
         if (assembling && flow.emission.a > 0) {
             float reflectance = assemblyLight(flow)*(.80f+.20f*orbitPulse(flow.orbit.y));
+            if (flow.fold.x > 0) reflectance = saturate(optics*(.91f+.09f*orbitPulse(flow.orbit.y)));
             color = mix(flow.ambient.rgb,color,reflectance);
             if (optics > 0 && in.prismReception > 0) {
                 // Intersect two moving sheets of light with the relief. Work

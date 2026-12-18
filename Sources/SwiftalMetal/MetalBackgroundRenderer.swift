@@ -787,9 +787,19 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var rotor = SIMD4<Float>.zero         // normalized axis, quantized cycles per second
         var orientation = SIMD4<Float>.zero   // unit quaternion, xyzw
         var formation = SIMD4<Float>.zero     // core radius, compression, launch, final landing
+        var fold = SIMD4<Float>.zero          // extent, phase, compression, sender focus / receiver drawing
+        var contacts = SIMD4<Float>.zero      // local offsets from the emitter
         var afterglow = SIMD4<Float>.zero     // center in points, half length, seconds
         var convergence = SIMD4<Float>.zero   // center in points, gather radius, half length
         var event = SIMD4<Float>.zero         // seconds, handedness, first vertex, square width
+        var rayGrid = SIMD4<UInt32>.zero      // columns, rows, tile pixels, seed
+        var rayTime = SIMD4<Float>.zero       // first hit, last hit, longest flight, total duration
+        var rayStyle = SIMD4<Float>.zero      // spread, intensity, tail, reserved
+        var rayFront = SIMD4<Float>.zero
+        var rayEdges = SIMD4<UInt32>.zero
+        var approach = SIMD2<Float>.zero  // remaining offsets on the two tracks
+        var approachCount: UInt32 = 0
+        var contactWake: UInt32 = 0
 
         init() {}
 
@@ -891,24 +901,6 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                         afterglow = SIMD4(p.x, p.y, span / 2, sample.age)
                     }
                 }
-                if assembling, let light = flow.orbitLight {
-                    func rgba(_ c: ColorRGBA) -> SIMD4<Float> {
-                        SIMD4(bounded(c.r, 0...1), bounded(c.g, 0...1), bounded(c.b, 0...1), bounded(c.a, 0...1))
-                    }
-                    ambient = rgba(light.ambient)
-                    emission = rgba(light.emission)
-                    if let glass = light.prism, glass.side.isFinite, glass.side > 0,
-                       glass.focalDistance.isFinite, glass.focalDistance > glass.side,
-                       glass.rate.isFinite, abs(glass.rate) < 100,
-                       simd_length_squared(glass.axis).isNormal,
-                       simd_length_squared(glass.orientation).isNormal {
-                        let lift = glass.liftAbove ?? 0
-                        prism = SIMD4(glass.side * space.scale / 2, glass.focalDistance * space.scale,
-                                      lift.isFinite && lift > 0 ? lift * space.scale : 0, emission.w * style.y)
-                        rotor = SIMD4(simd_normalize(glass.axis), GPUMotionClock.quantize(rate: glass.rate))
-                        orientation = simd_normalize(glass.orientation)
-                    }
-                }
             case .burst:
                 if frame.finished { field.w = 0; return }
                 orbit = SIMD4(-1, 0, Float(frame.burst), 0)
@@ -917,6 +909,49 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                                  ceil(size.width / step) * ceil(size.height / step))
                 }
             default: break
+            }
+            if (orbit.x > 0 && flow.foregroundMeshID != nil) || (orbit.x < 0 && flow.prismTransition != nil),
+               let light = flow.orbitLight {
+                func rgba(_ c: ColorRGBA) -> SIMD4<Float> {
+                    SIMD4(bounded(c.r, 0...1), bounded(c.g, 0...1), bounded(c.b, 0...1), bounded(c.a, 0...1))
+                }
+                ambient = rgba(light.ambient)
+                emission = rgba(light.emission)
+                if let glass = light.prism, glass.side.isFinite, glass.side > 0,
+                   glass.focalDistance.isFinite, glass.focalDistance > glass.side,
+                   glass.rate.isFinite, abs(glass.rate) < 100,
+                   simd_length_squared(glass.axis).isNormal,
+                   simd_length_squared(glass.orientation).isNormal {
+                    let lift = glass.liftAbove ?? 0
+                    prism = SIMD4(glass.side * space.scale / 2, glass.focalDistance * space.scale,
+                                  lift.isFinite && lift > 0 ? lift * space.scale : 0, emission.w * style.y)
+                    rotor = SIMD4(simd_normalize(glass.axis), GPUMotionClock.quantize(rate: glass.rate))
+                    orientation = simd_normalize(glass.orientation)
+                }
+            }
+            if let transition = flow.prismTransition, transition.extent.isFinite, transition.extent > 0,
+               transition.contacts == transition.contacts.clamped(lowerBound: .init(repeating: -16384), upperBound: .init(repeating: 16384)),
+               prism.x.isFinite, prism.x > 0, prism.y.isFinite {
+                fold = SIMD4(min(16384, transition.extent * space.scale), Float(phase / Self.duration),
+                             orbit.x < 0 ? 1 : bounded(Float(frame.compression), 0...1), 0)
+                // The receiver has no hover target. Its fourth component selects the pen.
+                if orbit.x < 0, let pen = transition.drawing { fold.w = Float(pen.rawValue) }
+                contacts = transition.contacts * space.scale
+                contactWake = transition.contactWake ? 1 : 0
+                if orbit.x > 0, let window = transition.approachWindow,
+                   window.x >= 0, window.x < window.y, window.y <= 1,
+                   window.z >= 0, window.z < window.w, window.w <= 1 {
+                    // Zero velocity and acceleration at each end, including
+                    // when an assembly milestone holds the pose indefinitely.
+                    let progress = fold.y
+                    func remaining(_ lo: Float, _ hi: Float) -> Float {
+                        let t = min(1, max(0, (hi - progress) / (hi - lo)))
+                        return t*t*t * (10 + t * (6*t - 15))
+                    }
+                    approach = [remaining(window.x, window.y), remaining(window.z, window.w)]
+                    approachCount = .max // replaced with the bound prefix on each draw
+                }
+                formation = .zero
             }
             limits.w = size.height
             limits.y = repeats ? Float(Self.duration) : 0
@@ -966,9 +1001,29 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let particleFrame = scene.particleAttraction?.frame(at: animationClock)
         var particles = ParticleControls(scene, spaces, screenEffect, presentation: presentation,
                                          frame: particleFrame, active: canEmit || scene.particleAttraction?.playback != .repeating)
+        if particles.fold.x > 0, particles.fold.y >= 1, particles.fold.z == 0,
+           let id = scene.particleAttraction?.prismTransition?.focusLayerID {
+            let pose = presentation.spatial.transform(id: id, declared: Transform3D(), at: animationClock)
+            particles.fold.w = min(1, max(0, (pose.scale.x - 1) / 0.30))
+            particles.pointer = presentation.glassPointer
+            if let node = presentation.focus, Int(node.scrollGroup) < spaces.count,
+               spaces[Int(node.scrollGroup)].visible(node.frame).contains(.init(x: particles.field.x, y: particles.field.y)) {
+                particles.fold.w = 1
+            }
+        }
         let hasField = particles.field.w > 0
         let inFlight = canEmit && hasField && particleFrame?.finished == false
+            && !(particles.fold.x > 0 && particles.orbit.x < 0)
         let attractionPipeline = inFlight ? try shaders.attraction.get() : nil
+        let rayField = hasField && particles.orbit.x < 0 && particles.fold.x > 0
+            ? scene.particleAttraction?.prismTransition?.rayField?.validated : nil
+        let duration = Float(ParticleAttraction.burstDuration)
+        let tilePipeline: MTLRenderPipelineState? = try rayField.flatMap { field in
+            let clock = particles.orbit.z / duration
+            guard clock >= field.firstArrival - field.flightDuration, clock < field.lastArrival,
+                  field.intensity > 0 else { return nil }
+            return try shaders.tileRays.get()
+        }
         let postProcess = screenEffect.enabled || glitch || hasField
         // With a CRT post pass the whole raster is deflected there. Keep the
         // geometry envelope for standalone transitions without a screen effect.
@@ -1118,9 +1173,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             let fullScissor = MTLScissorRect(x: 0, y: 0, width: (intermediate ?? target).width,
                                              height: (intermediate ?? target).height)
             let draws = Dictionary(frame.meshDraws.map { ($0.instance, $0) }, uniquingKeysWith: { a, _ in a })
-            func drawMeshes(_ meshes: [ResolvedMesh3D], lines: Bool, overlayDepth: MTLRenderPipelineState? = nil) {
+            func drawMeshes(_ meshes: [ResolvedMesh3D], lines: Bool, overlayDepth: MTLRenderPipelineState? = nil,
+                            surface: MTLRenderPipelineState? = nil) {
                 guard !meshes.isEmpty, let state = lines ? (spatial?.line ?? flatSpatial?.line)
-                    : (spatial?.mesh ?? flatSpatial?.mesh),
+                    : (surface ?? spatial?.mesh ?? flatSpatial?.mesh),
                       let geometry = (lines ? frame.meshLines : frame.meshVertices).storage else { return }
                 let indices = frame.meshIndices.storage
                 if !lines && indices == nil { return }
@@ -1137,6 +1193,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                     encoder.setScissorRect(rect)
                     if !lines {
                         var lighting = scene.meshes3D[mesh.index].id == foregroundID ? particles : ParticleControls()
+                        lighting.approachCount = min(lighting.approachCount, UInt32(clamping: draw.approachCount))
+                        let offset = lighting.approachCount > 0 ? draw.approachOffset : draw.vertexOffset
+                        encoder.setVertexBuffer(geometry, offset: offset, index: 9)
+                        encoder.setVertexBytes(&lighting, length: MemoryLayout<ParticleControls>.stride, index: 8)
                         encoder.setFragmentBytes(&lighting, length: MemoryLayout<ParticleControls>.stride, index: 8)
                     }
                     var values = MeshUniforms(mesh, reduceMotion: screenEffect.reduceMotion)
@@ -1218,7 +1278,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                         encoding = true
                         try bindScene()
                         if mesh.reliefInk?.isEnabled == true {
-                            drawMeshes([mesh], lines: false, overlayDepth: try shaders.glyphDepth.get())
+                            let surface = mesh.reliefInk?.surfaceOpacity != nil ? try shaders.glyphSurface.get() : nil
+                            drawMeshes([mesh], lines: false, overlayDepth: try shaders.glyphDepth.get(), surface: surface)
                         }
                     }
                     if draws[index]?.segmentCount ?? 0 > 0 { drawMeshes([mesh], lines: true) }
@@ -1239,7 +1300,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 // original screen. Keep the mesh pass active for depth and separation.
                 // A plasma release samples these bands as landing sites before
                 // the hold. They stay isolated until the matching chips arrive.
-                if foreground != nil && particles.formation.x == 0 &&
+                if foreground != nil && particles.formation.x == 0 && particles.fold.x == 0 &&
                     particles.grid.z < Float(ParticleAttraction.absorptionDuration) { continue }
                 if !band.shapes.isEmpty, let shapes = frame.shapes.storage {
                     var state = shapeState
@@ -1341,8 +1402,32 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             } else {
                 particles.event = .zero
             }
+            var raysInFlight = 0
+            if let field = rayField {
+                let grid = field.grid(width: output.width, height: output.height)
+                let total = grid.x * grid.y
+                let fraction = min(1, field.flightDuration / (field.lastArrival - field.firstArrival))
+                // The shader enumerates just the window between the current
+                // landing and the furthest possible departure. Include both ends.
+                raysInFlight = min(total, Int(ceil(Float(total) * fraction)) + 2)
+                particles.rayGrid = SIMD4(UInt32(grid.x), UInt32(grid.y), UInt32(field.tilePixels), field.seed)
+                particles.rayTime = SIMD4(field.firstArrival, field.lastArrival, field.flightDuration, 1) * duration
+                particles.rayStyle = SIMD4(field.spread, field.intensity, field.tail, 0)
+                particles.rayFront = field.front
+                particles.rayEdges = field.edges
+            }
             post.setFragmentBytes(&particles, length: MemoryLayout<ParticleControls>.stride, index: 1)
             post.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            if let tilePipeline {
+                post.setRenderPipelineState(tilePipeline)
+                var raster = SIMD2(Float(output.width), Float(output.height))
+                post.setVertexBytes(&raster, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+                post.setVertexBytes(&particles, length: MemoryLayout<ParticleControls>.stride, index: 1)
+                post.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+                post.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
+                                    instanceCount: raysInFlight)
+                stats.drawCallCount += 1
+            }
             if let attractionPipeline {
                 post.setRenderPipelineState(attractionPipeline)
                 post.setVertexTexture(foreground ?? intermediate, index: 0)

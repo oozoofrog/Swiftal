@@ -342,6 +342,19 @@ public struct ParticleAttraction: Equatable, Sendable {
         public var approachWindow: SIMD4<Float>? = nil
         /// Emit a shallow ripple as the assembly passes each contact.
         public var contactWake: Bool = false
+        /// At normalized assembly progress x the front starts crossing the graphics
+        /// plane. At y the back is fully visible. The back (z) and front (w) are
+        /// mesh Z coordinates in final projected view points, with +Z toward the viewer.
+        /// A valid crossing takes precedence over `contactWake`.
+        public var depthCrossing: SIMD4<Float>? = nil
+
+        package var validatedDepthCrossing: SIMD4<Float>? {
+            guard let d = depthCrossing,
+                  d.x.isFinite, d.y.isFinite, d.z.isFinite, d.w.isFinite,
+                  0 <= d.x, d.x < d.y, d.y <= 1, d.z < d.w else { return nil }
+            return d
+        }
+
         public var extent: Float
         public var contacts: SIMD4<Float>
         public var focusLayerID: String?

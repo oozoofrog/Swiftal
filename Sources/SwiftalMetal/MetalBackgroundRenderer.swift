@@ -800,6 +800,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var approach = SIMD2<Float>.zero  // remaining offsets on the two tracks
         var approachCount: UInt32 = 0
         var contactWake: UInt32 = 0
+        var crossing = SIMD4<Float>.zero // entry range, back and front in view points
 
         init() {}
 
@@ -937,7 +938,13 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 // The receiver has no hover target. Its fourth component selects the pen.
                 if orbit.x < 0, let pen = transition.drawing { fold.w = Float(pen.rawValue) }
                 contacts = transition.contacts * space.scale
-                contactWake = transition.contactWake ? 1 : 0
+                if orbit.x > 0, let window = transition.validatedDepthCrossing {
+                    let back = window.z * space.scale, front = window.w * space.scale
+                    if back.isFinite, front.isFinite, (front-back).isFinite, front > back {
+                        crossing = SIMD4(window.x, window.y, back, front)
+                    }
+                }
+                contactWake = crossing.y == 0 && transition.contactWake ? 1 : 0
                 if orbit.x > 0, let window = transition.approachWindow,
                    window.x >= 0, window.x < window.y, window.y <= 1,
                    window.z >= 0, window.z < window.w, window.w <= 1 {

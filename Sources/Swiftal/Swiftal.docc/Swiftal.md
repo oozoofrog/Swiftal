@@ -5,12 +5,12 @@ Build a Metal scene with declarative controls, live GPU data and glass effects.
 The [Swiftal 1.0 roadmap](https://github.com/oozoofrog/Swiftal/blob/main/ROADMAP.md)
 describes the planned SwiftUI integration and source compatibility guarantees.
 
-## Install Swiftal 0.21.0
+## Install Swiftal 0.22.0
 
 Use Swift 6.0+ and Metal on macOS 14+, iOS or iPadOS 17+, tvOS 17+ or visionOS 1+.
-Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.21.0`
+Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.22.0`
 and link the `Swiftal` library. For a SwiftPM manifest, use
-`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.21.0")`
+`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.22.0")`
 and add `.product(name: "Swiftal", package: "Swiftal")` to your app target.
 
 Include the SwiftPM resource bundle. macOS uses the precompiled Metal library
@@ -45,7 +45,7 @@ func installPanel(in controller: UIViewController) throws {
 Use stable focus IDs and labeled actions. iPhone and iPad use touch.
 Apple TV uses remote focus and Select. Apple Vision Pro uses indirect input in a
 2D window. Immersive spaces are outside the scope of this host.
-The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.21.0/Samples/Orbit/README.md)
+The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.22.0/Samples/Orbit/README.md)
 is a standalone SwiftPM client in the source release. From `Samples/Orbit`,
 run `./verify.sh ios "$UDID"` for a booted iPhone or iPad simulator.
 Replace `ios` with `tvos` or `visionos` and use the matching simulator ID.
@@ -131,7 +131,7 @@ let package = Package(
     name: "Lens",
     platforms: [.macOS(.v14)],
     dependencies: [
-        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.21.0")
+        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.22.0")
     ],
     targets: [
         .executableTarget(name: "Lens", dependencies: [
@@ -297,7 +297,7 @@ func makeEditorHost() throws -> SwiftalHostView {
 Use `document.onChange` to observe edits outside marked composition.
 `try document.rtfd()` exports styled text and attachments. Restore trusted
 local data with `try RichTextDocument(rtfd: data)`. See the
-[Notes sample](https://github.com/oozoofrog/Swiftal/blob/v0.21.0/Samples/Notes/README.md)
+[Notes sample](https://github.com/oozoofrog/Swiftal/blob/v0.22.0/Samples/Notes/README.md)
 for formatting commands, tables, attachments, search and local persistence.
 
 ## Choose the glass source
@@ -345,7 +345,7 @@ The initializer returns nil for detached views, a hidden or minimized source win
 a hidden source view or no overlap. Partial overlap clips the image.
 For a known placement, `WindowBackdrop(key:frame:)` takes the entire source
 rectangle in receiver points, including negative origins. It does not copy pixels.
-For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.21.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
+For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.22.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
 
 ### Experimental macOS WindowServer composition
 
@@ -643,6 +643,27 @@ After the last track finishes, the remaining glass collapses to a line and
 then a point. Only the prism goes dark. The drawn area needs no previous
 frame, snapshot or extra layer. Seeking the same clock with the same
 scene produces the same result.
+
+#### Depth-based prism assembly
+
+On the sending orbit, set `depthCrossing` on the foreground mesh's prism
+transition. The type is available through `import Swiftal` and `import SwiftalCore`.
+Existing clients need no migration. The default is `nil`.
+
+```swift
+flow.prismTransition?.depthCrossing = [0.3, 0.8, -12, 6]
+```
+
+In this example the front starts crossing the graphics plane at 30% of
+assembly. The back is fully visible at 80%. The last two values are the
+back and front mesh Z coordinates in the final projected view, measured
+in points. Positive Z points toward the viewer. Use the same coordinates
+at 1× and 2× backing scales.
+
+All four values must be finite, with `0 <= x < y <= 1` and `z < w`.
+A valid crossing takes precedence over `contactWake`. Clearing the value
+or supplying an invalid range restores the configured wake behavior.
+The receiving burst is unchanged. Reduce Motion bypasses the transition.
 
 #### Configuring a raster ray field
 

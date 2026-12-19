@@ -29,21 +29,25 @@ public final class PreviewLiveLink {
     private var session: Session?
     private let loopbackOnly: Bool
     public init() { loopbackOnly = false }
-    init(loopbackOnly: Bool) { self.loopbackOnly = loopbackOnly }
+    package init(loopbackOnly: Bool) { self.loopbackOnly = loopbackOnly }
 
     public func listen(onReady: @escaping Ready, onConnect: @escaping Connected,
                        onMessage: @escaping Message) async throws {
         try await listen(loopbackOnly: loopbackOnly, onReady: onReady, onConnect: onConnect, onMessage: onMessage)
     }
 
-    func listen(loopbackOnly: Bool, waiting: Duration = .seconds(120), lifetime: Duration = .seconds(900),
-                onReady: @escaping Ready, onConnect: @escaping Connected,
+    package func listen(loopbackOnly: Bool, port: UInt16? = nil, secret: SymmetricKey? = nil,
+                waiting: Duration = .seconds(120), lifetime: Duration = .seconds(900),
+                onReady: @escaping Ready,
+                onPeerAttempt: (@MainActor @Sendable () -> Void)? = nil,
+                onConnect: @escaping Connected,
                 onMessage: @escaping Message) async throws {
         guard session == nil else { throw Failure.busy }
         try Task.checkCancellation()
         let parameters = NWParameters.tcp
+        let nwPort: NWEndpoint.Port? = port.flatMap { NWEndpoint.Port(rawValue: $0) }
         if loopbackOnly {
-            parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+            parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort ?? .any)
             parameters.requiredInterfaceType = .loopback
             // Simulator treats its own TCP client as external to this filter.
             // Both the listener endpoint and interface remain loopback-only.
@@ -51,10 +55,16 @@ public final class PreviewLiveLink {
             parameters.acceptLocalOnly = true
             #endif
         }
-        let listener = try NWListener(using: parameters)
+        let listener: NWListener
+        if !loopbackOnly, let nwPort {
+            listener = try NWListener(using: parameters, on: nwPort)
+        } else {
+            listener = try NWListener(using: parameters)
+        }
         listener.newConnectionLimit = 1
-        let active = Session(isHost: true, secret: SymmetricKey(size: .bits256),
-                             lifetime: lifetime, connected: onConnect, message: onMessage)
+        let active = Session(isHost: true, secret: secret ?? SymmetricKey(size: .bits256),
+                             lifetime: lifetime, peerAttempt: onPeerAttempt,
+                             connected: onConnect, message: onMessage)
         session = active
         defer { session = nil }
         try await active.run(timeout: waiting) { active.listen(listener, ready: onReady) }
@@ -69,7 +79,8 @@ public final class PreviewLiveLink {
         guard !address.isEmpty, !address.utf8.contains(0), port != 0, let port = NWEndpoint.Port(rawValue: port)
         else { throw PreviewTransfer.Failure.invalidEndpoint }
         let active = Session(isHost: false, secret: try PreviewTransfer.decode(key),
-                             lifetime: .seconds(900), connected: onConnect, message: onMessage)
+                             lifetime: .seconds(900), peerAttempt: nil,
+                             connected: onConnect, message: onMessage)
         session = active
         defer { session = nil }
         try await active.run(timeout: .seconds(15)) {
@@ -79,6 +90,12 @@ public final class PreviewLiveLink {
 
     /// Messages sent outside the authenticated interval have no effect.
     public func send(_ data: Data) { session?.enqueue(data) }
+    package func sendVideoFrame(_ data: Data, isKeyframe: Bool, onDrop: (() -> Void)? = nil) {
+        session?.enqueueVideoFrame(data, isKeyframe: isKeyframe, onDrop: onDrop)
+    }
+    package func sendAuxiliaryFrame(_ data: Data) {
+        session?.enqueueAuxiliaryFrame(data)
+    }
     public func stop() { session?.finish(.success(())) }
 
     @MainActor
@@ -86,6 +103,7 @@ public final class PreviewLiveLink {
         let isHost: Bool
         let secret: SymmetricKey
         let lifetime: Duration
+        let peerAttempt: (@MainActor @Sendable () -> Void)?
         let connected: Connected
         let message: Message
         var listener: NWListener?
@@ -96,14 +114,17 @@ public final class PreviewLiveLink {
         var outgoing: LiveRecords?
         var incoming: LiveRecords?
         var sending = false
+        var videoDropUntilKeyframe = false
         var queue: [Data] = []
         var buffer = Data()
 
         init(isHost: Bool, secret: SymmetricKey, lifetime: Duration,
+             peerAttempt: (@MainActor @Sendable () -> Void)?,
              connected: @escaping Connected, message: @escaping Message) {
             self.isHost = isHost
             self.secret = secret
             self.lifetime = lifetime
+            self.peerAttempt = peerAttempt
             self.connected = connected
             self.message = message
         }
@@ -149,6 +170,7 @@ public final class PreviewLiveLink {
                     guard let self, let listener = self.listener else { peer.cancel(); return }
                     self.listener = nil
                     listener.cancel()
+                    self.peerAttempt?()
                     self.deadline(.seconds(15))
                     self.start(peer)
                 }
@@ -229,6 +251,35 @@ public final class PreviewLiveLink {
             flush()
         }
 
+        func enqueueVideoFrame(_ data: Data, isKeyframe: Bool, onDrop: (() -> Void)?) {
+            guard outgoing != nil, continuation != nil else { return }
+            guard !data.isEmpty, data.count <= maximumFrameBytes
+            else { finish(.failure(Failure.invalidRecord)); return }
+            if isKeyframe {
+                queue.removeAll(keepingCapacity: true)
+                videoDropUntilKeyframe = false
+                queue.append(data)
+                flush()
+            } else {
+                if videoDropUntilKeyframe { return }
+                if queue.count >= 60 {
+                    queue.removeAll(keepingCapacity: true)
+                    videoDropUntilKeyframe = true
+                    onDrop?()
+                    return
+                }
+                queue.append(data)
+                flush()
+            }
+        }
+
+        func enqueueAuxiliaryFrame(_ data: Data) {
+            guard outgoing != nil, continuation != nil else { return }
+            guard !data.isEmpty, data.count <= maximumFrameBytes, queue.count < 64 else { return }
+            queue.append(data)
+            flush()
+        }
+
         func flush() {
             guard !sending, !queue.isEmpty else { return }
             do {
@@ -281,6 +332,7 @@ public final class PreviewLiveLink {
             listener = nil
             peer?.cancel()
             peer = nil
+            videoDropUntilKeyframe = false
             queue.removeAll()
             buffer = Data()
             incoming = nil
@@ -292,11 +344,11 @@ public final class PreviewLiveLink {
 
 /// A direction-specific key binds both random challenges. Each side independently
 /// tracks the next nonce, so reordering, reflection and replay fail authentication.
-struct LiveRecords {
+package struct LiveRecords {
     private let key: SymmetricKey
     private var sequence: UInt64 = 0
 
-    init(secret: SymmetricKey, transcript: Data, frames: Bool) {
+    package init(secret: SymmetricKey, transcript: Data, frames: Bool) {
         let direction = frames ? "frame" : "event"
         key = HKDF<SHA256>.deriveKey(inputKeyMaterial: secret, salt: transcript,
             info: Data("SwiftalPreview/live/v1/\(direction)".utf8), outputByteCount: 32)
@@ -307,14 +359,14 @@ struct LiveRecords {
         return try ChaChaPoly.Nonce(data: Data(count: 4) + withUnsafeBytes(of: sequence.bigEndian) { Data($0) })
     }
 
-    mutating func seal(_ bytes: Data) throws -> Data {
+    package mutating func seal(_ bytes: Data) throws -> Data {
         let header = withUnsafeBytes(of: UInt32(bytes.count).bigEndian) { Data($0) }
         let box = try ChaChaPoly.seal(bytes, using: key, nonce: nonce(), authenticating: header)
         sequence += 1
         return header + box.ciphertext + box.tag
     }
 
-    mutating func open(header: Data, sealed: Data) throws -> Data {
+    package mutating func open(header: Data, sealed: Data) throws -> Data {
         guard sealed.count > 16,
               let box = try? ChaChaPoly.SealedBox(nonce: nonce(), ciphertext: sealed.dropLast(16), tag: sealed.suffix(16)),
               let bytes = try? ChaChaPoly.open(box, using: key, authenticating: header)

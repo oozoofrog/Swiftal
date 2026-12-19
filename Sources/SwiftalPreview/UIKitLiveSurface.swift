@@ -1,7 +1,11 @@
 #if os(iOS)
+import CoreVideo
+import IOSurface
 import UIKit
+import os
 
-/// A single aspect-fit image and one local touch. No synthetic UITouch is
+/// A single aspect-fit image (`IOSurface` for hardware HEVC frames or `CGImage` for
+/// lossless settle / legacy LZFSE frames) and one local touch. No synthetic UITouch is
 /// dispatched. The viewer emits only normalized events for the selected view.
 @MainActor final class LiveSurface: UIView {
     var emit: ((LiveEvent) -> Void)?
@@ -9,11 +13,13 @@ import UIKit
     var detached: (() -> Void)?
     private weak var finger: UITouch?
     private var gesture: LiveTouch?
-    private var pending: Data?
-    private var decoding: Task<Void, Never>?
+    private var currentPixelBuffer: CVPixelBuffer?
     private var pixels: CGSize = .zero
     private var lastBounds: CGRect = .zero
+    private let alive = OSAllocatedUnfairLock(initialState: true)
+    private lazy var mediaReceiver: LiveMediaReceiver = makeReceiver()
     private(set) var received: UInt64 = 0
+    private(set) var settled: UInt64 = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -26,6 +32,56 @@ import UIKit
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
+    private func makeReceiver() -> LiveMediaReceiver {
+        LiveMediaReceiver(
+            onPixelBuffer: { [weak self] frame, _ in
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.alive.withLock({ $0 }) else { return }
+                        guard let surface = CVPixelBufferGetIOSurface(frame.pixelBuffer)?.takeUnretainedValue() else { return }
+                        let size = CGSize(width: frame.width, height: frame.height)
+                        if size != self.pixels { self.cancelTouch(); self.pixels = size }
+                        self.currentPixelBuffer = frame.pixelBuffer
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        self.layer.contents = surface
+                        CATransaction.commit()
+                        self.received &+= 1
+                    }
+                }
+            },
+            onImage: { [weak self] image, isSettle in
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.alive.withLock({ $0 }) else { return }
+                        let size = CGSize(width: image.width, height: image.height)
+                        if size != self.pixels { self.cancelTouch(); self.pixels = size }
+                        self.currentPixelBuffer = nil
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        self.layer.contents = image
+                        CATransaction.commit()
+                        self.received &+= 1
+                        if isSettle { self.settled &+= 1 }
+                    }
+                }
+            },
+            onInvalidFrame: { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.alive.withLock({ $0 }) else { return }
+                        self.invalidFrame?()
+                    }
+                }
+            }
+        )
+    }
+
+    func prepareReceiver() -> LiveMediaReceiver {
+        alive.withLock { $0 = true }
+        return mediaReceiver
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil { cancelTouch(); detached?() }
@@ -37,30 +93,13 @@ import UIKit
     }
 
     func accept(_ data: Data) {
-        if decoding != nil { pending = data; return }
-        decoding = Task { @MainActor [weak self] in
-            let image = await Task.detached(priority: .userInitiated) { LiveFrame.decode(data) }.value
-            guard let self, !Task.isCancelled else { return }
-            decoding = nil
-            guard let image else { invalidFrame?(); return }
-            let size = CGSize(width: image.width, height: image.height)
-            if size != pixels { cancelTouch(); pixels = size }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.contents = image
-            CATransaction.commit()
-            received &+= 1
-            if let bytes = pending {
-                pending = nil
-                accept(bytes)
-            }
-        }
+        mediaReceiver.accept(data)
     }
 
     func clear() {
-        decoding?.cancel()
-        decoding = nil
-        pending = nil
+        alive.withLock { $0 = false }
+        mediaReceiver.clear()
+        currentPixelBuffer = nil
         emit = nil
         invalidFrame = nil
         detached = nil

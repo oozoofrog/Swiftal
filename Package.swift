@@ -66,7 +66,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "SwiftalBench",
-            dependencies: ["Swiftal"]
+            dependencies: ["Swiftal", "SwiftalPreview"]
         ),
         .testTarget(
             name: "SwiftalDSLTests",

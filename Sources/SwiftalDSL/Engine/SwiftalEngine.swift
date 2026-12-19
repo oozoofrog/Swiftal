@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 import SwiftalCore
@@ -113,13 +114,86 @@ public final class SwiftalEngine: @unchecked Sendable {
         let textInputs: [String: TextInputSpec]
     }
 
-    private let queue: DispatchQueue
-    private let queueKey = DispatchSpecificKey<UInt8>()
+    /// Serial layout thread with a 4 MB stack so deeply nested Swiftal view trees
+    /// (including unoptimized Debug preview bundles) do not overflow GCD's 512 KB worker stack.
+    private final class LayoutWorker: @unchecked Sendable {
+        private let label: String
+        private let lock = NSCondition()
+        private var queue: [@Sendable () -> Void] = []
+        private var stopped = false
+        private var thread: Thread?
+        private let activeThreadID = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+        init(label: String) {
+            self.label = label
+        }
+
+        private static func currentThreadID() -> UInt64 {
+            var tid: UInt64 = 0
+            pthread_threadid_np(nil, &tid)
+            return tid
+        }
+
+        var isCurrent: Bool {
+            let id = activeThreadID.withLock { $0 }
+            return id != 0 && id == Self.currentThreadID()
+        }
+
+        func async(_ work: @escaping @Sendable () -> Void) {
+            lock.lock()
+            guard !stopped else {
+                lock.unlock()
+                return
+            }
+            queue.append(work)
+            if thread == nil {
+                let workerThread = Thread { [weak self] in
+                    self?.runLoop()
+                }
+                workerThread.name = label
+                workerThread.qualityOfService = .userInteractive
+                workerThread.stackSize = 4 * 1024 * 1024
+                thread = workerThread
+                workerThread.start()
+            }
+            lock.signal()
+            lock.unlock()
+        }
+
+        func stop() {
+            lock.lock()
+            stopped = true
+            lock.broadcast()
+            lock.unlock()
+        }
+
+        private func runLoop() {
+            activeThreadID.withLock { $0 = Self.currentThreadID() }
+            defer { activeThreadID.withLock { $0 = 0 } }
+            while true {
+                lock.lock()
+                while queue.isEmpty && !stopped {
+                    lock.wait()
+                }
+                if queue.isEmpty && stopped {
+                    lock.unlock()
+                    return
+                }
+                let work = queue.removeFirst()
+                lock.unlock()
+                autoreleasepool {
+                    work()
+                }
+            }
+        }
+    }
+
+    private let worker: LayoutWorker
     private let root: AnySwiftalView
     private let measurer: any TextMeasurer
     private let shared: OSAllocatedUnfairLock<Shared>
 
-    // Confined to `queue`.
+    // Confined to `worker`.
     private var revision: UInt64 = 0
     private var registeredStreamIDs: Set<UInt32> = []
     private var subscriptions: [ObjectIdentifier: Subscription] = [:]
@@ -134,11 +208,10 @@ public final class SwiftalEngine: @unchecked Sendable {
     ) {
         self.root = AnySwiftalView(root)
         self.measurer = measurer
-        self.queue = DispatchQueue(label: Self.layoutQueueLabel, qos: .userInteractive, autoreleaseFrequency: .workItem)
+        self.worker = LayoutWorker(label: Self.layoutQueueLabel)
         self.shared = OSAllocatedUnfairLock(initialState: Shared(
             viewport: viewport, scale: scale, clearColor: clearColor, consumer: consumer
         ))
-        queue.setSpecific(key: queueKey, value: 1)
     }
 
     /// Root built by a `@Sendable` closure that is re-run (off the main thread) on every pass.
@@ -158,6 +231,7 @@ public final class SwiftalEngine: @unchecked Sendable {
         for subscription in subscriptions.values {
             subscription.source.removeInvalidationObserver(subscription.token)
         }
+        worker.stop()
     }
 
     // MARK: - Observable state
@@ -186,7 +260,7 @@ public final class SwiftalEngine: @unchecked Sendable {
     /// Replaces the consumer; streams are re-registered with it on the next pass.
     public func attach(consumer: (any SwiftalSceneConsumer)?) {
         shared.withLock { $0.consumer = consumer }
-        queue.async { [self] in registeredStreamIDs.removeAll() }
+        worker.async { [self] in registeredStreamIDs.removeAll() }
         invalidate()
     }
 
@@ -252,14 +326,14 @@ public final class SwiftalEngine: @unchecked Sendable {
             }
         }
         if shouldDispatch {
-            queue.async { [self] in drain() }
+            worker.async { [self] in drain() }
         }
     }
 
     /// Suspends until every pass scheduled so far (including coalesced follow-ups) has been published.
     public func waitUntilIdle() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            queue.async { continuation.resume() }
+            worker.async { continuation.resume() }
         }
     }
 
@@ -274,12 +348,12 @@ public final class SwiftalEngine: @unchecked Sendable {
             if let scale { state.scale = scale }
             if let clearColor { state.clearColor = clearColor }
         }
-        if DispatchQueue.getSpecific(key: queueKey) != nil {
+        if worker.isCurrent {
             return passAndPublish()
         }
         let result = OSAllocatedUnfairLock<RenderScene?>(initialState: nil)
         let done = DispatchSemaphore(value: 0)
-        queue.async { [self] in
+        worker.async { [self] in
             let scene = passAndPublish()
             result.withLock { $0 = scene }
             done.signal()
@@ -307,7 +381,7 @@ public final class SwiftalEngine: @unchecked Sendable {
     // MARK: - Pass (layout queue only)
 
     private func passAndPublish() -> RenderScene {
-        dispatchPrecondition(condition: .onQueue(queue))
+        precondition(worker.isCurrent, "SwiftalEngine pass must run on \(Self.layoutQueueLabel)")
         let (viewport, scale, clearColor, editing) = shared.withLock {
             ($0.viewport, $0.scale, $0.clearColor, $0.editingTextInputID)
         }

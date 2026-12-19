@@ -177,6 +177,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var scheduled = false
         var textureToken: UUID?
         var preview: PreviewFrameTap?
+        var surfacePreview: PreviewSurfaceTap?
         /// Bumped per camera / layer id so a newer request cancels an older flight's completion.
         var spatialGenerations = [String: UInt64]()
     }
@@ -474,6 +475,21 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         if tap != nil { input.withLock { $0.wake }?() }
     }
 
+    /// Delivers zero-copy IOSurface-backed `CVPixelBuffer` frames from this renderer's live
+    /// drawable path for hardware video encoders (e.g. VideoToolbox). No CPU pixel copy occurs.
+    package func setPreviewPixelBufferHandler(maxFPS: Double = 60, inFlightLimit: Int = 2, _ handler: (@Sendable (SendablePixelBuffer) -> Void)?) {
+        let tap = handler.map { handler in
+            PreviewSurfaceTap(maxFPS: maxFPS, inFlightLimit: inFlightLimit, handler: handler) { [weak self] in self?.input.withLock { $0.wake }?() }
+        }
+        let old = input.withLock { state in
+            let previous = state.surfacePreview
+            state.surfacePreview = tap
+            return previous
+        }
+        old?.cancel()
+        if tap != nil { input.withLock { $0.wake }?() }
+    }
+
     private func publishResources() {
         var resources = MetalResourceSnapshot()
         var counted = Set<ObjectIdentifier>()
@@ -485,6 +501,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     /// Call after hiding a surface. A later submission can rebuild from the retained scene.
     public func releaseResources(_ policy: ResourceReleasePolicy = .transient) async {
         setPreviewFrameHandler(nil)
+        setPreviewPixelBufferHandler(nil)
         await withCheckedContinuation { continuation in
             renderQueue.async { [self] in
                 for _ in frames { flights.wait() }
@@ -701,7 +718,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                                screenEffect: snapshot.screenEffect, animationClock: timestamp,
                                drawableWaitMS: drawableWaitMS, slotPreacquired: true,
                                animatedCount: snapshot.animatedPrimitiveCount, schedulingDelay: delay,
-                               preview: snapshot.preview)
+                               preview: snapshot.preview, surfacePreview: snapshot.surfacePreview)
             } catch {
                 Logger(subsystem: "Swiftal", category: "Metal").error("Encoding failed: \(String(describing: error))")
             }
@@ -978,7 +995,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                         screenEffect: CRTScreenEffect = .off, animationClock: Double = 0,
                         drawableWaitMS: Double = 0, slotPreacquired: Bool = false,
                         animatedCount: Int, schedulingDelay: Double = 0,
-                        preview: PreviewFrameTap? = nil) throws -> Pending {
+                        preview: PreviewFrameTap? = nil,
+                        surfacePreview: PreviewSurfaceTap? = nil) throws -> Pending {
         if !slotPreacquired { flights.wait() }
         let index = free.withLock { $0.removeLast() }
         let frame = frames[index]
@@ -1046,8 +1064,14 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         let attachment = pass.colorAttachments[0]!
         let intermediate = (postProcess || frame.hasGlass) ? try frame.sceneTexture(for: target) : nil
         let tapped = preview?.reserve(target) { try shaders.copyScene.get() }
-        defer { if tapped != nil && !committed { preview?.finish() } }
-        let output = tapped?.texture ?? target
+        let tappedSurface = tapped == nil ? surfacePreview?.reserve(target) { try shaders.copyScene.get() } : nil
+        defer {
+            if !committed {
+                if tapped != nil { preview?.finish() }
+                if tappedSurface != nil { surfacePreview?.finish() }
+            }
+        }
+        let output = tapped?.texture ?? tappedSurface?.texture ?? target
         attachment.texture = intermediate ?? output
         // 3D: one depth attachment for Pass 1 (opaque meshes, depth write) and Pass 2 (layers, glyphs, VFX and
         // 3D lines, depth-tested without writes). 2D scenes keep the depth-free v0.7 pass and pipelines.
@@ -1457,6 +1481,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         if let tapped {
             try tapped.present(to: target, on: command)
             preview?.deliver(after: command)
+            stats.drawCallCount += 1
+        } else if let tappedSurface {
+            try tappedSurface.present(to: target, on: command)
+            surfacePreview?.deliver(frame: tappedSurface, after: command, timestamp: CACurrentMediaTime())
             stats.drawCallCount += 1
         }
         if let drawable {

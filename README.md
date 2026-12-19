@@ -2,18 +2,18 @@
 
 **Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
 
-[Swiftal 0.22.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+[Swiftal 0.23.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
 **[Road to Swiftal 1.0](ROADMAP.md)** · Our goal is to let teams ship a real-time screen
 in an existing SwiftUI, AppKit or UIKit app and keep that screen's source compatible
 throughout 1.x. The roadmap defines the planned API guarantees and the checks for release.
 
-## Install Swiftal 0.22.0
+## Install Swiftal 0.23.0
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.0+ and add this dependency to your package.
 
 ```swift
-.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.22.0")
+.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.23.0")
 ```
 
 Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the Metal resource bundle with the app.
@@ -27,9 +27,14 @@ Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the
 
 UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. Native text fields use AppKit or UIKit. The rich text editor, AppKit menus, process metrics and experimental external window composition require macOS. Ordinary Release builds exclude the private QuartzCore backend.
 
-Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.22.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.22.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
+Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.23.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.23.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
 
-### New in 0.22.0
+### New in 0.23.0
+
+- [Live preview streaming](docs/preview.md#share-one-running-swiftal-view) in `SwiftalPreview` now defaults `PreviewLiveSession()` to `transport: .automatic`, negotiating zero-copy `IOSurface` + hardware VideoToolbox HEVC over QUIC (`.quicVideo`, up to 60 fps with a 150 ms debounced lossless LZFSE idle settle frame). Over TCP fallback or TCP-only relays it automatically upgrades to `.tcpVideo` (hardware HEVC + lossless settle) while remaining backward-compatible with legacy `.tcpLossless` peers. Inspect `activeTransport` or pass `PreviewLiveSession(transport:)` to override; existing callers and `PreviewInvitation` require no migration.
+- `SwiftalEngine` now runs `swiftal.layout` on a dedicated 4 MB stack worker thread instead of a 512 KB GCD worker stack so deeply nested declarative view trees and preview bundles do not overflow the stack.
+
+### Added in 0.22.0
 
 - [Depth-based prism assembly](Sources/Swiftal/Swiftal.docc/Swiftal.md#depth-based-prism-assembly) reveals the foreground mesh from front to back. Set `PrismTransition.depthCrossing` to choose the assembly interval and the mesh depth range. Leave it unset to keep the previous behavior.
 

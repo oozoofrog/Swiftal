@@ -186,4 +186,21 @@ struct EngineTests {
         ))
         #expect(warm.layoutDurationUs < 5_000_000)
     }
+
+    @Test func deeplyNestedViewTreeResolvesWithoutStackOverflow() async {
+        struct Nested: SwiftalView {
+            let depth: Int
+            var body: AnySwiftalView {
+                if depth <= 0 {
+                    return AnySwiftalView(Text("deep leaf"))
+                }
+                return AnySwiftalView(VStack(spacing: 0) { Nested(depth: depth - 1) }.padding(0))
+            }
+        }
+        let engine = makeEngine(Nested(depth: 120), viewport: Size2D(width: 400, height: 400))
+        engine.invalidate()
+        await engine.waitUntilIdle()
+        let scene = engine.buildSceneSync()
+        #expect(scene.textRuns.contains { $0.text == "deep leaf" })
+    }
 }

@@ -617,7 +617,46 @@ private func run() async throws {
 }
 
 do {
-    try await run()
+    let args = Set(CommandLine.arguments.dropFirst())
+    if args.contains("--video") {
+        try await runVideoStandaloneBench()
+        print("\n---\n")
+        try await runVideoOverQUICBench()
+        print("\n---\n")
+        try await runVideoPipelinedQUICBench()
+        print("\n---\n")
+        try await runVideoTCPRelayBench()
+    } else if args.contains("--video-standalone") {
+        try await runVideoStandaloneBench()
+    } else if args.contains("--video-quic") {
+        try await runVideoOverQUICBench()
+        print("\n---\n")
+        try await runVideoPipelinedQUICBench()
+        print("\n---\n")
+        try await runVideoTCPRelayBench()
+    } else if args.contains("--quic") {
+        try await runQUICComparisonBench()
+    } else if args.contains("--preview") {
+        try await runPreviewBench()
+        print("\n---\n")
+        try await runQUICComparisonBench()
+    } else if args.contains("--all") {
+        try await run()
+        print("\n---\n")
+        try await runPreviewBench()
+        print("\n---\n")
+        try await runQUICComparisonBench()
+        print("\n---\n")
+        try await runVideoStandaloneBench()
+        print("\n---\n")
+        try await runVideoOverQUICBench()
+        print("\n---\n")
+        try await runVideoPipelinedQUICBench()
+        print("\n---\n")
+        try await runVideoTCPRelayBench()
+    } else {
+        try await run()
+    }
 } catch {
     FileHandle.standardError.write(Data("SwiftalBench failed: \(error)\n".utf8))
     exit(1)

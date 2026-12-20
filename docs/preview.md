@@ -1,5 +1,55 @@
 # SwiftalPreview on macOS and iOS
 
+## Preview a view in Xcode Canvas
+
+[Swiftal Canvas](../Tools/SwiftalCanvas) is a macOS source editor extension.
+It works with a target that links `Swiftal` and a Swift file that imports it.
+The extension edits the current buffer. Xcode builds the preview in your target.
+You can use it without linking the separate `SwiftalPreview` product.
+
+1. Open [SwiftalCanvas.xcodeproj](../Tools/SwiftalCanvas/SwiftalCanvas.xcodeproj)
+   in Xcode. The project was created and tested in Xcode 27.3.
+   Use the same [development signing team](https://developer.apple.com/documentation/xcodekit/creating-a-source-editor-extension)
+   for the app and the extension. Run the **SwiftalCanvas** scheme on My Mac.
+2. Enable **Swiftal** under **Xcode Source Editor** in System Settings.
+   On recent macOS versions, look under **General → Login Items & Extensions**.
+   Reopen Xcode.
+3. Select one type name such as `Dashboard`, a simple `struct Dashboard: SwiftalView`
+   declaration, or a single-line call such as `Dashboard(model: .sample)`.
+   A name or declaration uses the zero-argument initializer. Supply a call
+   with sample data if the view needs arguments. It must work at file scope.
+4. Choose **Editor → Swiftal → Preview in Canvas**. If the [canvas](https://developer.apple.com/documentation/xcode/adding-previews-to-your-interface-files)
+   is hidden, choose **Editor → Canvas** and resume the preview.
+
+The command appends a `#if DEBUG` block and selects the name in the preview
+title. Invoking it again finds that title and preserves any edits. Edit the
+initializer in the block to change the sample data. Undo removes an insertion.
+XcodeKit cannot open a hidden canvas or infer your app's dependencies.
+
+### Try the Xcode fixture
+
+1. Open [CanvasFixture.xcodeproj](../Tools/SwiftalCanvas/CanvasFixture/CanvasFixture.xcodeproj)
+   in the Swiftal checkout. Keep the directory structure intact so Xcode can find
+   the local package at `../../..`. Choose **CanvasFixture** and **My Mac** or an iOS simulator.
+2. Open [ContentView.swift](../Tools/SwiftalCanvas/CanvasFixture/CanvasFixture/ContentView.swift)
+   and show **Editor → Canvas**. The included **Swiftal · ContentView** preview
+   starts at 72% and works without the extension. Run the app and move the slider
+   to 90% or higher to turn the meter amber.
+3. With the extension enabled, select just `LevelMeter(initialLevel: 72)` in the
+   stored property and choose **Editor → Swiftal → Preview in Canvas**. The new
+   **Swiftal · LevelMeter** preview appears alongside the original. Change `72`
+   to `95` in the new preview to compare the two states. Running the command
+   again selects the existing title and keeps your change.
+
+![The generated LevelMeter preview at 72% in Xcode Canvas on macOS](swiftal-canvas.png)
+
+The [SwiftPM example](../Tools/SwiftalCanvas/Example/Package.swift) shows a
+network meter in [Dashboard.swift](../Tools/SwiftalCanvas/Example/Sources/Dashboard.swift).
+To check the editor command against both examples and build the SwiftPM example,
+run `Tools/SwiftalCanvas/Tests/check.sh` from the repository root on a Mac with Xcode selected.
+
+## Live sharing and local compilation
+
 [Live view sharing](#share-one-running-swiftal-view) works on macOS and iOS. Local source compilation and native module loading are available on macOS only.
 
 A development host can build an adapter with a project's existing view sources and mount the result in its own window. Pointer events, text input and Metal drawing happen locally in that window. The application target continues to use its usual entry point and dependencies. Only the development host needs the `SwiftalPreview` product.

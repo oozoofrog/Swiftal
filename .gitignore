@@ -2,4 +2,10 @@
 .swiftpm/
 .DS_Store
 *.xcodeproj
+!Tools/SwiftalCanvas/SwiftalCanvas.xcodeproj/
+Tools/SwiftalCanvas/SwiftalCanvas.xcodeproj/*
+!Tools/SwiftalCanvas/SwiftalCanvas.xcodeproj/project.xcproj
+!Tools/SwiftalCanvas/CanvasFixture/CanvasFixture.xcodeproj/
+Tools/SwiftalCanvas/CanvasFixture/CanvasFixture.xcodeproj/*
+!Tools/SwiftalCanvas/CanvasFixture/CanvasFixture.xcodeproj/project.xcproj
 DerivedData/

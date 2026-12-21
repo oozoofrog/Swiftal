@@ -10,6 +10,7 @@ struct GlyphBatch {
     let page: GlyphPage
     let quads: [GlyphQuad]
     let runEnds: [Int]
+    let numericTables: [PrewarmedFontTable]
     let reuses, hits, misses, rasters: UInt64
 }
 
@@ -65,7 +66,7 @@ public final class SwiftalMetalContext: @unchecked Sendable {
     }
     private let text = OSAllocatedUnfairLock(uncheckedState: TextStorage())
 
-    func prepare(_ runs: [TextRun], scale: Float, owner: ObjectIdentifier) throws -> GlyphBatch {
+    func prepare(_ runs: [TextRun], numericSlots: [NumericTextSlot] = [], scale: Float, owner: ObjectIdentifier) throws -> GlyphBatch {
         try text.withLockUnchecked { storage in
             if storage.scales.updateValue(scale, forKey: owner) != scale { storage.prune() }
             let atlas = storage.atlases[scale] ?? GlyphAtlas(lines: storage.lines)
@@ -77,9 +78,10 @@ public final class SwiftalMetalContext: @unchecked Sendable {
             defer {
                 if previous !== atlas.page { storage.retire(previous) }
             }
-            let result = try atlas.prepare(runs, scale: scale, device: device)
+            let result = try atlas.prepare(runs, numericSlots: numericSlots, scale: scale, device: device)
             guard let page = atlas.page else { throw MetalRenderError.allocation }
-            return GlyphBatch(page: page, quads: result.quads, runEnds: result.runEnds, reuses: result.changed ? 0 : 1,
+            return GlyphBatch(page: page, quads: result.quads, runEnds: result.runEnds,
+                              numericTables: result.numericTables, reuses: result.changed ? 0 : 1,
                               hits: atlas.shapedHitCount &- hits, misses: atlas.shapeMissCount &- misses,
                               rasters: atlas.glyphRasterMissCount &- rasters)
         }

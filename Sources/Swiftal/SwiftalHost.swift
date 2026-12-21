@@ -683,6 +683,7 @@ public enum SwiftalSnapshot {
         scale: Float = 2,
         clearColor: ColorRGBA = .ground,
         streams: [GPURingStream] = [],
+        numericStreams: [GPUNumericStream] = [],
         crtEnvelope: CRTEnvelope = .identity,
         screenEffect: CRTScreenEffect = .off,
         envelope: CRTEnvelope? = nil,
@@ -701,6 +702,7 @@ public enum SwiftalSnapshot {
     ) throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
         let renderer = try MetalBackgroundRenderer(device: device)
         for stream in streams { renderer.registerStream(stream) }
+        for stream in numericStreams { renderer.registerNumericStream(stream) }
         // Registered into the context's shared registry, so live hosts on the same context see them too.
         for (key, image) in textures { try renderer.textures.register(image, for: key) }
         let engine = SwiftalEngine(
@@ -711,7 +713,8 @@ public enum SwiftalSnapshot {
             clearColor: clearColor
         )
         let scene = engine.buildSceneSync(viewport: viewport, scale: scale, clearColor: clearColor)
-        let image = try renderer.renderOffscreen(scene: scene, streams: streams, crtEnvelope: crtEnvelope,
+        let image = try renderer.renderOffscreen(scene: scene, streams: streams, numericStreams: numericStreams,
+                                                 crtEnvelope: crtEnvelope,
                                                  screenEffect: screenEffect, envelope: envelope, transition: transition,
                                                  scrollTransition: scrollTransition, scrollOffsetY: scrollOffsetY,
                                                  focusedID: focusedID, animationClock: animationClock,

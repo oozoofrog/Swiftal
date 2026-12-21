@@ -148,3 +148,119 @@ public final class GPURingStream: @unchecked Sendable {
         return (out, gen)
     }
 }
+
+/// Thread-safe, zero-layout-invalidation fixed-slot text stream for high-frequency numeric telemetry.
+///
+/// Updates write UTF-16 code units into a fixed pre-allocated buffer and wake the Metal renderer directly
+/// without invalidating `SwiftalEngine` layout or triggering CoreText line shaping.
+public final class GPUNumericStream: @unchecked Sendable {
+    private static let nextID = OSAllocatedUnfairLock(initialState: UInt32(1))
+
+    /// Minimal numeric glyph set (`0-9`, signs, decimal, percent, degree, space).
+    public static let digitsCharset = "0123456789.,-+−%° "
+
+    /// Telemetry glyph set covering digits, punctuation, units, and ASCII letters.
+    public static let telemetryCharset = "0123456789.,-+−%°/: —–·•~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+    public let id: UInt32
+    public let maxSlots: Int
+    private let lock = NSLock()
+    private var units: ContiguousArray<UInt16>
+    private var length: Int = 0
+    private var _colorOverride: ColorRGBA?
+    private var _generation: UInt64 = 0
+    private var observers = [UUID: @Sendable (UInt32, UInt64) -> Void]()
+
+    public init(initial: String = "", maxSlots: Int = 8, color: ColorRGBA? = nil) {
+        let cap = max(1, maxSlots)
+        self.maxSlots = cap
+        self.id = Self.nextID.withLock { value in
+            let assigned = value
+            value &+= 1
+            if value == 0 { value = 1 }
+            return assigned
+        }
+        var storage = ContiguousArray<UInt16>(repeating: 0, count: cap)
+        var n = 0
+        for codeUnit in initial.utf16 {
+            if n >= cap { break }
+            storage[n] = codeUnit
+            n += 1
+        }
+        self.units = storage
+        self.length = n
+        self._colorOverride = color
+    }
+
+    public var generation: UInt64 {
+        lock.withLock { _generation }
+    }
+
+    public var currentText: String {
+        lock.withLock {
+            guard length > 0 else { return "" }
+            return units.withUnsafeBufferPointer { buf in
+                String(utf16CodeUnits: buf.baseAddress!, count: length)
+            }
+        }
+    }
+
+    public var colorOverride: ColorRGBA? {
+        lock.withLock { _colorOverride }
+    }
+
+    public func addObserver(_ observer: @escaping @Sendable (UInt32, UInt64) -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock { observers[token] = observer }
+        return token
+    }
+
+    public func removeObserver(_ token: UUID) {
+        _ = lock.withLock { observers.removeValue(forKey: token) }
+    }
+
+    /// Replaces the displayed text (truncated to `maxSlots` UTF-16 code units) and optional color override.
+    /// Does nothing if both the code units and color override are unchanged.
+    public func set(_ text: String, color: ColorRGBA? = nil) {
+        lock.lock()
+        var n = 0
+        var changed = (_colorOverride != color)
+        for codeUnit in text.utf16 {
+            if n >= maxSlots { break }
+            if n >= length || units[n] != codeUnit {
+                units[n] = codeUnit
+                changed = true
+            }
+            n += 1
+        }
+        if n != length {
+            length = n
+            changed = true
+        }
+        guard changed else {
+            lock.unlock()
+            return
+        }
+        _colorOverride = color
+        _generation &+= 1
+        let gen = _generation
+        let callbacks = Array(observers.values)
+        lock.unlock()
+        for callback in callbacks { callback(id, gen) }
+    }
+
+    /// Compare and copy under one lock so a concurrent `set` cannot mark stale code units current.
+    public func copyUnits(
+        into destination: UnsafeMutableBufferPointer<UInt16>,
+        unlessGeneration generation: UInt64?
+    ) -> (count: Int, colorOverride: ColorRGBA?, generation: UInt64)? {
+        lock.withLock {
+            guard generation != _generation else { return nil }
+            let n = min(length, destination.count)
+            for i in 0..<n {
+                destination[i] = units[i]
+            }
+            return (n, _colorOverride, _generation)
+        }
+    }
+}

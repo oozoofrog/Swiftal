@@ -35,6 +35,8 @@ struct DrawBand: Equatable {
     var sparks: Range<Int>
     /// Indices into the z-ordered text runs; map to quads through `FrameBuffers.glyphRange(_:)`.
     var runs: Range<Int>
+    /// Indices into `FrameBuffers.numericSlots` (drawn with `shaders.text` & `page.texture`).
+    var numeric: Range<Int> = 0..<0
     var morph: Int? = nil
 }
 
@@ -175,6 +177,7 @@ final class FrameBuffers {
     let spaces = DynamicBuffer()
     weak var page: GlyphPage?
     private var lastRuns = [TextRun]()
+    private var lastNumericKeys = [NumericFontKey]()
     var batchReuseCount: UInt64 = 0
     var shapedHitCount: UInt64 = 0
     var shapeMissCount: UInt64 = 0
@@ -193,6 +196,7 @@ final class FrameBuffers {
         if counted.insert(ObjectIdentifier(glyphs)).inserted {
             total.glyphBufferBytes += glyphs.storage?.length ?? 0
         }
+        total.glyphBufferBytes += numeric.bufferBytes
         for entry in morphs {
             if let buffer = entry.buffer, counted.insert(ObjectIdentifier(buffer)).inserted {
                 total.geometryBufferBytes += buffer.length
@@ -213,6 +217,7 @@ final class FrameBuffers {
     }
 
     let spark = SparklinePipeline()
+    let numeric = NumericGlyphPipeline()
 
     // Only live submissions carry a serial. An offscreen render always prepares
     // its own data, even when the caller uses the same RenderScene.revision.
@@ -221,6 +226,8 @@ final class FrameBuffers {
     var imageCount = 0
     var glyphCount = 0
     var sparkSlots = [RenderPrimitive]()
+    var numericSlots = [NumericTextSlot]()
+    var numericTables = [PrewarmedFontTable]()
     private(set) var bands = [DrawBand]()
     /// `linesBefore[b]` = 3D line draws (in `lineOrder`) painted before `bands[b]`. Lines paint at their
     /// declaration position (zIndex, paint segment), so a link declared between two surfaces sits between them.
@@ -243,14 +250,14 @@ final class FrameBuffers {
                  owner: ObjectIdentifier, sharing peer: FrameBuffers? = nil) throws -> (rebuilt: Bool, page: GlyphPage?) {
         let device = context.device
         var current = page
-        if let serial, serial == self.serial, glyphCount == 0 || current != nil {
+        if let serial, serial == self.serial, (glyphCount == 0 && numericSlots.isEmpty) || current != nil {
             return (false, current)
         }
         // Flight slots can read the same scroll geometry concurrently. Each
         // slot keeps its references through completion and detaches on write.
         if let serial, let peer, peer !== self, peer.serial == serial {
             let sharedPage = peer.page
-            if peer.glyphCount == 0 || sharedPage != nil {
+            if (peer.glyphCount == 0 && peer.numericSlots.isEmpty) || sharedPage != nil {
                 burstPoints = peer.burstPoints
                 morphs = peer.morphs
                 shapes = peer.shapes
@@ -272,10 +279,16 @@ final class FrameBuffers {
                 imageTextures = peer.imageTextures
                 runGlyphEnds = peer.runGlyphEnds
                 lastRuns = peer.lastRuns
+                lastNumericKeys = peer.lastNumericKeys
+                numericTables = peer.numericTables
                 page = sharedPage
                 if sparkSlots != peer.sparkSlots {
                     sparkSlots = peer.sparkSlots
                     spark.invalidate()
+                }
+                if numericSlots != peer.numericSlots {
+                    numericSlots = peer.numericSlots
+                    numeric.invalidate()
                 }
                 self.serial = serial
                 return (false, sharedPage)
@@ -308,6 +321,7 @@ final class FrameBuffers {
         glassContours.removeAll(keepingCapacity: true)
         let items = mergeGlass(ordered(scene.primitives, by: \.zIndex))
         let runs = scene.textRuns.isEmpty ? [] : ordered(scene.textRuns, by: \.zIndex)
+        let numerics = scene.numericTextSlots.isEmpty ? [] : ordered(scene.numericTextSlots, by: \.zIndex)
         var shapeDestination: UnsafeMutablePointer<Instance>?
         if !items.isEmpty {
             if !isKnownUniquelyReferenced(&shapes) { shapes = DynamicBuffer() }
@@ -340,13 +354,13 @@ final class FrameBuffers {
                 shapeCount += 1
             }
         }
-        if morphs.isEmpty && !hasGlass && runs.isEmpty && imageInstances.isEmpty && nextSlots.isEmpty && lineKeys.isEmpty {
+        if morphs.isEmpty && !hasGlass && runs.isEmpty && numerics.isEmpty && imageInstances.isEmpty && nextSlots.isEmpty && lineKeys.isEmpty {
             if shapeCount > 0 {
                 bands.append(DrawBand(shapes: 0..<shapeCount, images: 0..<0, sparks: 0..<0, runs: 0..<0))
                 linesBefore.append(0)
             }
         } else {
-            computeBands(items, runs, lines: lineKeys)
+            computeBands(items, runs, numerics, lines: lineKeys)
         }
         imageCount = imageInstances.count
         if !imageInstances.isEmpty {
@@ -357,17 +371,26 @@ final class FrameBuffers {
             sparkSlots = nextSlots
             spark.invalidate()
         }
+        let numericChanged = numerics != numericSlots
+        if numericChanged {
+            numericSlots = numerics
+            numeric.invalidate()
+        }
         try prepareMeshes(scene.meshes3D, device: device)
-        if scene.textRuns.isEmpty {
+        let numericKeys = numerics.map { NumericFontKey(font: $0.font, charset: $0.charset) }
+        if scene.textRuns.isEmpty && numerics.isEmpty {
             glyphCount = 0
             lastRuns = []
+            lastNumericKeys = []
+            numericTables = []
             runGlyphEnds = []
             current = nil
             context.clearScale(owner)
-        } else if let existing = current, existing.scale == scene.scale, lastRuns == scene.textRuns {
+        } else if let existing = current, existing.scale == scene.scale,
+                  lastRuns == scene.textRuns, lastNumericKeys == numericKeys {
             batchReuseCount &+= 1
         } else {
-            let batch = try context.prepare(runs, scale: scene.scale, owner: owner)
+            let batch = try context.prepare(runs, numericSlots: numerics, scale: scene.scale, owner: owner)
             if !batch.quads.isEmpty {
                 if !isKnownUniquelyReferenced(&glyphs) { glyphs = DynamicBuffer() }
                 _ = try glyphs.upload(batch.quads, device: device)
@@ -375,6 +398,9 @@ final class FrameBuffers {
             glyphCount = batch.quads.count
             runGlyphEnds = batch.runEnds
             lastRuns = scene.textRuns
+            lastNumericKeys = numericKeys
+            numericTables = batch.numericTables
+            if current !== batch.page { numeric.invalidate() }
             current = batch.page
             batchReuseCount &+= batch.reuses
             shapedHitCount &+= batch.hits
@@ -447,12 +473,13 @@ final class FrameBuffers {
         }
     }
 
-    /// Merge-walks primitives and text in z order (primitives first on ties, matching v0.6 where text always
-    /// painted last). Pipeline stages: 0 shapes, 1 images, 2 sparklines, 3 glyphs. A band closes whenever an
-    /// item must paint under a stage the current band already used.
+    /// Merge-walks primitives, text and numeric slots in z order (primitives first, then text runs, then numeric slots
+    /// on ties). Pipeline stages: 0 shapes, 1 images, 2 sparklines, 3 glyphs, 4 numeric glyphs. A band closes whenever
+    /// an item must paint under a stage the current band already used.
     /// 3D line draws (keys sorted) also close the band: everything before a line's key paints under it.
-    private func computeBands(_ items: [RenderPrimitive], _ runs: [TextRun], lines: [(Int32, UInt32)] = []) {
-        var counts = (shapes: 0, images: 0, sparks: 0, runs: 0)
+    private func computeBands(_ items: [RenderPrimitive], _ runs: [TextRun], _ numerics: [NumericTextSlot],
+                              lines: [(Int32, UInt32)] = []) {
+        var counts = (shapes: 0, images: 0, sparks: 0, runs: 0, numeric: 0)
         var start = counts
         var backdrop = DrawBand.Backdrop.none
         var stage = -1
@@ -461,8 +488,10 @@ final class FrameBuffers {
         var bandLines = 0
         func close() {
             let band = DrawBand(backdrop: backdrop, shapes: start.shapes..<counts.shapes,
-                                images: start.images..<counts.images, sparks: start.sparks..<counts.sparks, runs: start.runs..<counts.runs)
-            if !band.shapes.isEmpty || !band.images.isEmpty || !band.sparks.isEmpty || !band.runs.isEmpty {
+                                images: start.images..<counts.images, sparks: start.sparks..<counts.sparks,
+                                runs: start.runs..<counts.runs, numeric: start.numeric..<counts.numeric)
+            if !band.shapes.isEmpty || !band.images.isEmpty || !band.sparks.isEmpty
+                || !band.runs.isEmpty || !band.numeric.isEmpty {
                 bands.append(band)
                 linesBefore.append(bandLines)
             }
@@ -478,11 +507,19 @@ final class FrameBuffers {
             stage = -1
         }
         var i = 0
-        while i < items.count || counts.runs < runs.count {
+        while i < items.count || counts.runs < runs.count || counts.numeric < numerics.count {
             let j = counts.runs
-            if j >= runs.count || (i < items.count
-                && (items[i].zIndex, items[i].paintSegment) <= (runs[j].zIndex, runs[j].paintSegment)) {
-                passLines(before: (items[i].zIndex, items[i].paintSegment))
+            let n = counts.numeric
+            let itemKey: (Int32, UInt32)? = i < items.count ? (items[i].zIndex, items[i].paintSegment) : nil
+            let runKey: (Int32, UInt32)? = j < runs.count ? (runs[j].zIndex, runs[j].paintSegment) : nil
+            let numKey: (Int32, UInt32)? = n < numerics.count ? (numerics[n].zIndex, numerics[n].paintSegment) : nil
+
+            let pickItem: Bool = if let itemKey {
+                (runKey == nil || itemKey <= runKey!) && (numKey == nil || itemKey <= numKey!)
+            } else { false }
+
+            if pickItem, let key = itemKey {
+                passLines(before: key)
                 if items[i].isMorph {
                     close()
                     bands.append(DrawBand(shapes: 0..<0, images: 0..<0, sparks: 0..<0, runs: 0..<0, morph: morphIndex))
@@ -510,10 +547,15 @@ final class FrameBuffers {
                 default: counts.shapes += 1
                 }
                 i += 1
-            } else {
-                passLines(before: (runs[j].zIndex, runs[j].paintSegment))
+            } else if let key = runKey, numKey == nil || key <= numKey! {
+                passLines(before: key)
+                if 3 < stage { close() }
                 stage = 3
                 counts.runs += 1
+            } else if let key = numKey {
+                passLines(before: key)
+                stage = 4
+                counts.numeric += 1
             }
         }
         close()
@@ -625,6 +667,195 @@ final class SparklinePipeline {
         guard end > start else { return 0 }
         encoder.setFragmentBuffer(values, offset: 0, index: 1)
         encoder.drawBatch(state, storage, from: start, count: end - start)
+        return 1
+    }
+}
+
+final class NumericGlyphPipeline {
+    private let quads = DynamicBuffer()
+    private struct PreparedSlot {
+        let streamID: UInt32
+        let source: GPUNumericStream?
+        let quadOffset: Int
+        let maxSlots: Int
+        var uploadedGeneration: UInt64?
+        var activeCount: Int = 0
+    }
+
+    private var prepared = [PreparedSlot]()
+    private var unitScratch = [UInt16]()
+    private var needsLayout = true
+    private(set) var uploadBytes = 0
+    private(set) var activeQuadCount = 0
+    var bufferBytes: Int { quads.storage?.length ?? 0 }
+
+    func invalidate() {
+        prepared.removeAll(keepingCapacity: true)
+        needsLayout = true
+    }
+
+    /// Rewrites changed numeric slots directly into the shared `GlyphQuad` buffer (0 CoreText, 0 layout).
+    func update(
+        _ slots: [NumericTextSlot],
+        tables: [PrewarmedFontTable],
+        streams: [UInt32: GPUNumericStream],
+        device: MTLDevice
+    ) throws {
+        uploadBytes = 0
+        guard !slots.isEmpty, slots.count == tables.count else {
+            prepared.removeAll(keepingCapacity: true)
+            activeQuadCount = 0
+            return
+        }
+        if needsLayout || prepared.count != slots.count
+            || prepared.indices.contains(where: { streams[prepared[$0].streamID] !== prepared[$0].source }) {
+            prepared.removeAll(keepingCapacity: true)
+            var totalQuads = 0
+            var maxSlotWidth = 0
+            for slot in slots {
+                let cap = max(1, slot.maxSlots)
+                prepared.append(PreparedSlot(
+                    streamID: slot.streamID,
+                    source: streams[slot.streamID],
+                    quadOffset: totalQuads,
+                    maxSlots: cap
+                ))
+                totalQuads += cap
+                maxSlotWidth = max(maxSlotWidth, cap)
+            }
+            if totalQuads > 0 {
+                let buffer = try quads.reserve(totalQuads * MemoryLayout<GlyphQuad>.stride, device: device)
+                let base = buffer.contents().bindMemory(to: GlyphQuad.self, capacity: totalQuads)
+                for idx in 0..<totalQuads { base[idx] = .empty }
+            }
+            if unitScratch.count < maxSlotWidth {
+                unitScratch = [UInt16](repeating: 0, count: maxSlotWidth)
+            }
+            needsLayout = false
+        }
+        guard let buffer = quads.storage else {
+            activeQuadCount = 0
+            return
+        }
+        let totalQuads = prepared.last.map { $0.quadOffset + $0.maxSlots } ?? 0
+        let base = buffer.contents().bindMemory(to: GlyphQuad.self, capacity: totalQuads)
+        var totalActive = 0
+        for i in prepared.indices {
+            let entry = prepared[i]
+            guard let source = entry.source else {
+                if entry.activeCount > 0 {
+                    for k in 0..<entry.maxSlots { base[entry.quadOffset + k] = .empty }
+                    prepared[i].activeCount = 0
+                    prepared[i].uploadedGeneration = nil
+                }
+                continue
+            }
+            let updated: (count: Int, colorOverride: ColorRGBA?, generation: UInt64)? =
+                unitScratch.withUnsafeMutableBufferPointer { scratch in
+                    let slice = UnsafeMutableBufferPointer(start: scratch.baseAddress, count: entry.maxSlots)
+                    return source.copyUnits(into: slice, unlessGeneration: entry.uploadedGeneration)
+                }
+            guard let update = updated else {
+                totalActive += entry.activeCount
+                continue
+            }
+            let slot = slots[i]
+            let table = tables[i]
+            let emitted = writeQuads(
+                slot: slot,
+                table: table,
+                count: update.count,
+                colorOverride: update.colorOverride,
+                into: base + entry.quadOffset,
+                capacity: entry.maxSlots
+            )
+            prepared[i].uploadedGeneration = update.generation
+            prepared[i].activeCount = emitted
+            uploadBytes += entry.maxSlots * MemoryLayout<GlyphQuad>.stride
+            totalActive += emitted
+        }
+        activeQuadCount = totalActive
+    }
+
+    private func writeQuads(
+        slot: NumericTextSlot,
+        table: PrewarmedFontTable,
+        count: Int,
+        colorOverride: ColorRGBA?,
+        into dst: UnsafeMutablePointer<GlyphQuad>,
+        capacity: Int
+    ) -> Int {
+        let cellAdvance = slot.slotAdvance > 0 ? slot.slotAdvance : table.cellAdvance
+        let scale = table.scale
+        let scaleDouble = Double(scale)
+        var totalWidth: Float = 0
+        for j in 0..<count {
+            let cu = unitScratch[j]
+            if let g = table.glyphs[cu] {
+                totalWidth += max(cellAdvance, g.advance)
+            } else {
+                totalWidth += cellAdvance
+            }
+        }
+        let slack = slot.frame.width - totalWidth
+        let startX: Float = switch slot.alignment {
+        case .leading: slot.frame.x
+        case .center: slot.frame.x + slack * 0.5
+        case .trailing: slot.frame.x + slack
+        }
+        let baseline = Double(slot.frame.midY + table.baselineFromMidY)
+        let resolvedColor = (colorOverride ?? slot.color).opacity(slot.opacity).simd
+        let clip = slot.clipRect.vector
+        let scrollGroup = min(slot.scrollGroup, 0xFFFF)
+        var cursorX = startX
+        var emitted = 0
+        for j in 0..<count {
+            let cu = unitScratch[j]
+            guard let g = table.glyphs[cu] else {
+                cursorX += cellAdvance
+                continue
+            }
+            let step = max(cellAdvance, g.advance)
+            let glyphX = cursorX + (step - g.advance) * 0.5
+            cursorX += step
+            guard g.offset.z > 0, emitted < capacity else { continue }
+            let px = Float((Double(glyphX) * scaleDouble).rounded())
+            let py = Float((baseline * scaleDouble).rounded())
+            let frame = (g.offset + SIMD4(px, py, 0, 0)) / scale
+            let crop = Rect2D(x: frame.x, y: frame.y, width: frame.z, height: frame.w)
+                .intersected(with: slot.frame).vector
+            guard crop.z > 0, crop.w > 0 else { continue }
+            let ratio = SIMD4(g.uv.z, g.uv.w, g.uv.z, g.uv.w) / SIMD4(frame.z, frame.w, frame.z, frame.w)
+            let uv = g.uv + (crop - frame) * ratio
+            let color = g.intrinsicColor ? SIMD4(1, 1, 1, resolvedColor.w) : resolvedColor
+            dst[emitted] = GlyphQuad(
+                frame: crop,
+                clip: clip,
+                color: color,
+                uv: uv,
+                scrollGroup: scrollGroup,
+                intrinsicColor: g.intrinsicColor ? 1 : 0
+            )
+            emitted += 1
+        }
+        for k in emitted..<capacity {
+            dst[k] = .empty
+        }
+        return emitted
+    }
+
+    /// Draws the numeric slots in `range` with one instanced `shaders.text` draw call.
+    func draw(_ range: Range<Int>, encoder: MTLRenderCommandEncoder,
+              state: MTLRenderPipelineState, texture: MTLTexture?) -> Int {
+        guard !range.isEmpty, range.upperBound <= prepared.count,
+              let storage = quads.storage, let texture else { return 0 }
+        let start = prepared[range.lowerBound].quadOffset
+        let last = prepared[range.upperBound - 1]
+        let end = last.quadOffset + last.maxSlots
+        guard end > start else { return 0 }
+        encoder.setFragmentTexture(texture, index: 0)
+        encoder.drawBatch(state, storage, from: start, count: end - start,
+                          stride: MemoryLayout<GlyphQuad>.stride)
         return 1
     }
 }

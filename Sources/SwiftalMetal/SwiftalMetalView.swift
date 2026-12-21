@@ -103,6 +103,7 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     public nonisolated func setScrollOffsetY(_ offset: Float) { renderer.setScrollOffsetY(offset) }
     public nonisolated func setFocus(id: String?) { renderer.setFocus(id: id) }
     public nonisolated func registerStream(_ stream: GPURingStream) { renderer.registerStream(stream) }
+    public nonisolated func registerNumericStream(_ stream: GPUNumericStream) { renderer.registerNumericStream(stream) }
     public nonisolated func setScrollOffset(_ offset: Point2D, forRegion id: String) {
         renderer.setScrollOffset(offset, forRegion: id)
     }

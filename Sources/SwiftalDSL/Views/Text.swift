@@ -42,3 +42,44 @@ extension Text: ResolvableView {
         ))
     }
 }
+
+/// Fixed-width numeric text bound to a `GPUNumericStream`.
+///
+/// Layout measures a fixed box once (`maxSlots * cellAdvance` by font line height) so live value updates
+/// through `stream.set(...)` swap pre-warmed glyph quads in place with zero layout passes and zero CoreText shaping.
+public struct NumericText: SwiftalView {
+    public typealias Body = Never
+    public let stream: GPUNumericStream
+    public let maxSlots: Int
+    public let slotAdvance: Float
+    public let charset: String
+
+    public init(
+        _ stream: GPUNumericStream,
+        maxSlots: Int? = nil,
+        slotAdvance: Float = 0,
+        charset: String = GPUNumericStream.telemetryCharset
+    ) {
+        self.stream = stream
+        self.maxSlots = max(1, maxSlots ?? stream.maxSlots)
+        self.slotAdvance = max(0, slotAdvance)
+        self.charset = charset
+    }
+}
+
+extension NumericText: ResolvableView {
+    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+        var font = context.font
+        if let tracking = context.tracking { font.tracking = tracking }
+        nodes.append(NumericTextNode(
+            id: context.nodeID(.numericText),
+            stream: stream,
+            maxSlots: maxSlots,
+            slotAdvance: slotAdvance,
+            charset: charset,
+            font: font,
+            color: context.foreground,
+            alignment: context.textAlignment
+        ))
+    }
+}

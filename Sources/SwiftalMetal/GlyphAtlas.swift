@@ -7,6 +7,34 @@ struct GlyphQuad {
     var frame, clip, color, uv: SIMD4<Float>
     var scrollGroup: UInt32
     var intrinsicColor: UInt32 = 0
+
+    static let empty = GlyphQuad(frame: .zero, clip: .zero, color: .zero, uv: .zero, scrollGroup: 0, intrinsicColor: 0)
+}
+
+struct PrewarmedGlyph: Sendable {
+    let offset, uv: SIMD4<Float>
+    let advance: Float
+    let intrinsicColor: Bool
+}
+
+struct NumericFontKey: Hashable, Sendable {
+    let font: FontSpec
+    let charset: String
+}
+
+/// Immutable O(1) lookup table for pre-warmed numeric slot glyphs on a published `GlyphPage`.
+final class PrewarmedFontTable: @unchecked Sendable {
+    let scale: Float
+    let cellAdvance: Float
+    let baselineFromMidY: Float
+    let glyphs: [UInt16: PrewarmedGlyph]
+
+    init(scale: Float, cellAdvance: Float, baselineFromMidY: Float, glyphs: [UInt16: PrewarmedGlyph]) {
+        self.scale = scale
+        self.cellAdvance = cellAdvance
+        self.baselineFromMidY = baselineFromMidY
+        self.glyphs = glyphs
+    }
 }
 
 /// Never mutated after publication. Flight slots keep only weak references.
@@ -72,6 +100,9 @@ final class GlyphAtlas {
     private var quads = [GlyphQuad]()
     private var runEnds = [Int]()
     private var lastRuns = [TextRun]()
+    private var prewarmed = [NumericFontKey: PrewarmedFontTable]()
+    private var lastNumericKeys = [NumericFontKey]()
+    private var lastNumericTables = [PrewarmedFontTable]()
     private(set) var batchReuseCount: UInt64 = 0
     private(set) var shapedHitCount: UInt64 = 0
     private(set) var shapeMissCount: UInt64 = 0
@@ -81,7 +112,10 @@ final class GlyphAtlas {
         page = nil
         texture = nil
         entries.removeAll(keepingCapacity: true)
+        prewarmed.removeAll(keepingCapacity: true)
         lastRuns.removeAll(keepingCapacity: true)
+        lastNumericKeys.removeAll(keepingCapacity: true)
+        lastNumericTables.removeAll(keepingCapacity: true)
         x = 0
         y = 0
         shelf = 0
@@ -110,14 +144,18 @@ final class GlyphAtlas {
     }
 
     /// `runEnds[i]` is the number of quads emitted for `runs[0...i]`, used to draw text in z bands.
-    func prepare(_ runs: [TextRun], scale: Float, device: MTLDevice)
-        throws -> (quads: [GlyphQuad], runEnds: [Int], changed: Bool) {
-        if texture != nil, self.scale == CGFloat(scale), runs == lastRuns {
+    func prepare(_ runs: [TextRun], numericSlots: [NumericTextSlot] = [], scale: Float, device: MTLDevice)
+        throws -> (quads: [GlyphQuad], runEnds: [Int], numericTables: [PrewarmedFontTable], changed: Bool) {
+        let numericKeys = numericSlots.map { NumericFontKey(font: $0.font, charset: $0.charset) }
+        if texture != nil, page != nil, self.scale == CGFloat(scale),
+           runs == lastRuns, numericKeys == lastNumericKeys {
             batchReuseCount &+= 1
-            return (quads, runEnds, false)
+            return (quads, runEnds, lastNumericTables, false)
         }
         // Invalidate lastRuns before mutating quads so a mid-batch allocation error never leaves a stale hit.
         lastRuns.removeAll(keepingCapacity: true)
+        lastNumericKeys.removeAll(keepingCapacity: true)
+        lastNumericTables.removeAll(keepingCapacity: true)
         if self.scale != CGFloat(scale) {
             clear()
             self.scale = CGFloat(scale)
@@ -126,14 +164,21 @@ final class GlyphAtlas {
         while true {
             quads.removeAll(keepingCapacity: true)
             runEnds.removeAll(keepingCapacity: true)
+            var tables = [PrewarmedFontTable]()
+            tables.reserveCapacity(numericKeys.count)
             do {
                 for run in runs {
                     try append(run, device: device)
                     runEnds.append(quads.count)
                 }
+                for key in numericKeys {
+                    tables.append(try prewarm(key, scale: scale, device: device))
+                }
                 if page == nil { page = GlyphPage(try writableTexture(device: device), scale: scale) }
                 lastRuns = runs
-                return (quads, runEnds, true)
+                lastNumericKeys = numericKeys
+                lastNumericTables = tables
+                return (quads, runEnds, tables, true)
             } catch Packing.needsColor {
                 // Repack once on the first color glyph. Plain-text pages stay single-channel.
                 clear()
@@ -150,6 +195,49 @@ final class GlyphAtlas {
                 retryEmpty = false
             }
         }
+    }
+
+    private func prewarm(_ key: NumericFontKey, scale: Float, device: MTLDevice) throws -> PrewarmedFontTable {
+        if let hit = prewarmed[key] { return hit }
+        let baseFont = CoreTextMeasurer.resolveFont(key.font).font
+        let metrics = CoreTextMeasurer.fixedCellMetrics(for: key.font)
+        var table = [UInt16: PrewarmedGlyph]()
+        var seen = Set<UInt16>()
+        for codeUnit in key.charset.utf16 {
+            guard seen.insert(codeUnit).inserted else { continue }
+            var cu = codeUnit
+            var glyph: CGGlyph = 0
+            var actualFont = baseFont
+            if !CTFontGetGlyphsForCharacters(baseFont, &cu, &glyph, 1) || glyph == 0 {
+                let single = String(utf16CodeUnits: &cu, count: 1) as CFString
+                let fallback = CTFontCreateForString(baseFont, single, CFRange(location: 0, length: 1))
+                var fallbackGlyph: CGGlyph = 0
+                if CTFontGetGlyphsForCharacters(fallback, &cu, &fallbackGlyph, 1), fallbackGlyph != 0 {
+                    actualFont = fallback
+                    glyph = fallbackGlyph
+                }
+            }
+            guard glyph != 0 else { continue }
+            let intrinsic = CTFontGetSymbolicTraits(actualFont).contains(.traitColorGlyphs)
+            if intrinsic && !usesRGBA { throw Packing.needsColor }
+            var advance = CGSize.zero
+            CTFontGetAdvancesForGlyphs(actualFont, .horizontal, &glyph, &advance, 1)
+            let entry = try rasterize(Key(font: actualFont, glyph: glyph), device: device)
+            table[codeUnit] = PrewarmedGlyph(
+                offset: entry.offset,
+                uv: entry.uv,
+                advance: max(0, Float(advance.width) + key.font.tracking),
+                intrinsicColor: intrinsic
+            )
+        }
+        let result = PrewarmedFontTable(
+            scale: scale,
+            cellAdvance: metrics.advance,
+            baselineFromMidY: metrics.baselineFromMidY,
+            glyphs: table
+        )
+        prewarmed[key] = result
+        return result
     }
 
     private func shapedLines(for run: TextRun) -> [ShapedLine] {

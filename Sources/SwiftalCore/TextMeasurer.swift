@@ -160,6 +160,49 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
     private static let fontCache = OSAllocatedUnfairLock(initialState: [FontCacheKey: CachedFont]())
     private static let maxFontEntries = 512
 
+    public struct FixedCellMetrics: Equatable, Sendable {
+        public let advance: Float
+        public let lineHeight: Float
+        public let baselineFromMidY: Float
+
+        public init(advance: Float, lineHeight: Float, baselineFromMidY: Float) {
+            self.advance = advance
+            self.lineHeight = lineHeight
+            self.baselineFromMidY = baselineFromMidY
+        }
+    }
+
+    private static let cellMetricsCache = OSAllocatedUnfairLock(initialState: [FontSpec: FixedCellMetrics]())
+
+    /// Cached fixed tabular digit cell advance and single-line vertical metrics for `spec`.
+    public static func fixedCellMetrics(for spec: FontSpec) -> FixedCellMetrics {
+        if let hit = cellMetricsCache.withLock({ $0[spec] }) { return hit }
+        let resolved = resolveFont(spec)
+        let font = resolved.font
+        let digits: [UniChar] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39]
+        var glyphs = [CGGlyph](repeating: 0, count: digits.count)
+        CTFontGetGlyphsForCharacters(font, digits, &glyphs, digits.count)
+        var advances = [CGSize](repeating: .zero, count: digits.count)
+        CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, digits.count)
+        let maxDigitAdvance = advances.reduce(CGFloat(0)) { max($0, $1.width) }
+        let fallbackAdvance = maxDigitAdvance > 0 ? maxDigitAdvance : CGFloat(max(6, spec.size)) * 0.6
+        let cellAdvance = Float(fallbackAdvance) + spec.tracking
+        let ascent = CTFontGetAscent(font)
+        let descent = CTFontGetDescent(font)
+        let leading = CTFontGetLeading(font)
+        let lineHeight = Float(ceil(max(ascent + descent + leading, CGFloat(max(6, spec.size) * 1.2))))
+        let baselineFromMidY = Float((ascent - descent) * 0.5)
+        let metrics = FixedCellMetrics(advance: max(1, cellAdvance), lineHeight: lineHeight,
+                                       baselineFromMidY: baselineFromMidY)
+        if resolved.cacheable {
+            cellMetricsCache.withLock { store in
+                if store.count >= maxFontEntries { store.removeAll(keepingCapacity: true) }
+                store[spec] = metrics
+            }
+        }
+        return metrics
+    }
+
     public static func makeCTFont(_ spec: FontSpec) -> CTFont {
         resolveFont(spec).font
     }

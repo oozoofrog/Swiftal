@@ -84,7 +84,7 @@ enum Identity {
 enum NodeTag: UInt64 {
     case scroll = 0x5343
     case vstack = 0x5653, hstack = 0x4853, zstack = 0x5A53, spacer = 0x5350
-    case text = 0x5458, shape = 0x5348, line = 0x4C4E, canvas = 0x4356
+    case text = 0x5458, numericText = 0x4E54, shape = 0x5348, line = 0x4C4E, canvas = 0x4356
     case padding = 0x5044, frame = 0x4652, decoration = 0x4443, decorationContent = 0x4443_0001
     case backgroundShape = 0x4253, overlayShape = 0x4F53
     case clip = 0x434C, opacity = 0x4F50, zIndex = 0x5A49, chamfer = 0x4348

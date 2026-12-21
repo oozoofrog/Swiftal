@@ -228,6 +228,56 @@ public struct TextRun: Equatable, Sendable {
     }
 }
 
+public struct NumericTextSlot: Equatable, Sendable {
+    public var scrollGroup: UInt32
+    /// See `RenderPrimitive.paintSegment`.
+    package var paintSegment: UInt32 = 0
+    public var frame: Rect2D
+    public var font: FontSpec
+    public var color: ColorRGBA
+    public var alignment: TextAlignment
+    public var opacity: Float
+    public var clipRect: Rect2D
+    public var zIndex: Int32
+    public var nodeID: UInt64
+    public var streamID: UInt32
+    public var maxSlots: Int
+    /// Fixed slot advance in points. `0` uses the font's widest tabular digit advance.
+    public var slotAdvance: Float
+    /// Characters pre-warmed into the glyph atlas at scene preparation time.
+    public var charset: String
+
+    public init(
+        streamID: UInt32,
+        frame: Rect2D,
+        font: FontSpec = .readout,
+        color: ColorRGBA = .text,
+        alignment: TextAlignment = .trailing,
+        opacity: Float = 1,
+        clipRect: Rect2D = .infinite,
+        zIndex: Int32 = 0,
+        nodeID: UInt64 = 0,
+        scrollGroup: UInt32 = 0,
+        maxSlots: Int = 8,
+        slotAdvance: Float = 0,
+        charset: String = GPUNumericStream.telemetryCharset
+    ) {
+        self.scrollGroup = scrollGroup
+        self.frame = frame
+        self.font = font
+        self.color = color
+        self.alignment = alignment
+        self.opacity = opacity
+        self.clipRect = clipRect
+        self.zIndex = zIndex
+        self.nodeID = nodeID
+        self.streamID = streamID
+        self.maxSlots = max(1, maxSlots)
+        self.slotAdvance = max(0, slotAdvance)
+        self.charset = charset
+    }
+}
+
 public struct HitRegion: Equatable, Sendable {
     public var nodeID: UInt64
     public var frame: Rect2D
@@ -439,6 +489,7 @@ public struct RenderScene: Equatable, Sendable {
     package var particleMorphs: [ParticleMorph] = []
     public var primitives: [RenderPrimitive]
     public var textRuns: [TextRun]
+    public var numericTextSlots: [NumericTextSlot]
     public var hitRegions: [HitRegion]
     public var revision: UInt64
     public var layoutDurationUs: Double
@@ -474,9 +525,11 @@ public struct RenderScene: Equatable, Sendable {
         viewports3D: [Viewport3DInfo] = [],
         spatialLayers: [SpatialLayerInfo] = [],
         meshes3D: [Mesh3DInstance] = [],
-        particleAttraction: ParticleAttraction? = nil
+        particleAttraction: ParticleAttraction? = nil,
+        numericTextSlots: [NumericTextSlot] = []
     ) {
         self.particleAttraction = particleAttraction
+        self.numericTextSlots = numericTextSlots
         self.viewports3D = viewports3D
         self.spatialLayers = spatialLayers
         self.meshes3D = meshes3D
@@ -520,6 +573,7 @@ public protocol SwiftalSceneConsumer: AnyObject, Sendable {
     func setFocus(id: String?)
     func submit(scene: RenderScene)
     func registerStream(_ stream: GPURingStream)
+    func registerNumericStream(_ stream: GPUNumericStream)
     /// Scroll offset of the region with `ScrollRegionInfo.id == id` (zero layout passes).
     func setScrollOffset(_ offset: Point2D, forRegion id: String)
     /// Pan / zoom of the transform group with `TransformRegionInfo.id == id` (zero layout passes).
@@ -644,6 +698,7 @@ public struct CRTScreenEffect: Hashable, Sendable {
 }
 
 extension SwiftalSceneConsumer {
+    public func registerNumericStream(_ stream: GPUNumericStream) {}
     public func playScrollTransition(_ transition: ScrollTransition) { setScrollOffsetY(transition.to) }
     public func setScrollOffsetY(_ offset: Float) {}
     public func setFocus(id: String?) {}

@@ -166,6 +166,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
 
         var generation: UInt64 = 0
         var subscriptions = [UInt32: UUID]()
+        var numericSubscriptions = [UInt32: UUID]()
         var scene: RenderScene?
         var screenEffect = CRTScreenEffect.off
         var envelope = CRTEnvelope.identity
@@ -173,6 +174,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         var animatedPrimitiveCount = 0
         var tracksGlass = false
         var streams = [UInt32: GPURingStream]()
+        var numericStreams = [UInt32: GPUNumericStream]()
         var wake: (@Sendable () -> Void)?
         var scheduled = false
         var textureToken: UUID?
@@ -444,6 +446,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     deinit {
         let textureToken = input.withLock { state in
             for (id, token) in state.subscriptions { state.streams[id]?.removeObserver(token) }
+            for (id, token) in state.numericSubscriptions { state.numericStreams[id]?.removeObserver(token) }
             return state.textureToken
         }
         if let textureToken { context.textures.removeObserver(textureToken) }
@@ -669,6 +672,27 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
         }?()
     }
 
+    public func registerNumericStream(_ stream: GPUNumericStream) {
+        input.withLock { state in
+            if state.numericSubscriptions[stream.id] == nil {
+                state.numericStreams[stream.id] = stream
+                state.numericSubscriptions[stream.id] = stream.addObserver { [weak self] _, _ in
+                    self?.input.withLock { $0.wake }?()
+                }
+            }
+            return state.wake
+        }?()
+    }
+
+    public func unregisterNumericStream(_ stream: GPUNumericStream) {
+        input.withLock { state in
+            if let token = state.numericSubscriptions.removeValue(forKey: stream.id) {
+                state.numericStreams.removeValue(forKey: stream.id)?.removeObserver(token)
+            }
+            return state.wake
+        }?()
+    }
+
     // Restrict background access to CAMetalLayer's thread-safe drawable acquisition.
     private struct Surface: @unchecked Sendable {
         private let layer: CAMetalLayer
@@ -712,7 +736,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                 return
             }
             do {
-                _ = try encode(scene, streams: snapshot.streams, target: drawable.texture,
+                _ = try encode(scene, streams: snapshot.streams, numericStreams: snapshot.numericStreams,
+                               target: drawable.texture,
                                drawable: drawable, serial: snapshot.serial, crtEnvelope: snapshot.envelope,
                                presentation: snapshot.presentation,
                                screenEffect: snapshot.screenEffect, animationClock: timestamp,
@@ -989,6 +1014,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
     }
 
     private func encode(_ scene: RenderScene, streams: [UInt32: GPURingStream],
+                        numericStreams: [UInt32: GPUNumericStream] = [:],
                         target: MTLTexture, drawable: CAMetalDrawable? = nil,
                         serial: UInt64? = nil, crtEnvelope: CRTEnvelope = .identity,
                         presentation: Presentation = Presentation(),
@@ -1321,9 +1347,13 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             if !frame.sparkSlots.isEmpty {
                 try frame.spark.update(frame.sparkSlots, streams: streams, device: device)
             }
+            if !frame.numericSlots.isEmpty {
+                try frame.numeric.update(frame.numericSlots, tables: frame.numericTables,
+                                         streams: numericStreams, device: device)
+            }
             let textures = frame.imageCount > 0
                 ? context.textures.textures(for: Set(frame.imageTextures)) : [:]
-            stats.glyphCount = frame.glyphCount
+            stats.glyphCount = frame.glyphCount + frame.numeric.activeQuadCount
             // Z bands: each band paints shapes, images, sparklines, then glyphs. One band = v0.6 draw calls.
             for (b, band) in frame.bands.enumerated() {
                 if !meshes.isEmpty, b < frame.linesBefore.count { try drawOrderedMeshes(upTo: frame.linesBefore[b]) }
@@ -1395,6 +1425,11 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                     encoder.drawBatch(spatial?.text ?? shaders.text, glyphs, from: glyphRange.lowerBound, count: glyphRange.count,
                                       stride: MemoryLayout<GlyphQuad>.stride)
                     stats.drawCallCount += 1
+                }
+                if !band.numeric.isEmpty {
+                    stats.drawCallCount += frame.numeric.draw(band.numeric, encoder: encoder,
+                                                              state: spatial?.text ?? shaders.text,
+                                                              texture: page?.texture)
                 }
             }
             if !meshes.isEmpty { try drawOrderedMeshes(upTo: frame.lineOrder.count) }
@@ -1495,7 +1530,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             #endif
             command.present(drawable)
         }
-        let uploaded = frame.sparkSlots.isEmpty ? 0 : frame.spark.uploadBytes
+        let uploaded = (frame.sparkSlots.isEmpty ? 0 : frame.spark.uploadBytes)
+            + (frame.numericSlots.isEmpty ? 0 : frame.numeric.uploadBytes)
         if tapped != nil || rebuilt || needsSlot || intermediate !== hadIntermediate || frame.backdrop !== hadBackdrop || frame.depth !== hadDepth || uploaded > 0
             || frame.layers.storage != nil {
             publishResources()
@@ -1606,6 +1642,7 @@ extension MetalBackgroundRenderer {
     }
 
     public func renderOffscreen(scene: RenderScene, streams: [GPURingStream] = [],
+                                numericStreams: [GPUNumericStream] = [],
                                 crtEnvelope: CRTEnvelope = .identity,
                                 screenEffect: CRTScreenEffect = .off,
                                 envelope: CRTEnvelope? = nil,
@@ -1623,8 +1660,9 @@ extension MetalBackgroundRenderer {
                                 debugDepthViewports: Set<String> = [],
                                 glassPointer: Point2D? = nil, glassPressed: Bool = false) throws -> CGImage {
         try offscreen { [self] in
-            var sources = input.withLock { $0.streams }
+            var (sources, numericSources) = input.withLock { ($0.streams, $0.numericStreams) }
             for stream in streams { sources[stream.id] = stream }
+            for stream in numericStreams { numericSources[stream.id] = stream }
             let texture = try target(scene)
             let limit = scene.scrollOverflow
             let scroll = scrollTransition?.clamped(to: limit)
@@ -1646,7 +1684,8 @@ extension MetalBackgroundRenderer {
                     presentation.offset = clamped.y
                 }
             }
-            _ = try encode(scene, streams: sources, target: texture, crtEnvelope: envelope ?? crtEnvelope,
+            _ = try encode(scene, streams: sources, numericStreams: numericSources,
+                           target: texture, crtEnvelope: envelope ?? crtEnvelope,
                            presentation: presentation,
                            screenEffect: screenEffect, animationClock: animationClock,
                            animatedCount: scene.animatedPrimitiveCount).finish()
@@ -1672,7 +1711,8 @@ extension MetalBackgroundRenderer {
         try offscreen { [self] in
             let snapshot = input.withLock { $0 }
             guard let scene = snapshot.scene else { throw MetalRenderError.noScene }
-            return try encode(scene, streams: snapshot.streams, target: target(scene),
+            return try encode(scene, streams: snapshot.streams, numericStreams: snapshot.numericStreams,
+                              target: target(scene),
                               serial: snapshot.serial, crtEnvelope: snapshot.envelope,
                                presentation: snapshot.presentation,
                               screenEffect: screenEffect ?? snapshot.screenEffect,
@@ -1687,7 +1727,7 @@ extension MetalBackgroundRenderer {
                                    animated: Bool = false) throws -> OffscreenBenchmark {
         guard iterations > 0 else { throw MetalRenderError.invalidIterations }
         return try offscreen { [self] in
-            let sources = input.withLock { $0.streams }
+            let (sources, numericSources) = input.withLock { ($0.streams, $0.numericStreams) }
             let targets = try (0..<3).map { _ in try target(scene) }
             // Zero is reserved for benchmarks. Never overwrite a live submission's serial.
             let serial: UInt64? = reuseScene ? 0 : nil
@@ -1698,7 +1738,8 @@ extension MetalBackgroundRenderer {
             let animatedCount = scene.animatedPrimitiveCount
             var pending = [Pending]()
             for texture in targets {
-                pending.append(try encode(scene, streams: sources, target: texture, serial: serial,
+                pending.append(try encode(scene, streams: sources, numericStreams: numericSources,
+                                          target: texture, serial: serial,
                                           animatedCount: animatedCount))
             }
             for frame in pending { _ = try frame.finish() }
@@ -1708,7 +1749,8 @@ extension MetalBackgroundRenderer {
             for i in 0..<iterations {
                 if pending.count == 3 { results.append(try pending.removeFirst().finish()) }
                 let clock = animated ? Double(i + 1) / 60.0 : 0
-                pending.append(try encode(scene, streams: sources, target: targets[i % 3],
+                pending.append(try encode(scene, streams: sources, numericStreams: numericSources,
+                                          target: targets[i % 3],
                                           serial: serial, animationClock: clock, animatedCount: animatedCount))
             }
             for frame in pending { results.append(try frame.finish()) }

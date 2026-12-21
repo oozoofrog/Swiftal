@@ -31,7 +31,9 @@ public struct PrimitiveEmitter: Sendable {
     public let bounds: Rect2D
     public private(set) var primitives: [RenderPrimitive] = []
     public private(set) var textRuns: [TextRun] = []
+    public private(set) var numericTextSlots: [NumericTextSlot] = []
     public private(set) var streams: [GPURingStream] = []
+    public private(set) var numericStreams: [GPUNumericStream] = []
     private(set) var transformSpaces: [CanvasSpace] = []
     /// 1-based index into `transformSpaces` of the innermost open `transformed` scope (0 = none).
     private var localSpace: UInt32 = 0
@@ -72,6 +74,12 @@ public struct PrimitiveEmitter: Sendable {
         var run = run
         if localSpace > 0 { run.scrollGroup = localSpace }
         textRuns.append(run)
+    }
+
+    public mutating func emit(_ slot: NumericTextSlot) {
+        var slot = slot
+        if localSpace > 0 { slot.scrollGroup = localSpace }
+        numericTextSlots.append(slot)
     }
 
     /// Emits `body` inside a GPU transform group: `origin + (p - origin) * scale + offset`, with
@@ -236,6 +244,29 @@ public struct PrimitiveEmitter: Sendable {
     public mutating func text(_ string: String, frame: Rect2D, font: FontSpec = .body, color: ColorRGBA = .text,
                               alignment: TextAlignment = .leading) {
         emit(TextRun(text: string, frame: frame, font: font, color: color, alignment: alignment))
+    }
+
+    public mutating func numericText(
+        _ stream: GPUNumericStream,
+        frame: Rect2D,
+        font: FontSpec = .readout,
+        color: ColorRGBA = .text,
+        alignment: TextAlignment = .trailing,
+        maxSlots: Int? = nil,
+        slotAdvance: Float = 0,
+        charset: String = GPUNumericStream.telemetryCharset
+    ) {
+        numericStreams.append(stream)
+        emit(NumericTextSlot(
+            streamID: stream.id,
+            frame: frame,
+            font: font,
+            color: color,
+            alignment: alignment,
+            maxSlots: maxSlots ?? stream.maxSlots,
+            slotAdvance: slotAdvance,
+            charset: charset
+        ))
     }
 
     /// Evaluates `body` once during layout emission and attaches GPU-driven rotation

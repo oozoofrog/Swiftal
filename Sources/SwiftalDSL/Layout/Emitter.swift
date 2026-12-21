@@ -56,6 +56,7 @@ final class Emitter {
     var primitives: [RenderPrimitive] = []
     var particleMorphs: [ParticleMorph] = []
     var textRuns: [TextRun] = []
+    var numericTextSlots: [NumericTextSlot] = []
     var hitRegions: [HitRegion] = []
     var handlers: [UInt64: InteractionHandlers] = [:]
     var scrollRegions: [ScrollRegionInfo] = []
@@ -72,6 +73,8 @@ final class Emitter {
     var layer3D: String?
     private(set) var streams: [GPURingStream] = []
     private var streamIDs: Set<UInt32> = []
+    private(set) var numericStreams: [GPUNumericStream] = []
+    private var numericStreamIDs: Set<UInt32> = []
 
     /// Content clip in the coordinate space of `space` (reset to `.infinite` on entering a new space).
     var clip: Rect2D = .infinite
@@ -88,6 +91,12 @@ final class Emitter {
     func register(_ stream: GPURingStream) {
         if streamIDs.insert(stream.id).inserted {
             streams.append(stream)
+        }
+    }
+
+    func register(_ stream: GPUNumericStream) {
+        if numericStreamIDs.insert(stream.id).inserted {
+            numericStreams.append(stream)
         }
     }
 
@@ -149,29 +158,35 @@ final class Emitter {
         handlers[nodeID] = actions
     }
 
-    /// (primitive count, text count) at every `Surface3D` boundary, in emission order.
-    private var paintBreaks: [(primitives: Int, runs: Int)] = []
+    /// (primitive count, text count, numeric count) at every `Surface3D` boundary, in emission order.
+    private var paintBreaks: [(primitives: Int, runs: Int, numerics: Int)] = []
 
     /// Segment stamped on items emitted now (bumped by every `breakPaintSegment()`).
     var paintSegment: UInt32 { UInt32(paintBreaks.count) }
 
     /// Starts a new paint segment: items emitted after this call never band with text emitted before it.
     func breakPaintSegment() {
-        paintBreaks.append((primitives.count, textRuns.count))
+        paintBreaks.append((primitives.count, textRuns.count, numericTextSlots.count))
     }
 
     func finalizeZOrder() {
         for (k, mark) in paintBreaks.enumerated() {
             let segment = UInt32(k + 1)
-            let next = k + 1 < paintBreaks.count ? paintBreaks[k + 1] : (primitives.count, textRuns.count)
+            let next = k + 1 < paintBreaks.count
+                ? paintBreaks[k + 1]
+                : (primitives.count, textRuns.count, numericTextSlots.count)
             for i in mark.primitives..<next.primitives { primitives[i].paintSegment = segment }
             for i in mark.runs..<next.runs { textRuns[i].paintSegment = segment }
+            for i in mark.numerics..<next.numerics { numericTextSlots[i].paintSegment = segment }
         }
         guard needsZSort else { return }
         primitives = primitives.enumerated()
             .sorted { ($0.element.zIndex, $0.offset) < ($1.element.zIndex, $1.offset) }
             .map(\.element)
         textRuns = textRuns.enumerated()
+            .sorted { ($0.element.zIndex, $0.offset) < ($1.element.zIndex, $1.offset) }
+            .map(\.element)
+        numericTextSlots = numericTextSlots.enumerated()
             .sorted { ($0.element.zIndex, $0.offset) < ($1.element.zIndex, $1.offset) }
             .map(\.element)
     }

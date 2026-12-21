@@ -270,6 +270,63 @@ final class TextNode: LayoutNode {
     }
 }
 
+final class NumericTextNode: LayoutNode {
+    let stream: GPUNumericStream
+    let maxSlots: Int
+    let slotAdvance: Float
+    let charset: String
+    let font: FontSpec
+    let color: ColorRGBA
+    let alignment: TextAlignment
+
+    init(
+        id: UInt64,
+        stream: GPUNumericStream,
+        maxSlots: Int,
+        slotAdvance: Float,
+        charset: String,
+        font: FontSpec,
+        color: ColorRGBA,
+        alignment: TextAlignment
+    ) {
+        self.stream = stream
+        self.maxSlots = max(1, maxSlots)
+        self.slotAdvance = max(0, slotAdvance)
+        self.charset = charset
+        self.font = font
+        self.color = color
+        self.alignment = alignment
+        super.init(id: id)
+    }
+
+    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
+        let metrics = CoreTextMeasurer.fixedCellMetrics(for: font)
+        let advance = slotAdvance > 0 ? slotAdvance : metrics.advance
+        let idealWidth = (advance * Float(maxSlots)).rounded(.up)
+        let width = proposal.width.flatMap { $0.isFinite ? min($0, idealWidth) : nil } ?? idealWidth
+        return Size2D(width: max(0, width), height: metrics.lineHeight)
+    }
+
+    override func emit(_ emitter: Emitter) {
+        emitter.register(stream)
+        emitter.numericTextSlots.append(NumericTextSlot(
+            streamID: stream.id,
+            frame: frame,
+            font: font,
+            color: color,
+            alignment: alignment,
+            opacity: emitter.opacity,
+            clipRect: emitter.clip,
+            zIndex: emitter.zIndex,
+            nodeID: id,
+            scrollGroup: emitter.space,
+            maxSlots: maxSlots,
+            slotAdvance: slotAdvance,
+            charset: charset
+        ))
+    }
+}
+
 enum ShapeSizing {
     /// Fills the proposal on both axes (ideal size when unproposed).
     case fill(ideal: Size2D)
@@ -439,7 +496,16 @@ final class CanvasNode: LayoutNode {
             if run.zIndex != 0 { emitter.needsZSort = true }
             emitter.textRuns.append(run)
         }
+        for var slot in canvas.numericTextSlots {
+            (slot.scrollGroup, slot.clipRect) = resolve(slot.scrollGroup, clip: slot.clipRect)
+            slot.opacity *= emitter.opacity
+            slot.zIndex = slot.zIndex &+ emitter.zIndex
+            if slot.nodeID == 0 { slot.nodeID = id }
+            if slot.zIndex != 0 { emitter.needsZSort = true }
+            emitter.numericTextSlots.append(slot)
+        }
         for stream in canvas.streams { emitter.register(stream) }
+        for stream in canvas.numericStreams { emitter.register(stream) }
     }
 }
 

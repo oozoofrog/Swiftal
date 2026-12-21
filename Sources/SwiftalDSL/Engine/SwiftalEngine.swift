@@ -110,6 +110,7 @@ public final class SwiftalEngine: @unchecked Sendable {
         let scene: RenderScene
         let handlers: [UInt64: InteractionHandlers]
         let streams: [GPURingStream]
+        let numericStreams: [GPUNumericStream]
         let richEditors: [RichTextPlacement]
         let textInputs: [String: TextInputSpec]
     }
@@ -196,6 +197,7 @@ public final class SwiftalEngine: @unchecked Sendable {
     // Confined to `worker`.
     private var revision: UInt64 = 0
     private var registeredStreamIDs: Set<UInt32> = []
+    private var registeredNumericStreamIDs: Set<UInt32> = []
     private var subscriptions: [ObjectIdentifier: Subscription] = [:]
 
     public init<Root: SwiftalView>(
@@ -260,7 +262,10 @@ public final class SwiftalEngine: @unchecked Sendable {
     /// Replaces the consumer; streams are re-registered with it on the next pass.
     public func attach(consumer: (any SwiftalSceneConsumer)?) {
         shared.withLock { $0.consumer = consumer }
-        worker.async { [self] in registeredStreamIDs.removeAll() }
+        worker.async { [self] in
+            registeredStreamIDs.removeAll()
+            registeredNumericStreamIDs.removeAll()
+        }
         invalidate()
     }
 
@@ -441,6 +446,9 @@ public final class SwiftalEngine: @unchecked Sendable {
             for stream in output.streams where registeredStreamIDs.insert(stream.id).inserted {
                 consumer.registerStream(stream)
             }
+            for stream in output.numericStreams where registeredNumericStreamIDs.insert(stream.id).inserted {
+                consumer.registerNumericStream(stream)
+            }
             consumer.submit(scene: scene)
             if let focus = publish.focus { consumer.setFocus(id: focus) }
             if let transition = publish.transition { consumer.playScrollTransition(transition) }
@@ -514,10 +522,12 @@ public final class SwiftalEngine: @unchecked Sendable {
             viewports3D: emitter.viewports3D,
             spatialLayers: emitter.spatialLayers,
             meshes3D: emitter.meshes3D,
-            particleAttraction: emitter.particleAttraction
+            particleAttraction: emitter.particleAttraction,
+            numericTextSlots: emitter.numericTextSlots
         )
         scene.particleMorphs = emitter.particleMorphs
         return PassOutput(scene: scene, handlers: emitter.handlers, streams: emitter.streams,
+                          numericStreams: emitter.numericStreams,
                           richEditors: emitter.richEditors, textInputs: textInputs)
     }
 

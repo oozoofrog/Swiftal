@@ -259,5 +259,63 @@ struct LiveVideoCodecTests {
         #expect(videoCount.withLock { $0 } >= 1)
         #expect(settleCount.withLock { $0 } == 1)
     }
+
+    /// Opening the encoder session takes far longer than this settle delay.
+    @Test(.timeLimit(.minutes(1))) nonisolated func settleFollowsEveryAcceptedVideoFrame() async throws {
+        let (packets, writer) = AsyncStream<LiveMediaEnvelope.Packet?>.makeStream()
+        let pipeline = LiveVideoSenderPipeline(
+            settleDelay: 0.020,
+            onVideoFrame: { data, _ in writer.yield(LiveMediaEnvelope.unwrap(data)) },
+            onSettleFrame: { data in writer.yield(LiveMediaEnvelope.unwrap(data)) }
+        )
+        defer { pipeline.cancel() }
+        let frames = try (0..<3).map {
+            try makeTestPixelBuffer(width: 320, height: 240, r: 40, g: 160, b: 220, barX: 30 + $0 * 40)
+        }
+        var accepted = 0
+        for frame in frames where pipeline.submit(frame) { accepted += 1 }
+
+        var video = 0
+        for await packet in packets {
+            if case .video = packet { video += 1 }
+            if case .settle(generation: 3, _) = packet { break }
+        }
+        #expect(accepted >= 1)
+        #expect(video == accepted)
+    }
+
+    /// The settled image stays on screen whether its video frame arrives before or after it.
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    nonisolated func settledImageIsNeverReplacedByAnOlderFrame(videoFirst: Bool) async throws {
+        let frame = try makeTestPixelBuffer(width: 1280, height: 800, r: 40, g: 160, b: 220, barX: 300)
+        let encoder = LiveVideoEncoder()
+        let first = try await encoder.encodeAsync(frame.buffer, timestamp: 0, forceKeyframe: true)
+        let second = try await encoder.encodeAsync(frame.buffer, timestamp: 1.0 / 60)
+        let settle = LiveMediaEnvelope.wrapSettle(try #require(LiveFrame.encode(frame.buffer)), generation: 1)
+        let video = LiveMediaEnvelope.wrapVideo(first.data, generation: 1)
+
+        let (shown, writer) = AsyncStream<String>.makeStream()
+        let receiver = LiveMediaReceiver(
+            onPixelBuffer: { _, generation in writer.yield("video \(generation)") },
+            onImage: { _, _ in writer.yield("settle") },
+            onInvalidFrame: { writer.yield("invalid") }
+        )
+        defer { receiver.clear() }
+        var iterator = shown.makeAsyncIterator()
+        var order = [String]()
+        if videoFirst {
+            receiver.accept(video)
+            receiver.accept(settle)
+        } else {
+            receiver.accept(settle)
+            order.append(try #require(await iterator.next()))
+            receiver.accept(video)
+        }
+        while order.last != "settle" { order.append(try #require(await iterator.next())) }
+        // The next frame marks the end. Nothing may appear between it and the settled image.
+        receiver.accept(LiveMediaEnvelope.wrapVideo(second.data, generation: 2))
+        order.append(try #require(await iterator.next()))
+        #expect(order == (videoFirst ? ["video 1", "settle", "video 2"] : ["settle", "video 2"]))
+    }
 }
 #endif

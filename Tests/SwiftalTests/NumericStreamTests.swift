@@ -65,12 +65,13 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
 }
 
 @Test func numericTextZeroLayoutZeroShapingZeroRasterSteadyState() throws {
-    guard MTLCreateSystemDefaultDevice() != nil else { return }
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
     let cpu = GPUNumericStream(initial: "12.4%", maxSlots: 6)
     let mem = GPUNumericStream(initial: "64.0%", maxSlots: 6)
     let temp = GPUNumericStream(initial: "54°C", maxSlots: 5)
 
-    let renderer = try MetalBackgroundRenderer()
+    // A new glyph from any renderer on the shared context replaces the glyph page and rebuilds every slot.
+    let renderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: device))
     let viewport = Size2D(width: 320, height: 120)
     let engine = SwiftalEngine(
         consumer: renderer,
@@ -241,7 +242,7 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
 }
 
 @Test func numericStreamVsTextLayoutBenchmark() async throws {
-    guard MTLCreateSystemDefaultDevice() != nil else { return }
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
     let fieldCount = 12
     let iterations = 120
     let viewport = Size2D(width: 360, height: 280)
@@ -282,7 +283,7 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
 
     // Path B: GPUNumericStream + NumericText (0 layout, 0 CoreText shaping, in-place quad swap).
     let streams = (0..<fieldCount).map { GPUNumericStream(initial: String(format: "%4.1f%%", Double($0)), maxSlots: 6) }
-    let streamRenderer = try MetalBackgroundRenderer()
+    let streamRenderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: device))
     let streamEngine = SwiftalEngine(consumer: streamRenderer, viewport: viewport, scale: 2, clearColor: .ground) {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(0..<streams.count) { idx in

@@ -234,7 +234,9 @@ struct PanelTests {
     }
 
     @Test func scrollCost() throws {
-        let renderer = try MetalBackgroundRenderer()
+        // Text drawn by a parallel test on the shared context would rebuild this renderer's slots.
+        let renderer = try MetalBackgroundRenderer(
+            context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
         let engine = SwiftalEngine(root: BodyRows(count: 50), consumer: renderer,
                                    viewport: Size2D(width: 820, height: 540), scale: 2)
         _ = engine.buildSceneSync()

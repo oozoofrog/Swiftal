@@ -797,6 +797,8 @@ package final class LiveVideoSenderPipeline: @unchecked Sendable {
         var generation: UInt64 = 0
         var lastSurface: SendablePixelBuffer?
         var settleItem: DispatchWorkItem?
+        /// Generation whose settle came due while encodes were still in flight.
+        var waitingSettle: UInt64?
         var cancelled = false
     }
 
@@ -892,10 +894,8 @@ package final class LiveVideoSenderPipeline: @unchecked Sendable {
                 forceKeyframe: isKeyframe
             ) { [weak self] result in
                 guard let self else { return }
-                let active = self.state.withLock { st -> Bool in
-                    st.inFlight = max(0, st.inFlight - 1)
-                    return !st.cancelled
-                }
+                defer { self.finishEncode() }
+                let active = self.state.withLock { !$0.cancelled }
                 guard active, case .success(let encoded) = result else { return }
                 let wrapped = LiveMediaEnvelope.wrapVideo(encoded.data, generation: gen)
                 self.onVideoFrame(wrapped, encoded.isKeyframe)
@@ -904,9 +904,28 @@ package final class LiveVideoSenderPipeline: @unchecked Sendable {
         return true
     }
 
+    /// Frees the encoder slot only after the frame was handed over, so an idle encoder means that
+    /// every accepted video frame has left.
+    private func finishEncode() {
+        let due = state.withLock { st -> UInt64? in
+            st.inFlight = max(0, st.inFlight - 1)
+            guard st.inFlight == 0 else { return nil }
+            defer { st.waitingSettle = nil }
+            return st.waitingSettle
+        }
+        guard let due else { return }
+        Task.detached(priority: .utility) { [weak self] in self?.fireSettle(forGeneration: due) }
+    }
+
+    /// The settle frame must follow every video frame accepted before it. Opening an encoder session can
+    /// take longer than `settleDelay`, and an older frame that arrives last would stay on the viewer.
     private func fireSettle(forGeneration targetGen: UInt64) {
         let surface = state.withLock { st -> SendablePixelBuffer? in
             guard !st.cancelled, st.generation == targetGen else { return nil }
+            guard st.inFlight == 0 else {
+                st.waitingSettle = targetGen
+                return nil
+            }
             return st.lastSurface
         }
         guard let surface, let lzfse = LiveFrame.encode(surface.buffer) else { return }
@@ -937,8 +956,9 @@ package final class LiveVideoSenderPipeline: @unchecked Sendable {
 
 /// Shared receiver pipeline for macOS `LiveSurface` and iOS `UIKitLiveSurface`.
 /// Decodes hardware HEVC frames on a `.userInteractive` serial queue and lossless
-/// settle / legacy LZFSE frames on a utility queue, rejecting stale settle frames
-/// whenever a newer video generation has already arrived.
+/// settle / legacy LZFSE frames off that queue, rejecting stale settle frames
+/// whenever a newer video generation has already arrived, and video frames no newer
+/// than the settle frame on screen.
 package final class LiveMediaReceiver: @unchecked Sendable {
     package typealias PixelBufferHandler = @Sendable (LiveVideoDecoder.DecodedFrame, UInt64) -> Void
     package typealias ImageHandler = @Sendable (CGImage, Bool) -> Void
@@ -950,6 +970,7 @@ package final class LiveMediaReceiver: @unchecked Sendable {
 
     private struct State: @unchecked Sendable {
         var latestVideoGeneration: UInt64 = 0
+        var settledGeneration: UInt64 = 0
         var pendingLegacy: Data?
         var decodingLegacy = false
         var cancelled = false
@@ -998,7 +1019,7 @@ package final class LiveMediaReceiver: @unchecked Sendable {
                     if generation > st.latestVideoGeneration {
                         st.latestVideoGeneration = generation
                     }
-                    return true
+                    return generation > st.settledGeneration
                 }
                 if deliver {
                     self.onPixelBuffer(decoded, generation)
@@ -1010,14 +1031,23 @@ package final class LiveMediaReceiver: @unchecked Sendable {
                 !st.cancelled && generation >= st.latestVideoGeneration
             }
             guard shouldDecode else { return }
-            losslessQueue.async { [weak self] in
+            Task.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
                 let validBefore = self.state.withLock { !$0.cancelled && generation >= $0.latestVideoGeneration }
                 guard validBefore, let image = LiveFrame.decode(payload) else { return }
                 let box = CGImageBox(image: image)
-                let validAfter = self.state.withLock { !$0.cancelled && generation >= $0.latestVideoGeneration }
-                if validAfter {
-                    self.onImage(box.image, true)
+                // Deliver behind the video packets already queued. The last image shown must be the settled one.
+                self.decodeQueue.async { [weak self] in
+                    guard let self else { return }
+                    let validAfter = self.state.withLock { st -> Bool in
+                        guard !st.cancelled, generation >= st.latestVideoGeneration,
+                              generation > st.settledGeneration else { return false }
+                        st.settledGeneration = generation
+                        return true
+                    }
+                    if validAfter {
+                        self.onImage(box.image, true)
+                    }
                 }
             }
 

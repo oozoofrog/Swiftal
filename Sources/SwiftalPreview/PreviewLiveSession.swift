@@ -40,7 +40,7 @@ import os
     #else
     public typealias RootView = UIView
     public typealias Controller = UIViewController
-    private var inactivityObservers: [NSObjectProtocol] = []
+    private var inactivityObservers: [NotificationCenter.ObservationToken] = []
     #endif
 
     public enum Failure: LocalizedError {
@@ -655,18 +655,16 @@ import os
         // A system network permission prompt may briefly deactivate the app
         // during setup. Always stop on background entry, even during setup.
         let center = NotificationCenter.default
-        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willResignActiveNotification] {
-            // Without a queue the block runs on the posting thread, so it only hops to the main actor.
-            let observer = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.token == id else { return }
-                    if name == UIApplication.didEnterBackgroundNotification || self.source != nil || self.surface?.window != nil {
-                        self.stop()
-                    }
-                }
+        inactivityObservers = [
+            center.addObserver(of: UIApplication.shared, for: .didEnterBackground) { [weak self] _ in
+                guard let self, self.token == id else { return }
+                self.stop()
+            },
+            center.addObserver(of: UIApplication.shared, for: .willResignActive) { [weak self] _ in
+                guard let self, self.token == id, self.source != nil || self.surface?.window != nil else { return }
+                self.stop()
             }
-            inactivityObservers.append(observer)
-        }
+        ]
         #endif
     }
 

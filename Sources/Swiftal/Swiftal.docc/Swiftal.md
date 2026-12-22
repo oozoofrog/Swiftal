@@ -7,7 +7,7 @@ describes the planned SwiftUI integration and source compatibility guarantees.
 
 ## Install Swiftal 0.24.0
 
-Use Swift 6.0+ and Metal on macOS 14+, iOS or iPadOS 17+, tvOS 17+ or visionOS 1+.
+Use Swift 6.2+ and Metal on macOS 26+, iOS or iPadOS 26+, tvOS 26+ or visionOS 26+.
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.24.0`
 and link the `Swiftal` library. For a SwiftPM manifest, use
 `.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.24.0")`
@@ -127,12 +127,12 @@ For a standalone example, create an empty directory containing this `Package.swi
 The exact version keeps the examples reproducible.
 
 ```swift
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
     name: "Lens",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v26)],
     dependencies: [
         .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.24.0")
     ],

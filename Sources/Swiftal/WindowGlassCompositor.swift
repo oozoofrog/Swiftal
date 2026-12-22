@@ -19,8 +19,7 @@ public final class WindowGlassCompositor {
 
     public init?() {
         #if DEBUG || SWIFTAL_EXPERIMENTAL_COMPOSITOR
-        guard #available(macOS 26, *),
-              let backdropClass = NSClassFromString("CABackdropLayer") as? CALayer.Type,
+        guard let backdropClass = NSClassFromString("CABackdropLayer") as? CALayer.Type,
               let distanceClass = NSClassFromString("CASDFLayer") as? CALayer.Type,
               let elementClass = NSClassFromString("CASDFElementLayer") as? CALayer.Type,
               let filterClass = NSClassFromString("CAFilter") as? NSObject.Type else { return nil }

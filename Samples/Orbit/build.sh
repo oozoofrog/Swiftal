@@ -4,9 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 platform=${1:-ios}
 case "$platform" in
-  ios)      sdk=iphone; os=ios; version=17.0; families='1,2'; name=OrbitMobile ;;
-  tvos)     sdk=appletv; os=tvos; version=17.0; families=3; name=OrbitTV ;;
-  visionos) sdk=xr; os=xros; version=1.0; families=7; name=OrbitSpatial ;;
+  ios)      sdk=iphone; os=ios; version=26.0; families='1,2'; name=OrbitMobile ;;
+  tvos)     sdk=appletv; os=tvos; version=26.0; families=3; name=OrbitTV ;;
+  visionos) sdk=xr; os=xros; version=26.0; families=7; name=OrbitSpatial ;;
   *) echo "Usage: $0 ios|tvos|visionos [simulator|device]" >&2; exit 2 ;;
 esac
 case ${2:-simulator} in

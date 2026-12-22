@@ -4,9 +4,9 @@ Orbit is a standalone SwiftPM client of the local Swiftal package. It builds thr
 
 | Build argument | App | Deployment target | Input |
 | --- | --- | --- | --- |
-| `ios` | OrbitMobile | iOS / iPadOS 17 | Tap a control |
-| `tvos` | OrbitTV | tvOS 17 | Move focus with the remote and press Select |
-| `visionos` | OrbitSpatial | visionOS 1 | Look at a control and pinch in the 2D window |
+| `ios` | OrbitMobile | iOS / iPadOS 26 | Tap a control |
+| `tvos` | OrbitTV | tvOS 26 | Move focus with the remote and press Select |
+| `visionos` | OrbitSpatial | visionOS 26 | Look at a control and pinch in the 2D window |
 
 Use **Next orbit** to cycle through Tidal, Solar and Iris. **Pause** freezes the rotor at the current angle. **Play** resumes it. When Reduce Motion is enabled at launch, the sample starts paused.
 

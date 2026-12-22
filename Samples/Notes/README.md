@@ -1,6 +1,6 @@
 # Swiftal 메모
 
-macOS 14 이상에서 Swiftal로 폴더, 메모 목록, 본문 편집기를 구성한 예제입니다. 저장소 루트에서 실행합니다.
+macOS 26 이상에서 Swiftal로 폴더, 메모 목록, 본문 편집기를 구성한 예제입니다. 저장소 루트에서 실행합니다.
 
 ```sh
 swift run --package-path Samples/Notes Notes

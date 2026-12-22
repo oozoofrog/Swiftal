@@ -10,7 +10,7 @@ throughout 1.x. The roadmap defines the planned API guarantees and the checks fo
 
 ## Install Swiftal 0.24.0
 
-Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.0+ and add this dependency to your package.
+Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.2+ and add this dependency to your package.
 
 ```swift
 .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.24.0")
@@ -20,10 +20,10 @@ Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the
 
 | Platform | Host and input |
 | --- | --- |
-| macOS 14+ | AppKit `NSView` with mouse and keyboard input |
-| iOS and iPadOS 17+ | UIKit `UIView` with independent multi-touch capture |
-| tvOS 17+ | UIKit focus targets and remote selection |
-| visionOS 1+ | Indirect input in a 2D UIKit window |
+| macOS 26+ | AppKit `NSView` with mouse and keyboard input |
+| iOS and iPadOS 26+ | UIKit `UIView` with independent multi-touch capture |
+| tvOS 26+ | UIKit focus targets and remote selection |
+| visionOS 26+ | Indirect input in a 2D UIKit window |
 
 UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. Native text fields use AppKit or UIKit. The rich text editor, AppKit menus, process metrics and experimental external window composition require macOS. Ordinary Release builds exclude the private QuartzCore backend.
 
@@ -540,7 +540,7 @@ published package version before releasing that app.
 
 ## Running Locally
 
-The desktop demo, benchmark and desktop tests require macOS 14+, Apple Silicon and Swift 6.0+.
+The desktop demo, benchmark and desktop tests require macOS 26+, Apple Silicon and Swift 6.2+.
 
 ```bash
 # Run unit, layout, Metal GPU, 3D spatial, and end-to-end tests

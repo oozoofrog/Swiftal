@@ -234,8 +234,8 @@ final class FrameBuffers {
     private(set) var linesBefore = [Int]()
     /// Mesh instance indices whose line segments paint in Pass 2, in paint order.
     private(set) var lineOrder = [Int]()
-    /// Texture id (`TextureKey.id`) of each image instance.
-    private(set) var imageTextures = [UInt32]()
+    /// Texture of each image instance.
+    private(set) var imageTextures = [TextureReference]()
     /// `runGlyphEnds[i]` = quads emitted for ordered runs `0...i`.
     private(set) var runGlyphEnds = [Int]()
 
@@ -347,7 +347,7 @@ final class FrameBuffers {
                 nextSlots.append(item)
             case .image:
                 imageInstances.append(Instance(item))
-                imageTextures.append(item.streamID)
+                imageTextures.append(TextureReference(id: item.streamID, check: item.textureCheck))
             default:
                 if item.requiresBackdrop { hasGlass = true }
                 shapeDestination![shapeCount] = Instance(item)

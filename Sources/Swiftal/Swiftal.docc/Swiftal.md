@@ -792,3 +792,9 @@ rebuild the scene using the size and scale from `onViewportChange` and call
 - A context shares its texture registry. Older revisions are ignored. Remove
   a key with `context.textures.remove(key)` only after the last consumer finishes.
   Removal affects all revisions of that name.
+- `TextureKey.id` is a 32-bit hash of the name, the same in every process. If two
+  names share an id, `register` returns false for the second name and its images draw
+  nothing. A fault in the system log (subsystem `Swiftal`) shows both names as plain
+  text. Rename one of them, and keep private data out of texture names.
+- `SwiftalMetalContext.shared()` creates its context on the first call. If that call
+  throws, later calls throw the same error. Use `SwiftalMetalContext(device:)` to retry.

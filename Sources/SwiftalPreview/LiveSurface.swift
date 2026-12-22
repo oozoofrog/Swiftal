@@ -2,7 +2,6 @@
 import AppKit
 import CoreVideo
 import IOSurface
-import os
 
 /// The receiver displays only its peer's pixel buffer (`IOSurface` for hardware HEVC
 /// frames or `CGImage` for lossless settle / legacy LZFSE frames). Letterboxing never
@@ -14,7 +13,7 @@ import os
     private var currentPixelBuffer: CVPixelBuffer?
     private var pixels: CGSize = .zero
     private var dragging = false
-    private let alive = OSAllocatedUnfairLock(initialState: true)
+    private var alive = true
     private lazy var mediaReceiver: LiveMediaReceiver = makeReceiver()
     package private(set) var received: UInt64 = 0
     package private(set) var settled: UInt64 = 0
@@ -39,7 +38,7 @@ import os
             onPixelBuffer: { [weak self] frame, _ in
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
-                        guard let self, self.alive.withLock({ $0 }) else { return }
+                        guard let self, self.alive else { return }
                         guard let surface = CVPixelBufferGetIOSurface(frame.pixelBuffer)?.takeUnretainedValue() else { return }
                         self.currentPixelBuffer = frame.pixelBuffer
                         self.pixels = CGSize(width: frame.width, height: frame.height)
@@ -54,7 +53,7 @@ import os
             onImage: { [weak self] image, isSettle in
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
-                        guard let self, self.alive.withLock({ $0 }) else { return }
+                        guard let self, self.alive else { return }
                         self.currentPixelBuffer = nil
                         self.pixels = CGSize(width: image.width, height: image.height)
                         CATransaction.begin()
@@ -69,7 +68,7 @@ import os
             onInvalidFrame: { [weak self] in
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
-                        guard let self, self.alive.withLock({ $0 }) else { return }
+                        guard let self, self.alive else { return }
                         self.invalidFrame?()
                     }
                 }
@@ -78,7 +77,7 @@ import os
     }
 
     func prepareReceiver() -> LiveMediaReceiver {
-        alive.withLock { $0 = true }
+        alive = true
         return mediaReceiver
     }
 
@@ -96,7 +95,7 @@ import os
     }
 
     func clear() {
-        alive.withLock { $0 = false }
+        alive = false
         mediaReceiver.clear()
         currentPixelBuffer = nil
         emit = nil

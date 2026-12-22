@@ -110,7 +110,7 @@ extension ImageView: ResolvableView {
     func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
         var template = RenderPrimitive(frame: .zero, kind: .image, fill: tint, cornerRadius: cornerRadius,
                                        param0: uvRect.x, param1: uvRect.y, param2: uvRect.width,
-                                       param3: uvRect.height, streamID: textureKey.id)
+                                       param3: uvRect.height).with(texture: textureKey)
         template.contentMode = contentMode
         nodes.append(ShapeNode(
             id: context.nodeID(.image),

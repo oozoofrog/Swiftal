@@ -452,7 +452,7 @@ for timing, region limits, `flowPoint`, `ReliefInk` and `ReliefProjection3D`.
 
 ### Particle flow and motion across launches
 
-Call `GPUMotionClock.usePersistentTimeline()` before creating hosts to include time spent asleep or away. Store the start time and effect parameters in your app, then pass the same start time back as `pulseStart` when restoring a scene.
+Call `GPUMotionClock.usePersistentTimeline()` before creating hosts to include time spent asleep or away. The first use of the clock fixes the timeline for the whole process. If anything has already read it, including a default start time such as the one in `GPUTimeline(duration:)`, the call stops the app with a message. Repeated calls have no effect. Store the start time and effect parameters in your app, then pass the same start time back as `pulseStart` when restoring a scene.
 
 ```swift
 let started = GPUMotionClock.now()

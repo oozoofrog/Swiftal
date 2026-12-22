@@ -133,6 +133,41 @@ struct PanelTests {
         #expect(engine.layoutPassCount == 1)
     }
 
+    @Test @MainActor func aReleasedRendererDropsItsCompletions() async throws {
+        var completions = [String]()
+        let camera = Camera3D.standard2D(viewport: Size2D(width: 1, height: 1))
+        var renderer: MetalBackgroundRenderer? = try MetalBackgroundRenderer()
+        weak let released = renderer
+        renderer?.playCRTTransition(.init(kind: .powerOff, timeline: .init(duration: 0.05))) { completions.append("crt") }
+        renderer?.playCameraTransition(.init(viewportID: "deck", from: camera, to: camera,
+                                             timeline: .init(duration: 0.05))) { completions.append("camera") }
+        renderer = nil
+        #expect(released == nil)
+        // A finite end that no clock can reach must neither trap nor complete.
+        let engine = SwiftalEngine(root: EmptyView(), viewport: Size2D(width: 1, height: 1))
+        engine.playCameraTransition(.init(viewportID: "deck", from: camera, to: camera,
+                                          timeline: .init(duration: .greatestFiniteMagnitude))) { completions.append("never") }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(completions.isEmpty)
+    }
+
+    @Test @MainActor func finishedTransitionsCompleteInCallOrder() async throws {
+        let renderer = try MetalBackgroundRenderer()
+        for _ in 0..<50 {
+            var order = [Int]()
+            await withCheckedContinuation { done in
+                for index in 0..<8 {
+                    renderer.playSpatialTransition(.init(id: "\(index)", from: .identity, to: .identity,
+                                                         timeline: .init(duration: 0))) {
+                        order.append(index)
+                        if order.count == 8 { done.resume() }
+                    }
+                }
+            }
+            #expect(order == Array(0..<8))
+        }
+    }
+
     @Test @MainActor func completionAndDemand() async throws {
         let renderer = try MetalBackgroundRenderer()
         var completions = [String]()

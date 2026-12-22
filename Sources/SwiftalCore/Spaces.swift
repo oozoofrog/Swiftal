@@ -1,5 +1,4 @@
 import Foundation
-import os
 import simd
 
 /// Scrollable axes of a `ScrollView`.
@@ -276,18 +275,26 @@ public struct TextureKey: Hashable, Sendable, ExpressibleByStringLiteral {
 
     public init(stringLiteral value: String) { self.init(value) }
 
-    private static let table = OSAllocatedUnfairLock(initialState: [String: UInt32]())
-
-    /// Process-wide interned numeric id for `name` (never 0). Carried in `RenderPrimitive.streamID`.
+    /// Numeric id for `name` (never 0), the same in every process. Carried in `RenderPrimitive.streamID`.
+    /// Two names can share an id. `SwiftalTextureRegistry` then refuses the second name.
     public var id: UInt32 { Self.id(for: name) }
 
+    /// 32-bit FNV-1a.
     public static func id(for name: String) -> UInt32 {
-        table.withLock { table in
-            if let id = table[name] { return id }
-            let id = UInt32(table.count + 1)
-            table[name] = id
-            return id
-        }
+        max(1, fnv1a(name, basis: 2_166_136_261, prime: 16_777_619))
+    }
+
+    /// 64-bit FNV-1a folded to 16 bits (never 0). Tells apart two names that share an `id`.
+    /// Its low bits alone follow the 32-bit hash too closely.
+    package var check: UInt16 {
+        let hash: UInt64 = Self.fnv1a(name, basis: 14_695_981_039_346_656_037, prime: 1_099_511_628_211)
+        return max(1, UInt16(truncatingIfNeeded: hash ^ hash >> 16 ^ hash >> 32 ^ hash >> 48))
+    }
+
+    // Equal strings can differ in bytes (composed and decomposed letters), so hash one normal form.
+    private static func fnv1a<Hash: FixedWidthInteger>(_ name: String, basis: Hash, prime: Hash) -> Hash {
+        let name = name.utf8.allSatisfy { $0 < 0x80 } ? name : name.precomposedStringWithCanonicalMapping
+        return name.utf8.reduce(basis) { ($0 ^ Hash($1)) &* prime }
     }
 }
 

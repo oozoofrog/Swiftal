@@ -1,6 +1,5 @@
 import Foundation
 import QuartzCore
-import os
 
 /// Per-primitive GPU animation parameters evaluated directly in the vertex shader
 /// with zero layout passes or scene buffer rebuilds.
@@ -45,19 +44,25 @@ public enum GPUMotionClock {
         }
     }
 
-    private static let persistent = OSAllocatedUnfairLock<PersistentTimeline?>(initialState: nil)
+    @TaskLocal private static var optsIn = false
+    /// The first use of the clock fixes this for the life of the process. Only `usePersistentTimeline()`
+    /// evaluates it with `optsIn` set.
+    private static let persistent: PersistentTimeline? = optsIn ? PersistentTimeline() : nil
 
     /// Opt in before creating any scenes or hosts. Repeated calls preserve the original epoch.
+    /// Stops the process if the clock was already read without this call.
     public static func usePersistentTimeline() {
-        persistent.withLock { if $0 == nil { $0 = PersistentTimeline() } }
+        guard $optsIn.withValue(true, operation: { persistent }) != nil else {
+            fatalError("Call GPUMotionClock.usePersistentTimeline() before the first use of GPUMotionClock")
+        }
     }
 
     public static func now() -> Double {
-        persistent.withLock { $0 }?.time() ?? CACurrentMediaTime()
+        persistent?.time() ?? CACurrentMediaTime()
     }
 
     package static func displayTime(_ timestamp: Double) -> Double {
-        guard let clock = persistent.withLock({ $0 }) else { return timestamp }
+        guard let clock = persistent else { return timestamp }
         return clock.time() + (timestamp - CACurrentMediaTime())
     }
 

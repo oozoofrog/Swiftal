@@ -2,7 +2,6 @@
 import CoreVideo
 import IOSurface
 import UIKit
-import os
 
 /// A single aspect-fit image (`IOSurface` for hardware HEVC frames or `CGImage` for
 /// lossless settle / legacy LZFSE frames) and one local touch. No synthetic UITouch is
@@ -16,7 +15,7 @@ import os
     private var currentPixelBuffer: CVPixelBuffer?
     private var pixels: CGSize = .zero
     private var lastBounds: CGRect = .zero
-    private let alive = OSAllocatedUnfairLock(initialState: true)
+    private var alive = true
     private lazy var mediaReceiver: LiveMediaReceiver = makeReceiver()
     private(set) var received: UInt64 = 0
     private(set) var settled: UInt64 = 0
@@ -37,7 +36,7 @@ import os
             onPixelBuffer: { [weak self] frame, _ in
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
-                        guard let self, self.alive.withLock({ $0 }) else { return }
+                        guard let self, self.alive else { return }
                         guard let surface = CVPixelBufferGetIOSurface(frame.pixelBuffer)?.takeUnretainedValue() else { return }
                         let size = CGSize(width: frame.width, height: frame.height)
                         if size != self.pixels { self.cancelTouch(); self.pixels = size }
@@ -53,7 +52,7 @@ import os
             onImage: { [weak self] image, isSettle in
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
-                        guard let self, self.alive.withLock({ $0 }) else { return }
+                        guard let self, self.alive else { return }
                         let size = CGSize(width: image.width, height: image.height)
                         if size != self.pixels { self.cancelTouch(); self.pixels = size }
                         self.currentPixelBuffer = nil
@@ -69,7 +68,7 @@ import os
             onInvalidFrame: { [weak self] in
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
-                        guard let self, self.alive.withLock({ $0 }) else { return }
+                        guard let self, self.alive else { return }
                         self.invalidFrame?()
                     }
                 }
@@ -78,7 +77,7 @@ import os
     }
 
     func prepareReceiver() -> LiveMediaReceiver {
-        alive.withLock { $0 = true }
+        alive = true
         return mediaReceiver
     }
 
@@ -97,7 +96,7 @@ import os
     }
 
     func clear() {
-        alive.withLock { $0 = false }
+        alive = false
         mediaReceiver.clear()
         currentPixelBuffer = nil
         emit = nil

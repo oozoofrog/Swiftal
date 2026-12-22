@@ -17,17 +17,13 @@ struct GlyphBatch {
 /// Metal objects are immutable after initialization. Only cold text preparation
 /// takes the atlas lock. Frame telemetry never waits for CoreText.
 public final class SwiftalMetalContext: @unchecked Sendable {
-    private static let singleton = OSAllocatedUnfairLock<SwiftalMetalContext?>(initialState: nil)
-
-    public static func shared() throws -> SwiftalMetalContext {
-        try singleton.withLock { cached in
-            if let cached { return cached }
-            guard let device = MTLCreateSystemDefaultDevice() else { throw MetalRenderError.noDevice }
-            let context = try SwiftalMetalContext(device: device)
-            cached = context
-            return context
-        }
+    private static let singleton = Result {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw MetalRenderError.noDevice }
+        return try SwiftalMetalContext(device: device)
     }
+
+    /// The process-wide context. The first call creates it. If that fails, every later call throws the same error.
+    public static func shared() throws -> SwiftalMetalContext { try singleton.get() }
 
     public let device: MTLDevice
     let commands: MTLCommandQueue

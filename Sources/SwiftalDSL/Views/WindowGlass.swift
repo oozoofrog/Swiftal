@@ -59,7 +59,7 @@ extension PrimitiveEmitter {
                                      param0: (rect.x - source.x) / source.width,
                                      param1: (rect.y - source.y) / source.height,
                                      param2: rect.width / source.width, param3: rect.height / source.height,
-                                     clipRect: clip, streamID: backdrop.key.id))
+                                     clipRect: clip).with(texture: backdrop.key))
             }
         }
         guard glass.strength > 0 else { return }

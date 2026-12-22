@@ -656,8 +656,9 @@ import os
         // during setup. Always stop on background entry, even during setup.
         let center = NotificationCenter.default
         for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willResignActiveNotification] {
-            let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
+            // Without a queue the block runs on the posting thread, so it only hops to the main actor.
+            let observer = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                Task { @MainActor [weak self] in
                     guard let self, self.token == id else { return }
                     if name == UIApplication.didEnterBackgroundNotification || self.source != nil || self.surface?.window != nil {
                         self.stop()

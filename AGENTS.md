@@ -10,3 +10,5 @@ Use the [API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) for current behavi
   in the roadmap. State which checks ran and which still need hardware.
 - Keep app-specific effects in clients and follow the [reuse guidelines](README.md#reusable-effect-apis)
   and [release order](README.md#release-order).
+- Use Swift Concurrency only: no locks, no Dispatch, no `Thread` or run loops. Confine state to an
+  actor or the main actor. `LockLintTests` fails on a new use and only lets the existing counts fall.

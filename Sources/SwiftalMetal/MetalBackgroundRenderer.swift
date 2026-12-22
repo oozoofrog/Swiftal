@@ -399,13 +399,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
             return (state.generation, state.wake)
         }
         wake?()
-        guard let completion, transition.timeline.end.isFinite else { return }
-        // Works even when the window is occluded. Validate on the delivery queue,
+        // Works even when the window is occluded. Validate on delivery,
         // so a reopen cancels an already queued close.
-        let delay = max(0, transition.timeline.end - GPUMotionClock.now())
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard self?.input.withLock({ $0.generation == generation }) == true else { return }
-            completion()
+        scheduleSpatialCompletion(completion, end: transition.timeline.end) { [weak self] in
+            self?.input.withLock { $0.generation == generation } == true
         }
     }
 
@@ -1395,10 +1392,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sen
                     let pipeline = try spatial?.image ?? shaders.image.get()
                     var k = band.images.lowerBound
                     while k < band.images.upperBound {
-                        let id = frame.imageTextures[k]
+                        let reference = frame.imageTextures[k]
                         var end = k + 1
-                        while end < band.images.upperBound && frame.imageTextures[end] == id { end += 1 }
-                        if let texture = textures[id] {
+                        while end < band.images.upperBound && frame.imageTextures[end] == reference { end += 1 }
+                        if let texture = textures[reference] {
                             encoder.setFragmentTexture(texture, index: 0)
                             encoder.drawBatch(pipeline, images, from: k, count: end - k)
                             stats.drawCallCount += 1

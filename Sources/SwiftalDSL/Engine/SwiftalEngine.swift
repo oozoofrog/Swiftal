@@ -469,7 +469,7 @@ public final class SwiftalEngine: @unchecked Sendable {
     private func runPass(viewport: Size2D, scale: Float, clearColor: ColorRGBA, editing: String?) -> PassOutput {
         let signpost = SwiftalSignpost.begin("Layout")
         defer { SwiftalSignpost.end("Layout", signpost) }
-        let start = DispatchTime.now().uptimeNanoseconds
+        let start = SuspendingClock.now
         let emitter = Emitter()
         emitter.editingTextInputID = editing
         let recorder = DependencyRecorder { [unowned self] source in subscribe(source) }
@@ -503,7 +503,7 @@ public final class SwiftalEngine: @unchecked Sendable {
         }
 
         revision &+= 1
-        let elapsedUs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000
+        let elapsedUs = start.duration(to: .now) / .microseconds(1)
         var scene = RenderScene(
             viewport: viewport,
             scale: scale,
@@ -572,15 +572,15 @@ public final class SwiftalEngine: @unchecked Sendable {
         get { shared.withLock { $0.onTransformChange } }
         set { shared.withLock { $0.onTransformChange = newValue } }
     }
-    /// Called on the layout queue after every published scene.
-    /// Host-internal geometry observer (`SwiftalHostView` keeps its native text editor aligned).
     package var richEditors: [RichTextPlacement] { shared.withLock { $0.richEditors } }
 
+    /// Host-internal geometry observer (`SwiftalHostView` keeps its native text editor aligned).
     package var onGeometryChange: (@Sendable () -> Void)? {
         get { shared.withLock { $0.onGeometryChange } }
         set { shared.withLock { $0.onGeometryChange = newValue } }
     }
 
+    /// Called on the layout queue after every published scene.
     public var onScenePublished: (@Sendable (RenderScene) -> Void)? {
         get { shared.withLock { $0.onScenePublished } }
         set { shared.withLock { $0.onScenePublished = newValue } }

@@ -103,8 +103,8 @@ public struct PrimitiveEmitter: Sendable {
                                cornerRadius: Float = 0, opacity: Float = 1,
                                contentMode: ImageContentMode = .stretch, tint: ColorRGBA = .white) {
         emit(RenderPrimitive(frame: rect, kind: .image, fill: tint, cornerRadius: cornerRadius, opacity: opacity,
-                             param0: uvRect.x, param1: uvRect.y, param2: uvRect.width, param3: uvRect.height,
-                             streamID: textureKey.id).with(contentMode: contentMode))
+                             param0: uvRect.x, param1: uvRect.y, param2: uvRect.width, param3: uvRect.height)
+            .with(texture: textureKey).with(contentMode: contentMode))
     }
 
     /// Soft drop shadow for a shape occupying `frame` (`shape`: `.roundedRect`, `.chamferRect` or `.circle`).

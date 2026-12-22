@@ -51,6 +51,7 @@ public struct RenderPrimitive: Equatable, Sendable {
     package static let flowPointBit: UInt8 = 2
     public var isFlowPoint: Bool { kind == .lineSegment && styleFlags & Self.flowPointBit != 0 }
     /// Gradient angle as a fraction of a full turn (`LinearGradient.packAngle`).
+    /// Images have no gradient and keep `TextureKey.check` here.
     package var gradientAngleBits: UInt16
     public var fill: ColorRGBA
     public var borderColor: ColorRGBA
@@ -91,6 +92,7 @@ public struct RenderPrimitive: Equatable, Sendable {
     }
     public var streamID: UInt32
     /// Gradient end colour, RGBA8 (`LinearGradient.packColor`); the start colour is `fill`.
+    /// Images keep the texture id that their `TextureKey.check` belongs to.
     package var gradientEndRGBA: UInt32
     public var nodeID: UInt64
     public var scrollGroup: UInt32
@@ -118,8 +120,10 @@ public struct RenderPrimitive: Equatable, Sendable {
                 gradientEndRGBA = LinearGradient.packColor(newValue.endColor)
                 gradientAngleBits = LinearGradient.packAngle(newValue.angleRadians)
                 styleFlags |= Self.gradientBit
-            } else {
+            } else if hasGradient {
                 styleFlags &= ~Self.gradientBit
+                gradientEndRGBA = 0
+                gradientAngleBits = 0
             }
         }
     }
@@ -128,6 +132,20 @@ public struct RenderPrimitive: Equatable, Sendable {
     public var contentMode: ImageContentMode {
         get { ImageContentMode(rawValue: styleFlags & 0x3) ?? .stretch }
         set { styleFlags = (styleFlags & ~0x3) | newValue.rawValue }
+    }
+
+    /// `TextureKey.check` of an image, or 0 when only `streamID` is known. Clients can assign `streamID` and
+    /// `gradient`, so the check counts only for the id it was stored with.
+    package var textureCheck: UInt16 {
+        kind == .image && !hasGradient && gradientEndRGBA == streamID ? gradientAngleBits : 0
+    }
+
+    package func with(texture key: TextureKey) -> RenderPrimitive {
+        var copy = self
+        copy.streamID = key.id
+        copy.gradientEndRGBA = copy.streamID
+        copy.gradientAngleBits = key.check
+        return copy
     }
 
     public var requiresBackdrop: Bool {
@@ -729,12 +747,17 @@ extension SwiftalSceneConsumer {
     }
 }
 
-/// Runs `completion` on the main queue once `end` (`GPUMotionClock` time) has passed.
+/// Runs `completion` on the main actor once `end` (`GPUMotionClock` time) has passed.
+/// Completions whose end has already passed run in call order.
 package func scheduleSpatialCompletion(_ completion: (@MainActor @Sendable () -> Void)?, end: Double,
                                        isCurrent: (@Sendable () -> Bool)? = nil) {
     guard let completion, end.isFinite else { return }
-    let delay = max(0, end - GPUMotionClock.now())
-    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+    // `Duration` traps on overflow, and a finite timeline can end 1e38 seconds away.
+    let delay = min(max(0, end - GPUMotionClock.now()), 1e9)
+    let deadline = SuspendingClock.now.advanced(by: .seconds(delay))
+    Task { @MainActor in
+        // Even an expired sleep returns through the shared pool, which loses the call order.
+        if delay > 0 { try? await Task.sleep(until: deadline, clock: .suspending) }
         guard isCurrent?() ?? true else { return }
         completion()
     }

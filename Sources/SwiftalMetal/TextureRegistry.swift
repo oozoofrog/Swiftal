@@ -4,14 +4,26 @@ import Metal
 import SwiftalCore
 import os
 
+/// Texture an image primitive asks for. `check` is 0 when the primitive carries only the id.
+struct TextureReference: Hashable {
+    let id: UInt32
+    let check: UInt16
+}
+
 /// Thread-safe registry of RGBA textures drawn by `ImageView` / `PrimitiveEmitter.image`.
 ///
 /// Textures are keyed by `TextureKey.name`; a registration whose `revision` is older than the stored one is
 /// ignored, so out-of-order asynchronous decodes never replace a newer image. Every renderer using the owning
 /// `SwiftalMetalContext` wakes when a texture changes. Registration may happen on any thread.
+///
+/// `TextureKey.id` is a hash. While one name holds an id, a different name with the same id is refused and
+/// logged as a fault, and images that ask for the refused name draw nothing. The fault shows both names in
+/// the system log.
 public final class SwiftalTextureRegistry: @unchecked Sendable {
     private struct Entry {
         var texture: MTLTexture
+        let name: String
+        let check: UInt16
         var revision: UInt64
     }
     private struct State {
@@ -26,14 +38,25 @@ public final class SwiftalTextureRegistry: @unchecked Sendable {
         self.device = device
     }
 
-    /// Registers `texture` under `key`. Returns false when a newer revision is already registered.
+    /// Registers `texture` under `key`. Returns false when a newer revision is already registered or when
+    /// another name holds the same `TextureKey.id`.
     @discardableResult
     public func register(_ texture: MTLTexture, for key: TextureKey) -> Bool {
         let id = key.id
-        let observers: [@Sendable () -> Void]? = state.withLockUnchecked { state in
-            if let current = state.entries[id], current.revision > key.revision { return nil }
-            state.entries[id] = Entry(texture: texture, revision: key.revision)
-            return Array(state.observers.values)
+        let entry = Entry(texture: texture, name: key.name, check: key.check, revision: key.revision)
+        let (holder, observers): (String?, [@Sendable () -> Void]?) = state.withLockUnchecked { state in
+            if let current = state.entries[id] {
+                if current.name != key.name { return (current.name, nil) }
+                if current.revision > key.revision { return (nil, nil) }
+            }
+            state.entries[id] = entry
+            return (nil, Array(state.observers.values))
+        }
+        if let holder {
+            Logger(subsystem: "Swiftal", category: "Metal").fault("""
+                Texture \(key.name, privacy: .public) refused: \(holder, privacy: .public) already holds its id \(id). \
+                Rename one of them
+                """)
         }
         guard let observers else { return false }
         for wake in observers { wake() }
@@ -49,29 +72,35 @@ public final class SwiftalTextureRegistry: @unchecked Sendable {
 
     /// Removes the texture for `key.name` regardless of revision.
     public func remove(_ key: TextureKey) {
+        let id = key.id
         let observers = state.withLockUnchecked { state -> [@Sendable () -> Void] in
-            state.entries.removeValue(forKey: key.id) == nil ? [] : Array(state.observers.values)
+            guard state.entries[id]?.name == key.name else { return [] }
+            state.entries[id] = nil
+            return Array(state.observers.values)
         }
         for wake in observers { wake() }
     }
 
-    public func revision(for key: TextureKey) -> UInt64? {
+    public func revision(for key: TextureKey) -> UInt64? { entry(for: key)?.revision }
+
+    public func texture(for key: TextureKey) -> MTLTexture? { entry(for: key)?.texture }
+
+    private func entry(for key: TextureKey) -> Entry? {
         let id = key.id
-        return state.withLockUnchecked { $0.entries[id]?.revision }
+        let entry = state.withLockUnchecked { $0.entries[id] }
+        return entry?.name == key.name ? entry : nil
     }
 
-    public func texture(for key: TextureKey) -> MTLTexture? { texture(id: key.id) }
-
-    func texture(id: UInt32) -> MTLTexture? {
-        state.withLockUnchecked { $0.entries[id]?.texture }
-    }
-
-    /// Snapshot of the textures for `ids`, taken under one lock acquisition per frame.
-    func textures(for ids: Set<UInt32>) -> [UInt32: MTLTexture] {
-        guard !ids.isEmpty else { return [:] }
+    /// Snapshot of the textures for `references`, taken under one lock acquisition per frame.
+    func textures(for references: Set<TextureReference>) -> [TextureReference: MTLTexture] {
+        guard !references.isEmpty else { return [:] }
         return state.withLockUnchecked { state in
-            var result = [UInt32: MTLTexture](minimumCapacity: ids.count)
-            for id in ids { result[id] = state.entries[id]?.texture }
+            var result = [TextureReference: MTLTexture](minimumCapacity: references.count)
+            for reference in references {
+                guard let entry = state.entries[reference.id],
+                      reference.check == 0 || reference.check == entry.check else { continue }
+                result[reference] = entry.texture
+            }
             return result
         }
     }

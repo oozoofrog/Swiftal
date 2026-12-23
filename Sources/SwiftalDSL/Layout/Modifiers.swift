@@ -309,10 +309,15 @@ extension SwiftalView {
 }
 
 extension ModifiedContent {
+    // Inlined into the protocol witness, which already has the metadata of this type. A function of its own would ask
+    // the runtime for it, for every view of every pass, and engines that run at the same time wait for each other there.
+    @inline(__always)
     public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
         switch modifier {
         case .backgroundView, .overlayView: return nil
-        default: return content._leaf(inherited(context) ?? context).map { wrap($0) }
+        default:
+            guard let child = content._leaf(modifier.inherited(context) ?? context) else { return nil }
+            return modifier.wrap(child)
         }
     }
 
@@ -330,15 +335,24 @@ extension ModifiedContent {
                 nodes[index] = await decorate(nodes[index], with: view, inFront: true, context)
             }
         default:
-            await content._resolve(inherited(context) ?? context, into: &nodes)
-            for index in start..<nodes.count { nodes[index] = wrap(nodes[index]) }
+            await content._resolve(modifier.inherited(context) ?? context, into: &nodes)
+            for index in start..<nodes.count { nodes[index] = modifier.wrap(nodes[index]) }
         }
     }
 
+    private func decorate(_ child: LayoutNode, with view: AnySwiftalView, inFront: Bool,
+                          _ context: ResolveContext) async -> LayoutNode {
+        let decoration = await resolveSingle(view, context.scoped(Identity.mix(child.id, NodeTag.decorationContent.rawValue)))
+        return DecorationNode(id: Identity.mix(child.id, NodeTag.decoration.rawValue), main: child,
+                              decoration: decoration, inFront: inFront)
+    }
+}
+
+extension ViewModifierKind {
     /// The context of the content, or nil if this modifier does not change it.
-    private func inherited(_ context: ResolveContext) -> ResolveContext? {
+    fileprivate func inherited(_ context: ResolveContext) -> ResolveContext? {
         var inner: ResolveContext
-        switch modifier {
+        switch self {
         case .lineLimit(let limit): inner = context; inner.lineLimit = .some(limit)
         case .truncation(let mode): inner = context; inner.truncationMode = mode
         case .foreground(let color): inner = context; inner.foreground = color
@@ -351,17 +365,10 @@ extension ModifiedContent {
         return inner
     }
 
-    private func decorate(_ child: LayoutNode, with view: AnySwiftalView, inFront: Bool,
-                          _ context: ResolveContext) async -> LayoutNode {
-        let decoration = await resolveSingle(view, context.scoped(Identity.mix(child.id, NodeTag.decorationContent.rawValue)))
-        return DecorationNode(id: Identity.mix(child.id, NodeTag.decoration.rawValue), main: child,
-                              decoration: decoration, inFront: inFront)
-    }
-
-    private func wrap(_ child: LayoutNode) -> LayoutNode {
+    fileprivate func wrap(_ child: LayoutNode) -> LayoutNode {
         func id(_ tag: NodeTag) -> UInt64 { Identity.mix(child.id, tag.rawValue) }
 
-        switch modifier {
+        switch self {
         case .lineLimit, .truncation, .foreground, .font, .tracking, .textAlignment, .identity,
              .backgroundView, .overlayView:
             return child
@@ -396,7 +403,7 @@ extension ModifiedContent {
             return node
         case .focus, .cursor, .accessibility:
             let node = child as? InteractionNode ?? InteractionNode(id: id(.interaction), handlers: .init(), child: child)
-            switch modifier {
+            switch self {
             case .focus(let focus, let action, let adjust):
                 node.handlers.focusID = focus
                 node.handlers.activate = action

@@ -49,6 +49,21 @@ struct TextCacheTests {
         #expect(pass(labels(0..<20)).count == 20)
     }
 
+    /// The labels on screen outnumber the long texts that are gone.
+    @Test func longTextsThatAreGoneDoNotStayNextToManyLabels() {
+        let page = String(repeating: "page ", count: 4000)
+        pass(labels(0..<400) + labels(0..<300, page))
+        for _ in 0..<3 { pass(labels(0..<400)) }
+        #expect(caches.sizes.count == 400)
+        #expect(caches.shapeCount == 700)
+    }
+
+    @Test func longTextsThatTakeTurnsAreShapedOnce() {
+        let page = String(repeating: "page ", count: 4000)
+        for round in 0..<6 { pass(labels(0..<20) + labels(0..<250, "\(round % 2) \(page)")) }
+        #expect(caches.shapeCount == 520)
+    }
+
     @Test func longTextsOnScreenAreShapedOnce() {
         let page = String(repeating: "page ", count: 4000)
         for _ in 0..<4 { pass(labels(0..<300, page)) }

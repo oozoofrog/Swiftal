@@ -138,8 +138,8 @@ package final class TextCaches {
     /// More sizes to look at before the running pass shapes a text: those of this engine before the last sweep, and those
     /// that another engine shared.
     private var older = TextSizes(), known = TextSizes()
-    /// Number of sizes that this pass and the one before it asked for.
-    private var requests = 0, lastRequests = 0
+    /// Number of sizes that this pass and the one before it asked for, and the UTF-8 length of their texts.
+    private var requests = 0, lastRequests = 0, requestBytes = 0, lastRequestBytes = 0
     /// Number of sizes that all engines keep together, beyond what they show.
     package static let capacity = 4096
     private static let minEntries = 256
@@ -153,16 +153,16 @@ package final class TextCaches {
 
     /// Call before a pass. `room` is the part of `capacity` that the other engines leave. When the cache holds more than
     /// that, and more than twice the sizes that one of the last two passes asked for, only the sizes that this pass asks
-    /// for stay. `known` comes from another engine.
+    /// for stay. The same goes for the bytes of the texts and `maxBytes`. `known` comes from another engine.
     package func beginPass(known: TextSizes = TextSizes(), room: Int = capacity) {
         self.known = known
-        let limit = sizes.textBytes > Self.maxBytes ? 0 : max(Self.minEntries, room)
-        if sizes.count > max(limit, 2 * max(requests, lastRequests)) {
+        if sizes.count > max(Self.minEntries, room, 2 * requests, 2 * lastRequests)
+            || sizes.textBytes > max(Self.maxBytes, 2 * requestBytes, 2 * lastRequestBytes) {
             older = sizes
             sizes = TextSizes()
         }
-        lastRequests = requests
-        requests = 0
+        (lastRequests, lastRequestBytes) = (requests, requestBytes)
+        (requests, requestBytes) = (0, 0)
     }
 
     package func endPass() {
@@ -181,6 +181,7 @@ package final class TextCaches {
     package func measure(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
                                   truncationMode: TextTruncationMode) -> Size2D {
         requests += 1
+        requestBytes += text.utf8.count
         let style = TextSizes.Style(font: font, limit: lineLimit, mode: truncationMode)
         if let hit = sizes.size(of: text, width: maxWidth, style: style) { return hit }
         if let hit = older.size(of: text, width: maxWidth, style: style) ?? known.size(of: text, width: maxWidth, style: style) {

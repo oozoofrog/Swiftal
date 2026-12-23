@@ -24,7 +24,7 @@ corresponding work is verified. Individual version numbers may change.
 | 0.25–0.29 | Embed a Swiftal screen in SwiftUI, pass state across the boundary and use native input and accessibility features. |
 | 0.30–0.39 | Check frame timing, layout work and resource use against repeatable measurements on hardware. |
 | 0.40–0.49 | Build a first screen using the installation guide, DocC, previews and standalone samples. |
-| 0.90.0 | Review the frozen public API and migrate existing 0.x clients using the migration guide. |
+| 0.90.0 | Review the frozen public API and migrate existing 0.x clients using the [migration guide](docs/migration.md). |
 | 1.0.0-rc.1 | Install the tagged candidate in client apps and run the release checks below. |
 | 1.0.0 | Ship against the documented API with source compatibility across 1.x. |
 
@@ -54,10 +54,11 @@ against each 1.x candidate and comparing the public API with the frozen baseline
 - Provide a SwiftUI wrapper for the AppKit and UIKit hosts. Demonstrate state
   updates in both directions, resizing, removal and reattachment. Use
   [Orbit's current adapter](Samples/Orbit/Sources/OrbitApp.swift) as a starting point.
-- Document where view evaluation, signal subscriptions and host callbacks run.
-  Verify main-thread delivery of host callbacks during direct input and layout
-  changes. Include the case where shrinking scrollable content forces the host
-  to correct its scroll offset.
+- Keep the [concurrency rules](Sources/Swiftal/Swiftal.docc/Swiftal.md#concurrency)
+  current for view evaluation, signal subscriptions and host callbacks. The types
+  put callbacks on the main actor. Verify their order during direct input and
+  layout changes. Include the case where shrinking scrollable content forces the
+  host to correct its scroll offset.
 - Verify keyboard navigation, focus, VoiceOver actions, Reduce Motion and
   Reduce Transparency where applicable. Check that rotation and window resizing
   keep hit targets aligned with their content.

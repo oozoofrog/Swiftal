@@ -142,7 +142,7 @@ private struct MetalGrid: SwiftalView {
         }.padding(1)
     }
 
-    func engine() -> SwiftalEngine {
+    @MainActor func engine() -> SwiftalEngine {
         SwiftalEngine(root: self, viewport: Size2D(width: 1000, height: 1000), scale: 1)
     }
 }
@@ -428,15 +428,16 @@ private func waveform(_ backend: Backend, renderer: MetalBackgroundRenderer) asy
         return try await Task.detached {
             precondition(!Thread.isMainThread)
             let traces = Traces()
-            let engine = SwiftalEngine(root: MetalTraces(traces: traces),
-                                       viewport: Size2D(width: 800, height: 480), scale: 2)
-            let scene = engine.buildSceneSync()
+            let engine = await SwiftalEngine(root: MetalTraces(traces: traces),
+                                             viewport: Size2D(width: 800, height: 480), scale: 2)
+            let scene = await engine.buildScene()
             guard scene.primitives.count == 8 else { throw Failure("Missing sparkline slots") }
-            let before = engine.layoutPassCount
+            let before = await engine.layoutPassCount
             let result = try frames(traces) {
                 try renderer.renderOffscreen(scene: scene, streams: traces.streams)
             }
-            return UpdateResult(main: result.main, total: result.total, passes: engine.layoutPassCount - before)
+            let passes = await engine.layoutPassCount - before
+            return UpdateResult(main: result.main, total: result.total, passes: passes)
         }.value
     }
     let traces = Traces()
@@ -584,13 +585,13 @@ private func run() async throws {
     let rebuildEngine = SwiftalEngine(consumer: rebuildRenderer, viewport: viewport, scale: 2, clearColor: .clear) {
         Canvas(size: viewport) { _, out in drawMotionBenchHUD(&out, spin: angle.value, rotor: nil) }
     }
-    _ = rebuildEngine.buildSceneSync()
+    await rebuildEngine.buildScene()
     let rebuildPassesBefore = rebuildEngine.layoutPassCount
     let rebuildStart = CACurrentMediaTime()
     var rebuildEncode = 0.0, rebuildGPU = 0.0
     for i in 1...120 {
         angle.value = Float(i) * 0.05
-        _ = rebuildEngine.buildSceneSync()
+        await rebuildEngine.buildScene()
         let m = try rebuildRenderer.measureSubmittedFrame()
         rebuildEncode += m.cpuEncodeMS
         rebuildGPU += m.gpuMS
@@ -606,7 +607,7 @@ private func run() async throws {
     let gpuEngine = SwiftalEngine(consumer: gpuRenderer, viewport: viewport, scale: 2, clearColor: .clear) {
         Canvas(size: viewport) { _, out in drawMotionBenchHUD(&out, spin: 0, rotor: rotor) }
     }
-    let gpuScene = gpuEngine.buildSceneSync()
+    let gpuScene = await gpuEngine.buildScene()
     let gpuPassesBefore = gpuEngine.layoutPassCount
     let gpuBench = try gpuRenderer.benchmarkOffscreen(scene: gpuScene, iterations: 120, reuseScene: true, animated: true)
     let gpuPasses = gpuEngine.layoutPassCount - gpuPassesBefore

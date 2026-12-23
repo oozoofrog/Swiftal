@@ -95,10 +95,10 @@ public struct MenuRequest: Sendable {
     public var frame: Rect2D
     public var options: [String]
     public var selectedIndex: Int
-    public var onSelect: @Sendable (Int) -> Void
+    public var onSelect: @MainActor @Sendable (Int) -> Void
 
     public init(nodeID: UInt64, frame: Rect2D, options: [String], selectedIndex: Int,
-                onSelect: @escaping @Sendable (Int) -> Void) {
+                onSelect: @escaping @MainActor @Sendable (Int) -> Void) {
         self.nodeID = nodeID
         self.frame = frame
         self.options = options

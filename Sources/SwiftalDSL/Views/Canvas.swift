@@ -2,7 +2,7 @@ import SwiftalCore
 
 /// Escape hatch emitting arbitrary GPU primitives inside any layout.
 ///
-/// `draw` runs on the background layout queue during the emit pass and receives the canvas's
+/// `draw` runs in the background layout pass, during emit, and receives the canvas's
 /// placed frame in viewport coordinates. The engine then intersects each primitive's `clipRect`
 /// with the inherited clip, multiplies opacity, offsets `zIndex`, and fills a zero `nodeID`.
 /// With `size == nil` the canvas fills its proposal like a shape.
@@ -301,9 +301,9 @@ public struct PrimitiveEmitter: Sendable {
     }
 }
 
-extension Canvas: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        nodes.append(CanvasNode(id: context.nodeID(.canvas), size: size, draw: draw))
+extension Canvas {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
+        CanvasNode(id: context.nodeID(.canvas), size: size, draw: draw)
     }
 }
 

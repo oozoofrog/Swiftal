@@ -51,41 +51,41 @@ public struct Spacer: SwiftalView {
     }
 }
 
-extension VStack: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension VStack {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
         let id = context.nodeID(.vstack)
         var children: [LayoutNode] = []
         var inner = context
         inner.identity = id
-        resolveView(content, inner, into: &children)
+        await resolveView(content, inner, into: &children)
         nodes.append(StackNode(id: id, axis: .vertical, alignment: AxisAlignment(alignment), spacing: spacing, children: children))
     }
 }
 
-extension HStack: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension HStack {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
         let id = context.nodeID(.hstack)
         var children: [LayoutNode] = []
         var inner = context
         inner.identity = id
-        resolveView(content, inner, into: &children)
+        await resolveView(content, inner, into: &children)
         nodes.append(StackNode(id: id, axis: .horizontal, alignment: AxisAlignment(alignment), spacing: spacing, children: children))
     }
 }
 
-extension ZStack: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension ZStack {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
         let id = context.nodeID(.zstack)
         var children: [LayoutNode] = []
         var inner = context
         inner.identity = id
-        resolveView(content, inner, into: &children)
+        await resolveView(content, inner, into: &children)
         nodes.append(ZStackNode(id: id, alignment: alignment, children: children))
     }
 }
 
-extension Spacer: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        nodes.append(SpacerNode(id: context.nodeID(.spacer), minLength: minLength))
+extension Spacer {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
+        SpacerNode(id: context.nodeID(.spacer), minLength: minLength)
     }
 }

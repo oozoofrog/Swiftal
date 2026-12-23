@@ -58,9 +58,11 @@ struct PreviewEdit {
             return
         }
 
-        // Xcode's preview thunk imports SwiftUI. A scoped import keeps Swiftal's DSL names unambiguous.
+        // Xcode's preview thunk imports SwiftUI. Scoped imports keep Swiftal's DSL names unambiguous.
         let imports = """
         #if DEBUG
+        import struct SwiftUI.Image
+        import protocol SwiftUI.PreviewModifier
         import protocol SwiftUI.View
         #if os(macOS)
         import AppKit
@@ -68,21 +70,11 @@ struct PreviewEdit {
         import UIKit
         #endif
         """
+        let still = name.replacingOccurrences(of: ".", with: "") + "Still"
         let block = """
-        \(title), traits: .fixedLayout(width: 420, height: 280)) {
+        \(title), traits: .fixedLayout(width: 420, height: 280), .modifier(\(still)())) {
             do {
-                let host = try SwiftalHostView(root: \(root)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity))
-                // Canvas can capture the view before its Metal layer presents a frame.
-                let scene = host.engine.buildSceneSync(viewport: .init(width: 420, height: 280), scale: 2)
-                let image = try host.metalView.renderer.renderOffscreen(scene: scene)
-                #if os(macOS)
-                host.wantsLayer = true
-                host.layer?.contents = image
-                #else
-                host.layer.contents = image
-                #endif
-                return host
+                return try \(still).host()
             } catch {
                 #if os(macOS)
                 return NSTextField(wrappingLabelWithString: error.localizedDescription)
@@ -92,6 +84,24 @@ struct PreviewEdit {
                 label.text = error.localizedDescription
                 return label
                 #endif
+            }
+        }
+
+        private struct \(still): PreviewModifier {
+            static func host() throws -> SwiftalHostView {
+                try SwiftalHostView(root: \(root)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity))
+            }
+
+            // Canvas can capture the view before its Metal layer presents a frame.
+            static func makeSharedContext() async throws -> CGImage {
+                let host = try host()
+                let scene = await host.engine.buildScene(viewport: .init(width: 420, height: 280), scale: 2)
+                return try host.metalView.renderer.renderOffscreen(scene: scene)
+            }
+
+            func body(content: Content, context: CGImage) -> some View {
+                content.background(Image(decorative: context, scale: 2))
             }
         }
         #endif

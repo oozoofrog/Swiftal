@@ -26,7 +26,7 @@ import os
         host.layoutSubtreeIfNeeded()
         let renderer = host.metalView.renderer
         let layer = try #require(host.metalView.layer as? CAMetalLayer)
-        let scene = host.engine.buildSceneSync()
+        let scene = await host.engine.buildScene()
         let hit = try #require(scene.hitRegions.first).frame
         let publisher = PreviewLiveSession(loopbackOnly: true, transport: .tcpLossless)
         let viewer = PreviewLiveSession(transport: .tcpLossless)
@@ -70,7 +70,7 @@ import os
             try await Task.sleep(for: .milliseconds(30))
         }
         #expect(flag.peek())
-        #expect(host.engine.buildSceneSync().textRuns.contains { $0.text == "After" })
+        #expect(await host.engine.buildScene().textRuns.contains { $0.text == "After" })
         let result = try #require(screen.layer?.contents as! CGImage?)
         #expect(!CFEqual(data, result.dataProvider?.data))
         #expect(screen.received > 1)
@@ -94,7 +94,7 @@ import os
         host.layoutSubtreeIfNeeded()
         let renderer = host.metalView.renderer
         let layer = try #require(host.metalView.layer as? CAMetalLayer)
-        let scene = host.engine.buildSceneSync()
+        let scene = await host.engine.buildScene()
         let hit = try #require(scene.hitRegions.first).frame
         let publisher = PreviewLiveSession(loopbackOnly: true)
         let viewer = PreviewLiveSession(loopbackOnly: true)
@@ -134,7 +134,7 @@ import os
             try await Task.sleep(for: .milliseconds(25))
         }
         #expect(flag.peek())
-        #expect(host.engine.buildSceneSync().textRuns.contains { $0.text == "After" })
+        #expect(await host.engine.buildScene().textRuns.contains { $0.text == "After" })
 
         // Wait for the 150 ms debounced lossless LZFSE settle frame.
         for _ in 0..<80 where screen.settled == 0 {
@@ -229,6 +229,65 @@ import os
         #expect(receivedCount >= 1)
     }
 
+    @Test func automaticHostChoosesAPortThatIsFreeForTCP() async throws {
+        _ = NSApplication.shared
+        let host = try SwiftalHostView(clearColor: .ground, context: SwiftalMetalContext.shared()) {
+            Button("Port") {}
+        }
+        let window = VisibleWindow(contentRect: .init(x: 0, y: 0, width: 200, height: 120),
+                                   styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.frame = NSRect(x: 0, y: 0, width: 200, height: 120)
+        host.layoutSubtreeIfNeeded()
+        let publisher = PreviewLiveSession(loopbackOnly: true)
+        let viewer = PreviewLiveLink()
+        var ports = [UInt16](), blocked: UInt16?, blocker: Int32 = -1
+        publisher.willBindTCP = { port in
+            // Another program can hold the port already. Then the session has to choose again anyway.
+            if blocked == nil {
+                blocker = Self.listeningSocket(port: port)
+                if blocker >= 0 { blocked = port }
+            }
+            ports.append(port)
+        }
+        let (stream, writer) = AsyncStream<(UInt16, String)>.makeStream()
+        let server = Task {
+            defer { writer.finish() }
+            try await publisher.share(root: host, onReady: { writer.yield(($0, $1)) }, onConnect: {})
+        }
+        defer { server.cancel(); publisher.stop(); viewer.stop(); window.contentView = nil; window.close(); close(blocker) }
+        var invitations = stream.makeAsyncIterator()
+        let (port, key) = try #require(await invitations.next())
+        try #require(blocked != nil && ports.count > 1)
+        #expect(port == ports.last && port != blocked)
+        var connected = false
+        try await viewer.connect(host: "127.0.0.1", port: port, key: key, onConnect: {
+            connected = true
+            viewer.stop()
+        }, onMessage: { _ in })
+        #expect(connected)
+        publisher.stop()
+        try await server.value
+    }
+
+    /// Holds a loopback TCP port. Returns -1 if the port is not free.
+    private static func listeningSocket(port: UInt16) -> Int32 {
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(descriptor, 1) == 0 else { close(descriptor); return -1 }
+        return descriptor
+    }
+
     @Test func automaticViewerDoesNotFallbackToTCPOnWrongKey() async throws {
         _ = NSApplication.shared
         let host = try SwiftalHostView(clearColor: .ground, context: SwiftalMetalContext.shared()) {
@@ -296,7 +355,7 @@ import os
         host.layoutSubtreeIfNeeded()
         let renderer = host.metalView.renderer
         let layer = try #require(host.metalView.layer as? CAMetalLayer)
-        let hit = try #require(host.engine.buildSceneSync().hitRegions.first).frame
+        let hit = try #require(await host.engine.buildScene().hitRegions.first).frame
 
         let publisher = PreviewLiveSession(loopbackOnly: true)
         let viewer = PreviewLiveSession(loopbackOnly: true)
@@ -375,7 +434,7 @@ import os
             try await Task.sleep(for: .milliseconds(25))
         }
         #expect(flag.peek())
-        #expect(host.engine.buildSceneSync().textRuns.contains { $0.text == "After" })
+        #expect(await host.engine.buildScene().textRuns.contains { $0.text == "After" })
 
         for _ in 0..<80 where screen.settled == 0 {
             try await Task.sleep(for: .milliseconds(25))
@@ -440,7 +499,7 @@ import os
         window.setContentSize(NSSize(width: 240, height: 180))
         host.frame = NSRect(x: 0, y: 0, width: 240, height: 180)
         host.layoutSubtreeIfNeeded()
-        _ = host.engine.buildSceneSync()
+        _ = await host.engine.buildScene()
         for i in 0..<12 {
             _ = renderer.render(to: layer)
             if i < 3 { try await Task.sleep(for: .milliseconds(20)) }

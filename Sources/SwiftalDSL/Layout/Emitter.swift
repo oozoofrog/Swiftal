@@ -11,30 +11,31 @@ struct PanZoomSpec: Sendable {
 struct MenuSpec: Sendable {
     let options: [String]
     let selectedIndex: Int
-    let onSelect: @Sendable (Int) -> Void
+    let onSelect: @MainActor @Sendable (Int) -> Void
 }
 
 /// Editing callbacks of a `TextField` / `TextArea`.
 struct TextInputSpec: Sendable {
     let id: String
-    let onChange: (@Sendable (String) -> Void)?
-    let onCommit: (@Sendable (String) -> Void)?
+    let onChange: (@MainActor @Sendable (String) -> Void)?
+    let onCommit: (@MainActor @Sendable (String) -> Void)?
 }
 
 /// Tap / hover / pointer closures registered for one hit-region `nodeID`.
+@usableFromInline
 struct InteractionHandlers: Sendable {
     var focusID: String?
-    var activate: (@Sendable () -> Void)?
-    var adjust: (@Sendable (Int) -> Void)?
+    var activate: (@MainActor @Sendable () -> Void)?
+    var adjust: (@MainActor @Sendable (Int) -> Void)?
     var cursor: PointerCursor?
     var accessibility: AccessibilityNode?
-    var tap: (@Sendable () -> Void)?
-    var hover: (@Sendable (Bool) -> Void)?
-    var touches: (@Sendable ([TouchEvent]) -> Void)?
-    var pointer: (@Sendable (PointerEvent) -> Void)?
-    var rightClick: (@Sendable (Point2D, KeyModifiers) -> Void)?
-    var scroll: (@Sendable (ScrollEvent) -> Void)?
-    var magnify: (@Sendable (MagnifyEvent) -> Void)?
+    var tap: (@MainActor @Sendable () -> Void)?
+    var hover: (@MainActor @Sendable (Bool) -> Void)?
+    var touches: (@MainActor @Sendable ([TouchEvent]) -> Void)?
+    var pointer: (@MainActor @Sendable (PointerEvent) -> Void)?
+    var rightClick: (@MainActor @Sendable (Point2D, KeyModifiers) -> Void)?
+    var scroll: (@MainActor @Sendable (ScrollEvent) -> Void)?
+    var magnify: (@MainActor @Sendable (MagnifyEvent) -> Void)?
     var menu: MenuSpec?
     var textInput: TextInputSpec?
     var panZoom: PanZoomSpec?
@@ -107,29 +108,41 @@ final class Emitter {
         return UInt16(id)
     }
 
-    /// Emits `body` inside a new coordinate space with a fresh content clip.
-    func within(space id: UInt16, _ body: () -> Void) {
-        let (savedClip, savedSpace) = (clip, space)
-        clip = .infinite
-        space = UInt32(id)
-        body()
-        clip = savedClip
-        space = savedSpace
+    /// What `enter` replaces and `leave` restores.
+    struct Scope {
+        fileprivate let clip: Rect2D
+        fileprivate let space: UInt32
+        fileprivate let viewport3D: (id: String, frame: Rect2D)?
+        fileprivate let layer3D: String?
     }
 
-    /// Emits `body` inside a 3D viewport rooted at `frame` (its flat children live on the world's `z == 0` plane).
-    func within(viewport id: String, frame: Rect2D, camera: Camera3D?, depthBuffer: DepthBufferMode,
-                debugDepthBuffer: Bool, _ body: () -> Void) {
+    /// Starts a new coordinate space with a fresh content clip.
+    func enter(space id: UInt16) -> Scope {
+        let outer = Scope(clip: clip, space: space, viewport3D: viewport3D, layer3D: layer3D)
+        clip = .infinite
+        space = UInt32(id)
+        return outer
+    }
+
+    /// Starts a 3D viewport rooted at `frame` (its flat children live on the world's `z == 0` plane).
+    func enter(viewport id: String, frame: Rect2D, camera: Camera3D?, depthBuffer: DepthBufferMode,
+               debugDepthBuffer: Bool) -> Scope {
         let groupId = allocateSpace()
         viewports3D.append(Viewport3DInfo(id: id, groupId: groupId, frame: frame,
                                           camera: camera ?? .standard2D(viewport: frame.size), depthBuffer: depthBuffer,
                                           parentGroup: UInt16(truncatingIfNeeded: space), clipRect: clip,
                                           debugDepthBuffer: debugDepthBuffer, zIndex: zIndex, order: viewports3D.count))
-        let saved = (viewport3D, layer3D)
+        let outer = enter(space: groupId)
         viewport3D = (id, frame)
         layer3D = nil
-        within(space: groupId, body)
-        (viewport3D, layer3D) = saved
+        return outer
+    }
+
+    func leave(to outer: Scope) {
+        clip = outer.clip
+        space = outer.space
+        viewport3D = outer.viewport3D
+        layer3D = outer.layer3D
     }
 
     func addHitRegion(nodeID: UInt64, frame: Rect2D, handlers newHandlers: InteractionHandlers) {

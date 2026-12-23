@@ -2,7 +2,6 @@ import AppKit
 import CoreText
 import Swiftal
 import Testing
-import os
 
 // MARK: - Helpers
 
@@ -61,10 +60,10 @@ private let quadrants = makeImage(width: 8, height: 8) { x, y in
 
 private func center(_ r: Rect2D) -> Point2D { Point2D(x: r.midX, y: r.midY) }
 
-private final class Log<T: Sendable>: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock<[T]>(initialState: [])
-    func append(_ value: T) { lock.withLock { $0.append(value) } }
-    var values: [T] { lock.withLock { $0 } }
+@MainActor
+private final class Log<T: Sendable> {
+    private(set) var values: [T] = []
+    func append(_ value: T) { values.append(value) }
 }
 
 @MainActor
@@ -184,31 +183,31 @@ private struct Board: SwiftalView {
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
 struct InteractiveTests {
     // P0: higher-z shapes and images occlude lower-z text; equal z keeps v0.6 (text on top) with one band.
-    @Test func zBandsOccludeLowerTextAcrossPipelines() throws {
+    @Test func zBandsOccludeLowerTextAcrossPipelines() async throws {
         let size = Size2D(width: 120, height: 60)
-        func render(_ view: Occlusion) throws -> (Bitmap, RenderMetrics) {
-            let result = try SwiftalSnapshot.render(root: view, viewport: size, scale: 1,
+        func render(_ view: Occlusion) async throws -> (Bitmap, RenderMetrics) {
+            let result = try await SwiftalSnapshot.render(root: view, viewport: size, scale: 1,
                                                     textures: ["v070.occluder": makeImage(width: 4, height: 4) { _, _ in (255, 90, 110) }])
             return (Bitmap(result.image), result.metrics)
         }
         let white: ((r: Int, g: Int, b: Int)) -> Bool = { $0.r > 200 && $0.g > 200 && $0.b > 200 }
-        let (bare, bareMetrics) = try render(Occlusion(cover: false, raise: false, image: false))
+        let (bare, bareMetrics) = try await render(Occlusion(cover: false, raise: false, image: false))
         #expect(bare.count(0..<120, 0..<60, where: white) > 50)
         #expect(bareMetrics.drawCallCount == 1)
 
         // Same z: v0.6 order (text above shapes), still a single band = 2 draw calls.
-        let (flat, flatMetrics) = try render(Occlusion(cover: true, raise: false, image: false))
+        let (flat, flatMetrics) = try await render(Occlusion(cover: true, raise: false, image: false))
         #expect(flat.count(0..<120, 0..<60, where: white) > 50)
         #expect(flatMetrics.drawCallCount == 2)
 
         // Raised shape: a second band paints the rect over the glyphs.
-        let (raised, raisedMetrics) = try render(Occlusion(cover: true, raise: true, image: false))
+        let (raised, raisedMetrics) = try await render(Occlusion(cover: true, raise: true, image: false))
         #expect(raised.count(0..<120, 0..<60, where: white) == 0)
         #expect(raised.matches(60, 30, .danger))
         #expect(raisedMetrics.drawCallCount == 2)
 
         // Raised textured quad occludes text too.
-        let (image, _) = try render(Occlusion(cover: true, raise: true, image: true))
+        let (image, _) = try await render(Occlusion(cover: true, raise: true, image: true))
         #expect(image.count(0..<120, 0..<60, where: white) == 0)
         #expect(image.matches(60, 30, .danger))
     }
@@ -283,12 +282,12 @@ struct InteractiveTests {
         #expect(view.onMagnify?(MagnifyEvent(location: Point2D(x: 400, y: 400), magnification: 0.1, phase: .began)) == false)
     }
 
-    @Test func multipleIndependentAndHorizontalScrollViews() async throws {
+    @Test @MainActor func multipleIndependentAndHorizontalScrollViews() async throws {
         let taps = Log<Int>()
         let size = Size2D(width: 200, height: 100)
         let renderer = try MetalBackgroundRenderer()
         let engine = SwiftalEngine(consumer: renderer, viewport: size, scale: 1) { TwoScrollers(taps: taps) }
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         let regions = scene.scrollRegions
         #expect(regions.map(\.id) == ["list", "strip"])
         #expect(Set(regions.map(\.groupId)).count == 2 && !regions.contains { $0.groupId == 0 })
@@ -324,9 +323,9 @@ struct InteractiveTests {
         #expect(engine.scrollOffset(forRegion: "strip") == Point2D(x: 100, y: 0))
 
         // Pixels: each region renders with its own offset and clips to its viewport.
-        let base = Bitmap(try SwiftalSnapshot.render(root: TwoScrollers(taps: taps), viewport: size, scale: 1).image)
+        let base = Bitmap(try await SwiftalSnapshot.render(root: TwoScrollers(taps: taps), viewport: size, scale: 1).image)
         #expect(base.matches(125, 50, .cyan) && base.matches(50, 25, .danger) && base.matches(75, 75, .green))
-        let moved = Bitmap(try SwiftalSnapshot.render(
+        let moved = Bitmap(try await SwiftalSnapshot.render(
             root: TwoScrollers(taps: taps), viewport: size, scale: 1,
             scrollOffsets: ["strip": Point2D(x: 50, y: 0), "list": Point2D(x: 0, y: 50)]).image)
         #expect(moved.matches(125, 50, .amber))
@@ -336,9 +335,9 @@ struct InteractiveTests {
         #expect(moved.count(0..<100, 0..<100) { abs($0.r - 0x35) < 10 && abs($0.b - 0xFF) < 10 } == 0)
     }
 
-    @Test func imageViewTexturedQuadPixels() throws {
+    @Test func imageViewTexturedQuadPixels() async throws {
         let size = Size2D(width: 80, height: 80)
-        let stretch = try SwiftalSnapshot.render(
+        let stretch = try await SwiftalSnapshot.render(
             root: ImageView(textureKey: "v070.quadrants", contentMode: .stretch).frame(width: 80, height: 80),
             viewport: size, scale: 1, textures: ["v070.quadrants": quadrants])
         let px = Bitmap(stretch.image)
@@ -350,21 +349,21 @@ struct InteractiveTests {
 
         // Fit letterboxes a 2:1 image; rounded corners clip; tint multiplies.
         let wide = makeImage(width: 16, height: 8) { _, _ in (255, 255, 255) }
-        let fit = Bitmap(try SwiftalSnapshot.render(
+        let fit = Bitmap(try await SwiftalSnapshot.render(
             root: ImageView(textureKey: "v070.wide", contentMode: .fit, cornerRadius: 0, tint: .cyan)
                 .frame(width: 80, height: 80),
             viewport: size, scale: 1, textures: ["v070.wide": wide]).image)
         #expect(fit.matches(40, 40, .cyan))
         #expect(fit.matches(40, 8, .ground))
         #expect(fit.matches(40, 72, .ground))
-        let rounded = Bitmap(try SwiftalSnapshot.render(
+        let rounded = Bitmap(try await SwiftalSnapshot.render(
             root: ImageView(textureKey: "v070.quadrants", contentMode: .fill, cornerRadius: 30).frame(width: 80, height: 80),
             viewport: size, scale: 1, textures: ["v070.quadrants": quadrants]).image)
         #expect(rounded.matches(1, 1, .ground))
         #expect(rounded.matches(20, 20, ColorRGBA(r: 1, g: 0, b: 0)))
 
         // PrimitiveEmitter.image with a UV sub-rect (bottom-right quadrant only) inside a Canvas.
-        let canvas = Bitmap(try SwiftalSnapshot.render(
+        let canvas = Bitmap(try await SwiftalSnapshot.render(
             root: Canvas { frame, out in
                 out.image(rect: frame, textureKey: "v070.quadrants", uvRect: Rect2D(x: 0.5, y: 0.5, width: 0.5, height: 0.5))
             }.frame(width: 80, height: 80),
@@ -372,7 +371,7 @@ struct InteractiveTests {
         #expect(canvas.matches(10, 10, .white) && canvas.matches(70, 70, .white))
 
         // Missing textures draw nothing.
-        let missing = try SwiftalSnapshot.render(
+        let missing = try await SwiftalSnapshot.render(
             root: ImageView(textureKey: "v070.missing").frame(width: 80, height: 80), viewport: size, scale: 1)
         #expect(Bitmap(missing.image).matches(40, 40, .ground))
         #expect(missing.metrics.drawCallCount == 0)
@@ -386,7 +385,7 @@ struct InteractiveTests {
     }
 
     @Test func shapeViewsStayInlineInExistentials() {
-        // `resolveView` casts every view to `any ResolvableView`; values over 24 bytes get heap-boxed per node.
+        // `AnySwiftalView` stores an existential; values over 24 bytes get heap-boxed.
         #expect(MemoryLayout<RoundedRect>.size <= 24)
         #expect(MemoryLayout<Circle>.size <= 24)
         var font = FontSpec.body.design(.serif).italic().lineSpacing(3)
@@ -396,7 +395,7 @@ struct InteractiveTests {
         #expect(font.design == .monospaced && !font.italic && font != FontSpec.body)
     }
 
-    @Test func fontSpecDesignItalicAndLineSpacing() throws {
+    @Test func fontSpecDesignItalicAndLineSpacing() async throws {
         let measurer = CoreTextMeasurer.shared
         let sample = "Hamburgefonstiv 0123"
         let base = FontSpec(size: 20)
@@ -423,25 +422,25 @@ struct InteractiveTests {
         #expect(FontSpec(size: 13, weight: .bold, monospaced: true)
                 == FontSpec(size: 13, weight: .bold, monospaced: true, design: .default, italic: false, lineSpacing: 0))
 
-        func glyphs(_ font: FontSpec) throws -> Data {
-            try SwiftalSnapshot.render(root: Text("Swiftal").font(font).frame(width: 140, height: 40),
+        func glyphs(_ font: FontSpec) async throws -> Data {
+            try await SwiftalSnapshot.render(root: Text("Swiftal").font(font).frame(width: 140, height: 40),
                                        viewport: Size2D(width: 140, height: 40), scale: 1).image.dataProvider!.data! as Data
         }
-        let upright = try glyphs(FontSpec(size: 24))
-        #expect(try glyphs(FontSpec(size: 24).italic()) != upright)
-        #expect(try glyphs(FontSpec(size: 24).design(.serif)) != upright)
-        #expect(try glyphs(FontSpec(size: 24).design(.rounded)) != upright)
+        let upright = try await glyphs(FontSpec(size: 24))
+        #expect(try await glyphs(FontSpec(size: 24).italic()) != upright)
+        #expect(try await glyphs(FontSpec(size: 24).design(.serif)) != upright)
+        #expect(try await glyphs(FontSpec(size: 24).design(.rounded)) != upright)
     }
 
-    @Test func shadowAndLinearGradientPixels() throws {
+    @Test func shadowAndLinearGradientPixels() async throws {
         let size = Size2D(width: 100, height: 100)
         func card(_ shadow: Bool) -> AnySwiftalView {
             let rect = RoundedRect(cornerRadius: 0, fill: .cyan).frame(width: 40, height: 40)
             return shadow ? AnySwiftalView(rect.shadow(color: .black, radius: 2, offsetX: 10, offsetY: 10))
                           : AnySwiftalView(rect)
         }
-        let plain = Bitmap(try SwiftalSnapshot.render(root: card(false), viewport: size, scale: 1, clearColor: .white).image)
-        let lifted = Bitmap(try SwiftalSnapshot.render(root: card(true), viewport: size, scale: 1, clearColor: .white).image)
+        let plain = Bitmap(try await SwiftalSnapshot.render(root: card(false), viewport: size, scale: 1, clearColor: .white).image)
+        let lifted = Bitmap(try await SwiftalSnapshot.render(root: card(true), viewport: size, scale: 1, clearColor: .white).image)
         #expect(plain.matches(75, 75, .white))
         // The root is top-leading aligned: card at 0..40, shadow offset to 10..50.
         #expect(plain.matches(45, 45, .white))
@@ -450,32 +449,32 @@ struct InteractiveTests {
         #expect(lifted.matches(45, 5, .white))       // above the offset shadow
         #expect(lifted.matches(75, 75, .white))
 
-        let horizontal = Bitmap(try SwiftalSnapshot.render(
+        let horizontal = Bitmap(try await SwiftalSnapshot.render(
             root: RoundedRect(cornerRadius: 0).linearGradient(startColor: .black, endColor: .white)
                 .frame(width: 100, height: 20),
             viewport: Size2D(width: 100, height: 20), scale: 1).image)
         let left = horizontal.rgb(2, 10).r, mid = horizontal.rgb(50, 10).r, right = horizontal.rgb(97, 10).r
         #expect(left < 20 && right > 235 && mid > 100 && mid < 160)
 
-        let column = Bitmap(try SwiftalSnapshot.render(
+        let column = Bitmap(try await SwiftalSnapshot.render(
             root: Circle().linearGradient(startColor: .black, endColor: .white, angleRadians: .pi / 2)
                 .frame(width: 60, height: 60),
             viewport: Size2D(width: 60, height: 60), scale: 1).image)
         #expect(column.rgb(30, 4).r < 40 && column.rgb(30, 56).r > 215)
 
-        let modifier = Bitmap(try SwiftalSnapshot.render(
+        let modifier = Bitmap(try await SwiftalSnapshot.render(
             root: RoundedRect(cornerRadius: 0, fill: .white).linearGradient(startColor: .danger, endColor: .cyan)
                 .frame(width: 100, height: 20),
             viewport: Size2D(width: 100, height: 20), scale: 1).image)
         #expect(modifier.matches(0, 10, .danger, tolerance: 12) && modifier.matches(99, 10, .cyan, tolerance: 12))
     }
 
-    @Test func transformGroupPanZoomWithoutRelayout() throws {
+    @Test @MainActor func transformGroupPanZoomWithoutRelayout() async throws {
         let taps = Log<Int>()
         let size = Size2D(width: 200, height: 200)
         let renderer = try MetalBackgroundRenderer()
         let engine = SwiftalEngine(consumer: renderer, viewport: size, scale: 1) { Board(taps: taps) }
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         let region = try #require(scene.transformRegions.first)
         #expect(region.id == "board" && region.groupId > 0 && region.frame == Rect2D(x: 0, y: 0, width: 200, height: 200))
         let passes = engine.layoutPassCount
@@ -489,7 +488,7 @@ struct InteractiveTests {
         #expect(engine.handleTap(at: Point2D(x: 150, y: 120)))  // (150-30)/2 = 60, 120/2 = 60: inside 50...70
         #expect(taps.values == [1, 1])
 
-        let pixels = Bitmap(try SwiftalSnapshot.render(root: Board(taps: taps), viewport: size, scale: 1,
+        let pixels = Bitmap(try await SwiftalSnapshot.render(root: Board(taps: taps), viewport: size, scale: 1,
                                                        transforms: ["board": zoomed]).image)
         #expect(pixels.matches(150, 120, .danger))
         #expect(pixels.matches(60, 60, .ground))
@@ -513,12 +512,12 @@ struct InteractiveTests {
         #expect(renderer.transform(forGroup: "board") == engine.transform(forGroup: "board"))
     }
 
-    @Test func sliderToggleAndSegmentedControl() throws {
+    @Test @MainActor func sliderToggleAndSegmentedControl() async throws {
         let values = Log<Double>()
         let slider = SwiftalEngine(consumer: nil, viewport: Size2D(width: 216, height: 20), scale: 1) {
             Slider(value: 0.3, step: 0.1, onChange: { values.append($0) }).frame(width: 216)
         }
-        let sliderScene = slider.buildSceneSync()
+        let sliderScene = await slider.buildScene()
         let track = try #require(sliderScene.hitRegions.first)
         #expect(track.cursor == .pointingHand)
         // Click-to-jump at 50 %, captured drag past both ends, release.
@@ -541,7 +540,7 @@ struct InteractiveTests {
                 Toggle(isOn: true, label: "Sync", style: .checkbox) { toggles.append($0) }
             }
         }
-        let toggleScene = toggle.buildSceneSync()
+        let toggleScene = await toggle.buildScene()
         let boxes = toggleScene.accessibilityNodes.filter { $0.role == .checkBox }
         #expect(boxes.map(\.isSelected) == [false, true])
         #expect(boxes.map(\.label) == ["Wi-Fi", "Sync"])
@@ -554,7 +553,7 @@ struct InteractiveTests {
         let segmented = SwiftalEngine(consumer: nil, viewport: Size2D(width: 240, height: 28), scale: 1) {
             SegmentedControl(options: ["Day", "Week", "Month"], selectedIndex: 1) { picks.append($0) }
         }
-        let segmentScene = segmented.buildSceneSync()
+        let segmentScene = await segmented.buildScene()
         let radios = segmentScene.accessibilityNodes.filter { $0.role == .radioButton }
         #expect(radios.map(\.label) == ["Day", "Week", "Month"])
         #expect(radios.map(\.isSelected) == [false, true, false])
@@ -710,8 +709,8 @@ extension InteractiveTests {
         #expect(scene.accessibilityNodes.first?.value == nil)
     }
 
-    @Test func emojiRetainsIntrinsicColorBesideMonochromeGlyphs() throws {
-        let result = try SwiftalSnapshot.render(
+    @Test func emojiRetainsIntrinsicColorBesideMonochromeGlyphs() async throws {
+        let result = try await SwiftalSnapshot.render(
             root: Text("A😀한").font(FontSpec(size: 36)).foregroundColor(.white),
             viewport: Size2D(width: 160, height: 64), scale: 1)
         let pixels = Bitmap(result.image)
@@ -719,22 +718,22 @@ extension InteractiveTests {
         #expect(pixels.count(0..<160, 0..<64) { min($0.r, $0.g, $0.b) > 220 } > 60)
     }
 
-    @Test func markdownPreservesUnicodeAndInlineStyles() throws {
+    @Test func markdownPreservesUnicodeAndInlineStyles() async throws {
         let source = "# 한글 👩🏽‍💻\n\n**Bold** *italic* `code` [東京](https://example.org)\n\n- مرحبا\n- e\u{301}"
         #expect(Text(source).content == source)
         let formatted = Text(markdown: source)
         #expect(formatted.content == "한글 👩🏽‍💻\nBold italic code 東京\n• مرحبا\n• e\u{301}")
-        func pixels(_ text: Text) throws -> Data {
-            try SwiftalSnapshot.render(root: text.font(FontSpec(size: 18)).frame(width: 180, height: 64),
+        func pixels(_ text: Text) async throws -> Data {
+            try await SwiftalSnapshot.render(root: text.font(FontSpec(size: 18)).frame(width: 180, height: 64),
                 viewport: Size2D(width: 180, height: 64), scale: 1).image.dataProvider!.data! as Data
         }
-        let plain = try pixels(Text("Hello"))
+        let plain = try await pixels(Text("Hello"))
         for source in ["**Hello**", "*Hello*", "`Hello`", "# Hello"] {
             let styled = Text(markdown: source)
             #expect(styled.content == "Hello")
-            #expect(try pixels(styled) != plain)
+            #expect(try await pixels(styled) != plain)
         }
-        #expect(try pixels(Text(markdown: "**Hello** world\nnext", lineLimit: 1)) != pixels(Text("Hello world\nnext", lineLimit: 1)))
+        #expect(try await pixels(Text(markdown: "**Hello** world\nnext", lineLimit: 1)) != pixels(Text("Hello world\nnext", lineLimit: 1)))
     }
 }
 

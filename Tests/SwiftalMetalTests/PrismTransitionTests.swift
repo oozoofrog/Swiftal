@@ -7,7 +7,7 @@ import Testing
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires Metal"))
 struct PrismTransitionTests {
-    @Test func foldedBandsKeepTheirOrderAndReturnToTheLiveRaster() throws {
+    @Test func foldedBandsKeepTheirOrderAndReturnToTheLiveRaster() async throws {
         let renderer = try MetalBackgroundRenderer()
         let size = Size2D(width: 240, height: 120)
         let view = Canvas(size: size) { _, out in
@@ -16,7 +16,7 @@ struct PrismTransitionTests {
                                 fill: .init(hex: UInt32(hex)), cornerRadius: 0)
             }
         }
-        let base = SwiftalEngine(root: view, viewport: size, scale: 1, clearColor: .clear).buildSceneSync()
+        let base = await SwiftalEngine(root: view, viewport: size, scale: 1, clearColor: .clear).buildScene()
         var flow = ParticleAttraction(center: .init(x: 120, y: 60), protectedRadius: 10, strength: 1, pulseStart: 20)
         flow.playback = .burst
         flow.prismTransition = .init(extent: 210, contacts: [-16,12,16,12])
@@ -49,19 +49,19 @@ struct PrismTransitionTests {
         #expect(try pixels(invalid, 0.51) == pixels(flow, 0.51))
     }
 
-    @Test func pensWriteOnlyRegisteredPixelsAndExtinguishInsideThePrism() throws {
+    @Test func pensWriteOnlyRegisteredPixelsAndExtinguishInsideThePrism() async throws {
         let renderer = try MetalBackgroundRenderer()
         let size = Size2D(width: 240, height: 120)
-        func raster(_ ink: UInt32) -> RenderScene {
+        func raster(_ ink: UInt32) async -> RenderScene {
             let view = Canvas(size: size) { _, out in
                 for x in stride(from: 0, to: 240, by: 24) {
                     out.roundedRect(.init(x: Float(x), y: 0, width: 12, height: 120),
                                     fill: .init(hex: ink), cornerRadius: 0)
                 }
             }
-            return SwiftalEngine(root: view, viewport: size, scale: 1, clearColor: .clear).buildSceneSync()
+            return await SwiftalEngine(root: view, viewport: size, scale: 1, clearColor: .clear).buildScene()
         }
-        let base = raster(0xff0000), changed = raster(0x00ff00)
+        let base = await raster(0xff0000), changed = await raster(0x00ff00)
         var flow = ParticleAttraction(center: .init(x: 120, y: 60), protectedRadius: 10, strength: 1, pulseStart: 20)
         flow.playback = .burst
         flow.prismTransition = .init(extent: 210, contacts: [-16,12,16,12])

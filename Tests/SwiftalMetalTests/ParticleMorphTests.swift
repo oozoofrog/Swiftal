@@ -52,13 +52,13 @@ struct ParticleMorphRenderTests {
         try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
     }
 
-    private func scene(_ effect: ParticleMorph) -> RenderScene {
+    private func scene(_ effect: ParticleMorph) async -> RenderScene {
         let canvas = Canvas { frame, out in out.particleMorph(effect, in: frame) }
-        return SwiftalEngine(root: canvas, viewport: .init(width: 180, height: 90),
-                             scale: 1, clearColor: .clear).buildSceneSync()
+        return await SwiftalEngine(root: canvas, viewport: .init(width: 180, height: 90),
+                                   scale: 1, clearColor: .clear).buildScene()
     }
 
-    @Test func allTrajectoriesJoinAtBothEndsAndAcrossPhases() throws {
+    @Test func allTrajectoriesJoinAtBothEndsAndAcrossPhases() async throws {
         let renderer = try privateRenderer()
         let from = ParticleCloud(text: "봄")
         let to = ParticleCloud(text: "春")
@@ -70,7 +70,7 @@ struct ParticleMorphRenderTests {
                 for gather in ParticleMorph.Gather.allCases {
                     let style = ParticleMorph.Style(split: split, motion: motion, gather: gather)
                     let effect = ParticleMorph(from: from, to: to, style: style, startTime: epoch)
-                    let source = scene(effect)
+                    let source = await scene(effect)
                     func frame(_ seconds: Double) throws -> Data {
                         let image = try renderer.renderOffscreen(scene: source, animationClock: epoch + seconds)
                         return try #require(image.dataProvider?.data) as Data
@@ -96,7 +96,7 @@ struct ParticleMorphRenderTests {
         #expect(arrivals.count == 3)
     }
 
-    @Test func independentCanvasesPreserveClipAndPaintOrder() throws {
+    @Test func independentCanvasesPreserveClipAndPaintOrder() async throws {
         let point = ParticleCloud(points: [[0, 0]])
         func batch(_ color: ColorRGBA) -> ParticleMorph {
             var effect = ParticleMorph(from: point, to: point, startTime: 0)
@@ -113,8 +113,8 @@ struct ParticleMorphRenderTests {
                 out.roundedRect(.init(x: frame.midX-4, y: frame.midY-4, width: 8, height: 8), fill: .white)
             }
         }
-        let scene = SwiftalEngine(root: root, viewport: .init(width: 110, height: 50),
-                                  scale: 1, clearColor: .clear).buildSceneSync()
+        let scene = await SwiftalEngine(root: root, viewport: .init(width: 110, height: 50),
+                                        scale: 1, clearColor: .clear).buildScene()
         let image = try privateRenderer().renderOffscreen(scene: scene, animationClock: 0)
         let data = try #require(image.dataProvider?.data)
         let bytes = try #require(CFDataGetBytePtr(data))
@@ -128,10 +128,10 @@ struct ParticleMorphRenderTests {
         }
     }
 
-    @Test func reducedMotionAndPauseStopFrameDemand() throws {
+    @Test func reducedMotionAndPauseStopFrameDemand() async throws {
         let renderer = try privateRenderer()
         var effect = ParticleMorph(from: .init(text: "A"), to: .init(text: "O"), startTime: 0)
-        let source = scene(effect)
+        let source = await scene(effect)
         renderer.submit(scene: source)
         #expect(renderer.isAnimating)
         for i in 1...4 {
@@ -151,7 +151,7 @@ struct ParticleMorphRenderTests {
         #expect(CFEqual(a.dataProvider!.data, b.dataProvider!.data))
         renderer.setScreenEffect(.init(enabled: false))
         effect.setSpeed(0, at: 3)
-        renderer.submit(scene: scene(effect))
+        await renderer.submit(scene: scene(effect))
         #expect(!renderer.isAnimating)
     }
 }

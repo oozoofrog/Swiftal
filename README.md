@@ -29,6 +29,11 @@ UIKit hosts share the 2D layout and Metal renderer. They compile the bundled sha
 
 Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.24.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.24.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
 
+### Next release
+
+- Swiftal uses Swift Concurrency only. Layout runs on an actor. `SwiftalEngine`, signals, view handlers and callbacks belong to the main actor.
+- `await engine.buildScene(...)` replaces `buildSceneSync`. `await engine.update(...)` shows a new scene in the same step as your own window or layer changes. Read [Migration from 0.25](docs/migration.md#from-025) before you update.
+
 ### New in 0.24.0
 
 - [Swiftal Canvas](docs/preview.md#preview-a-view-in-xcode-canvas) adds **Editor → Swiftal → Preview in Canvas** to Xcode. Select a Swiftal view name or initializer to insert an editable `#Preview`.
@@ -70,7 +75,7 @@ Swiftal moves view evaluation, layout math, diffing, hit-region indexing, and Me
 
 | Bottleneck in Conventional UI Frameworks | Swiftal Architecture |
 |---|---|
-| Main-thread `body` evaluation & layout stalls under load | Dedicated `swiftal.layout` serial queue runs `body`, measure/place, and scene emission (`0%` main-thread layout) |
+| Main-thread `body` evaluation & layout stalls under load | A layout actor runs `body`, measure/place, and scene emission (`0%` main-thread layout) |
 | One CALayer / draw call per view collapses at 1,000+ nodes | Single instanced Metal SDF uber-shader handles rounded rects, chamfers, rings, heat bars, and line traces per paint band |
 | High-frequency charts/telemetry trigger full layout passes | `GPURingStream` pushes numeric samples directly to Metal sparkline buffers with **0 layout rebuilds** |
 | SwiftUI-like ergonomics sacrificed for raw Metal engines | Full `@ViewBuilder` (Swift 6 parameter packs, no 10-child limit), `VStack`/`HStack`/`ZStack`, `ForEach`, `Spacer`, `@Signal` auto-dependency tracking |
@@ -101,7 +106,7 @@ Measured with `SwiftalBench` (`swift run -c release SwiftalBench`, 5 rotating tr
 
 | Backend | Main-Thread ms | Total ms | Layout Passes |
 |---|---:|---:|---:|
-| **Swiftal** | **0.029** | **0.872** | **2** (coalesced on BG queue) |
+| **Swiftal** | **0.029** | **0.872** | **2** (coalesced off the main thread) |
 | AppKit/CALayer (UIKit equiv.) | 29.667 | 29.667 | 50 |
 | SwiftUI | 217.376 | 217.376 | 50 |
 
@@ -315,7 +320,7 @@ struct Inspector: SwiftalView {
 }
 ```
 
-Every view handler, control callback and host callback runs on the main thread; layout and Metal encoding stay on background queues.
+Every view handler, control callback and host callback runs on the main actor; layout runs on its own actor and Metal encoding on a background queue.
 
 ---
 
@@ -488,7 +493,7 @@ let json = try JSONEncoder().encode(report) // Codable for telemetry logs or CI 
 
 - **Instruments profiling**: Swiftal emits `OSSignposter` intervals under subsystem `"Swiftal"`, category `.pointsOfInterest` (`Layout`, `Prepare`, `NextDrawable`, `Encode`, `GPU`, `SceneSubmit`, `VsyncTick`), guarded by `poster.isEnabled` for near-zero overhead when detached.
 - **Process truth**: `SwiftalProcessProbe.sample()` reads `proc_pid_rusage(RUSAGE_INFO_V4)` in a single syscall (`userSeconds`, `systemSeconds`, `instructions`, `cycles`, `interruptWakeups`, `physicalFootprintMB`).
-- **Cached text pipeline**: `CoreTextMeasurer.makeCTFont(_:)` caches `CTFont` instances, `GlyphAtlas` caches both whole `TextRun` batches and per-run shaped `CTLine` glyphs, and `FrameBuffers` skips GPU buffer uploads when text runs are unchanged.
+- **Cached text pipeline**: Each engine's layout pass caches fonts and text measurements, `GlyphAtlas` caches both whole `TextRun` batches and per-run shaped `CTLine` glyphs, and `FrameBuffers` skips GPU buffer uploads when text runs are unchanged.
 
 ---
 
@@ -496,7 +501,7 @@ let json = try JSONEncoder().encode(report) // Codable for telemetry logs or CI 
 
 ```text
 SwiftalView DSL (@Signal, @ViewBuilder, VStack/HStack/ZStack, ForEach, Shapes)
-        │  [swiftal.layout — background serial queue, single-flight coalescing]
+        │  [layout actor — off the main thread, single-flight coalescing]
         ▼
   RenderScene IR  (SwiftalCore: Sendable value types — primitives, text runs, hit regions)
         │  [swiftal.metal.render — background queue, 3-frame triple buffering]
@@ -512,10 +517,10 @@ SwiftalView DSL (@Signal, @ViewBuilder, VStack/HStack/ZStack, ForEach, Shapes)
 
 | Target | Responsibility |
 |---|---|
-| `SwiftalCore` | Lock-free/Sendable `RenderScene` IR, `GPURingStream`, thread-safe `CoreTextMeasurer` |
+| `SwiftalCore` | Sendable `RenderScene` IR, `GPURingStream`, `CoreTextMeasurer` |
 | `SwiftalDSL` | SwiftUI-like declarative DSL (`@ViewBuilder`, `@Signal`, layout engine, hit-testing, `SwiftalEngine`) |
 | `SwiftalMetal` | Runtime MSL SDF uber-shader, Retina `GlyphAtlas`, triple-buffered `MetalBackgroundRenderer`, `SwiftalMetalView` |
-| `Swiftal` | Public umbrella (`@_exported import`) + `SwiftalHostView` + headless `SwiftalSnapshot.render(...)` |
+| `Swiftal` | Public umbrella (`@_exported import`) + `SwiftalHostView` + headless `await SwiftalSnapshot.render(...)` |
 | `SwiftalPreview` | [Code on demand and live views](docs/preview.md) for developer tools. Compile Swift on macOS and share a running view with a Mac or iPhone. |
 | `SwiftalDemo` | Interactive hardware HUD + `--text`, `--particles`, `--morph`, `--panel`, `--3d`, `--render-preview <path.png>`, and `--3d-snapshot <dir>` exporters |
 | `SwiftalBench` | 10,000-node declarative UI + 8-stream zero-layout benchmark harness |

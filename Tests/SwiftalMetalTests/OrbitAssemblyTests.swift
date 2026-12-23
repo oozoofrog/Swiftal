@@ -55,7 +55,7 @@ struct OrbitAssemblyTests {
         #expect(glow.sample(at: 1.42) == nil)
     }
 
-    private func stage() -> RenderScene {
+    private func stage() async -> RenderScene {
         let view = Viewport3D(id: "stage", depthBuffer: .enabled) {
             Scene3D(id: "letters") { _ in
                 var mesh = Mesh3D.box(center: [100, 100, 0], size: [120, 120, 4],
@@ -68,7 +68,7 @@ struct OrbitAssemblyTests {
                 return mesh
             }
         }
-        var scene = SwiftalEngine(root: view, viewport: .init(width: 200, height: 200), scale: 1).buildSceneSync()
+        var scene = await SwiftalEngine(root: view, viewport: .init(width: 200, height: 200), scale: 1).buildScene()
         scene.clearColor = .clear
         // A solid green cube face in the band above the red glyphs makes
         // incorrect compositing observable independently of the mesh shading.
@@ -81,9 +81,9 @@ struct OrbitAssemblyTests {
         return scene
     }
 
-    @Test func glassAndExposureAreOptInAndStopOnCommitOrReducedMotion() throws {
+    @Test func glassAndExposureAreOptInAndStopOnCommitOrReducedMotion() async throws {
         let renderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
-        var fixture = stage()
+        var fixture = await stage()
         fixture.meshes3D[0].mesh.reliefInk = .anchoredGlyphs(center: [100,100], unit: 6)
         var flow = ParticleAttraction(center: .init(x: 100, y: 100), protectedRadius: 12, strength: 1, pulseStart: 0)
         flow.foregroundMeshID = "letters"
@@ -128,9 +128,9 @@ struct OrbitAssemblyTests {
         #expect(try image(flow) == leaving)
     }
 
-    @Test func plasmaCollectsBeforeBothLayersLeaveTheSamePoint() throws {
+    @Test func plasmaCollectsBeforeBothLayersLeaveTheSamePoint() async throws {
         let renderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
-        var fixture = stage()
+        var fixture = await stage()
         fixture.meshes3D[0].mesh.reliefInk = .anchoredGlyphs(center: [100,100], unit: 6)
         var flow = ParticleAttraction(center: .init(x: 100, y: 100), protectedRadius: 45, strength: 1, pulseStart: 0)
         flow.foregroundMeshID = "letters"
@@ -179,9 +179,9 @@ struct OrbitAssemblyTests {
         #expect(try sample(6.4, reduce: true).elementsEqual(sample(6.4, false, reduce: true)))
     }
 
-    @Test func prismMaskIsIndependentOfSceneLightingAndKeepsTheGlyphCutout() throws {
+    @Test func prismMaskIsIndependentOfSceneLightingAndKeepsTheGlyphCutout() async throws {
         let renderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
-        var fixture = stage()
+        var fixture = await stage()
         fixture.meshes3D[0].mesh.reliefInk = .anchoredGlyphs(center: [100,100], unit: 6, animated: false)
         var flow = ParticleAttraction(center: .init(x: 100, y: 100), protectedRadius: 12, strength: 1, pulseStart: 0)
         flow.foregroundMeshID = "letters"
@@ -211,9 +211,9 @@ struct OrbitAssemblyTests {
         #expect(band.allSatisfy { masked[$0] == unlit[$0] && masked[$0+3] == exposed[$0+3] })
     }
 
-    @Test func orbitSeparatesTheScreenFromTheOverlayAndFollowingBand() throws {
+    @Test func orbitSeparatesTheScreenFromTheOverlayAndFollowingBand() async throws {
         let renderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
-        let scene = stage()
+        let scene = await stage()
         var flow = ParticleAttraction(center: .init(x: 100, y: 100), protectedRadius: 12, strength: 1, pulseStart: 0)
         flow.focalDiameter = 20
         flow.foregroundMeshID = "letters"
@@ -278,7 +278,7 @@ struct OrbitAssemblyTests {
 }
 
 extension OrbitAssemblyTests {
-    @Test func morphBatchesRespectTheOrbitForegroundBoundary() throws {
+    @Test func morphBatchesRespectTheOrbitForegroundBoundary() async throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let renderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: device))
         let point = ParticleCloud(points: [[0, 0]])
@@ -294,8 +294,8 @@ extension OrbitAssemblyTests {
             out.particleMorph(blue, in: frame)
             out.particleMorph(green, in: .init(x: 90, y: 90, width: 20, height: 20))
         }
-        let layers = SwiftalEngine(root: canvas, viewport: .init(width: 200, height: 200), scale: 1).buildSceneSync()
-        var scene = stage()
+        let layers = await SwiftalEngine(root: canvas, viewport: .init(width: 200, height: 200), scale: 1).buildScene()
+        var scene = await stage()
         scene.primitives = layers.primitives
         scene.particleMorphs = layers.particleMorphs
         try #require(scene.primitives.count == 2)

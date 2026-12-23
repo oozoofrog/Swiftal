@@ -20,9 +20,6 @@ struct LockLintTests {
             "Sources/SwiftalBench/PreviewBench.swift": 1,
             "Sources/SwiftalBench/VideoBench.swift": 8,
             "Sources/SwiftalCore/GPUDataStream.swift": 4,
-            "Sources/SwiftalCore/TextMeasurer.swift": 3,
-            "Sources/SwiftalDSL/Engine/SwiftalEngine.swift": 5,
-            "Sources/SwiftalDSL/State/Signal.swift": 4,
             "Sources/SwiftalMetal/MetalBackgroundRenderer.swift": 6,
             "Sources/SwiftalMetal/MetalFrameDriver.swift": 1,
             "Sources/SwiftalMetal/PreviewFrameTap.swift": 2,
@@ -34,15 +31,11 @@ struct LockLintTests {
             "Sources/SwiftalPreview/PreviewLiveSession.swift": 1,
             "Sources/SwiftalPreview/PreviewQUICLink.swift": 5,
             "Sources/SwiftalPreview/PreviewXPC.swift": 1,
-            "Tests/SwiftalDSLTests/TestSupport.swift": 2,
-            "Tests/SwiftalMetalTests/Spatial3DTests.swift": 3,
             "Tests/SwiftalMetalTests/SwiftalMetalTests.swift": 2,
             "Tests/SwiftalPreviewTests/LiveSessionTests.swift": 2,
             "Tests/SwiftalPreviewTests/LiveVideoCodecTests.swift": 5,
             "Tests/SwiftalPreviewTests/PreviewQUICLinkTests.swift": 2,
-            "Tests/SwiftalTests/InteractiveTests.swift": 1,
-            "Tests/SwiftalTests/NumericStreamTests.swift": 1,
-            "Tests/SwiftalTests/PanelTests.swift": 4
+            "Tests/SwiftalTests/NumericStreamTests.swift": 1
         ])
 
     /// A call can pass a queue without naming its type (`targetQueue: .main`), so the labels `queue:` and
@@ -52,9 +45,7 @@ struct LockLintTests {
         pattern: #"\b(?:Dispatch[A-Z]\w*|dispatch(?:_\w+|Main|Precondition)|\w+SetDispatchQueue|\w+_queue|OperationQueue|NSOperationQueue|BlockOperation|delegateQueue|concurrentPerform|asyncAfter|asyncAndWait|sec_protocol_options_set_\w+_block)\b|\bimport[ \t]+(?:\w+[ \t]+)?Dispatch\b|\bDispatch\s*(?:\.|::)|\.(?:async|sync)\s*[({]|\b(?:q|\w+Q)ueue\s*:(?!\s*(?:nil\b|\[|\(?(?:any\s+)?MTL))|[:(,]\s*\.global\s*\("#,
         coversTests: true,
         existing: [
-            "Sources/Swiftal/SwiftalHost.swift": 2,
             "Sources/SwiftalBench/VideoBench.swift": 12,
-            "Sources/SwiftalDSL/Engine/SwiftalEngine.swift": 5,
             "Sources/SwiftalMetal/MetalBackgroundRenderer.swift": 10,
             "Sources/SwiftalMetal/PreviewFrameTap.swift": 3,
             "Sources/SwiftalMetal/PreviewSurfaceTap.swift": 3,
@@ -65,7 +56,6 @@ struct LockLintTests {
             "Sources/SwiftalPreview/PreviewQUICLink.swift": 18,
             "Sources/SwiftalPreview/PreviewTransfer.swift": 2,
             "Sources/SwiftalPreview/UIKitLiveSurface.swift": 6,
-            "Tests/SwiftalDSLTests/EngineTests.swift": 2,
             "Tests/SwiftalPreviewTests/LiveSessionTests.swift": 4
         ])
 
@@ -75,9 +65,7 @@ struct LockLintTests {
         pattern: #"\b(?:Thread|RunLoop|CFRunLoop\w*|pthread_create\w*|Timer|performSelector|waitUntilDone|waitUntilCompleted|waitUntilScheduled)\b|\b(?:forMode|afterDelay)\s*:"#,
         coversTests: false,
         existing: [
-            "Sources/Swiftal/SwiftalHost.swift": 1,
             "Sources/SwiftalBench/main.swift": 2,
-            "Sources/SwiftalDSL/Engine/SwiftalEngine.swift": 2,
             "Sources/SwiftalDemo/main.swift": 3,
             "Sources/SwiftalMetal/MetalBackgroundRenderer.swift": 1,
             "Sources/SwiftalMetal/MetalFrameDriver.swift": 16
@@ -90,9 +78,6 @@ struct LockLintTests {
         coversTests: false,
         existing: [
             "Sources/SwiftalCore/GPUDataStream.swift": 2,
-            "Sources/SwiftalCore/TextMeasurer.swift": 1,
-            "Sources/SwiftalDSL/Engine/SwiftalEngine.swift": 2,
-            "Sources/SwiftalDSL/State/Signal.swift": 1,
             "Sources/SwiftalMetal/GlyphAtlas.swift": 2,
             "Sources/SwiftalMetal/MetalBackgroundRenderer.swift": 1,
             "Sources/SwiftalMetal/MetalFrameDriver.swift": 1,

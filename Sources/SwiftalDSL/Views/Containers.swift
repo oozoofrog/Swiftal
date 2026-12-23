@@ -87,9 +87,9 @@ public struct GlassPanel<Content: SwiftalView>: SwiftalView {
     }
 }
 
-extension ChamferCard: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        resolveCard(
+extension ChamferCard {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
+        await resolveCard(
             context,
             content: content,
             template: RenderPrimitive(
@@ -106,8 +106,8 @@ extension ChamferCard: ResolvableView {
     }
 }
 
-extension GlassPanel: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension GlassPanel {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
         var panel = RenderPrimitive(
             frame: .zero, kind: .glassPanel, fill: tint, borderColor: border,
             borderWidth: border.a > 0 ? 1 : 0, cornerRadius: cornerRadius,
@@ -116,7 +116,7 @@ extension GlassPanel: ResolvableView {
         )
         panel.glassProfile = profile
         panel.glassAppearance = appearance
-        resolveCard(context, content: content, template: panel, into: &nodes)
+        await resolveCard(context, content: content, template: panel, into: &nodes)
     }
 }
 
@@ -125,7 +125,7 @@ private func resolveCard<Content: SwiftalView>(
     content: Content,
     template: RenderPrimitive,
     into nodes: inout [LayoutNode]
-) {
+) async {
     let id = context.nodeID(.card)
     let background = ShapeNode(
         id: Identity.mix(id, NodeTag.cardBackground.rawValue),
@@ -135,7 +135,7 @@ private func resolveCard<Content: SwiftalView>(
     var inner = context
     inner.identity = id
     var children: [LayoutNode] = []
-    resolveView(content, inner, into: &children)
+    await resolveView(content, inner, into: &children)
     let main: LayoutNode
     switch children.count {
     case 0:
@@ -152,5 +152,5 @@ private func resolveCard<Content: SwiftalView>(
             children: children
         )
     }
-    nodes.append(DecorationNode(id: id, main: main, behind: [background], front: []))
+    nodes.append(DecorationNode(id: id, main: main, decoration: background, inFront: false))
 }

@@ -32,12 +32,19 @@ extension ForEach where Data == Range<Int>, ID == Int {
     }
 }
 
-extension ForEach: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        nodes.reserveCapacity(nodes.count + data.count)
-        for element in data {
+extension ForEach {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
+        let elements = elements
+        nodes.reserveCapacity(nodes.count + elements.count)
+        for element in elements {
             let key = element[keyPath: id]
-            resolveView(content(element), context.child(hashing: key), into: &nodes)
+            await resolveView(content(element), context.child(hashing: key), into: &nodes)
         }
+    }
+
+    /// An unspecialized step through a `Range<Int>` costs as much as the layout of a small view.
+    private var elements: [Data.Element] {
+        guard let range = data as? Range<Int> else { return Array(data) }
+        return Array(range) as Any as! [Data.Element]
     }
 }

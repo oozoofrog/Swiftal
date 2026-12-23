@@ -26,11 +26,11 @@ public struct Text: SwiftalView {
     }
 }
 
-extension Text: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension Text {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
         var font = context.font
         if let tracking = context.tracking { font.tracking = tracking }
-        nodes.append(TextNode(
+        return TextNode(
             id: context.nodeID(.text),
             text: content, spans: spans,
             font: font,
@@ -38,8 +38,8 @@ extension Text: ResolvableView {
             alignment: context.textAlignment,
             lineLimit: context.lineLimit ?? lineLimit,
             truncationMode: context.truncationMode ?? truncationMode,
-            measurer: context.measurer
-        ))
+            sizer: context.sizer
+        )
     }
 }
 
@@ -67,11 +67,11 @@ public struct NumericText: SwiftalView {
     }
 }
 
-extension NumericText: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension NumericText {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
         var font = context.font
         if let tracking = context.tracking { font.tracking = tracking }
-        nodes.append(NumericTextNode(
+        return NumericTextNode(
             id: context.nodeID(.numericText),
             stream: stream,
             maxSlots: maxSlots,
@@ -79,7 +79,8 @@ extension NumericText: ResolvableView {
             charset: charset,
             font: font,
             color: context.foreground,
-            alignment: context.textAlignment
-        ))
+            alignment: context.textAlignment,
+            sizer: context.sizer
+        )
     }
 }

@@ -21,14 +21,14 @@ public struct AccessibilityNode: Sendable, Equatable {
     public var role: AccessibilityRole
     public var isSelected, isEnabled: Bool
     public var focusID: String?
-    public var pressAction: (@Sendable () -> Void)?
-    public var adjustAction: (@Sendable (Int) -> Void)?
+    public var pressAction: (@MainActor @Sendable () -> Void)?
+    public var adjustAction: (@MainActor @Sendable (Int) -> Void)?
 
     public init(id: UInt64, frame: Rect2D, scrollGroup: UInt32 = 0, clipRect: Rect2D = .infinite,
                 identifier: String? = nil, label: String? = nil, value: String? = nil, help: String? = nil,
                 role: AccessibilityRole = .button, isSelected: Bool = false, isEnabled: Bool = true,
-                focusID: String? = nil, pressAction: (@Sendable () -> Void)? = nil,
-                adjustAction: (@Sendable (Int) -> Void)? = nil) {
+                focusID: String? = nil, pressAction: (@MainActor @Sendable () -> Void)? = nil,
+                adjustAction: (@MainActor @Sendable (Int) -> Void)? = nil) {
         self.id = id
         self.frame = frame
         self.scrollGroup = scrollGroup

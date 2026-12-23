@@ -17,7 +17,8 @@ public struct ParticleCloud: Equatable, Sendable {
     public init(text: String, font: FontSpec = .init(size: 144, weight: .heavy), spacing: Float = 2) {
         guard !text.isEmpty, spacing.isFinite, spacing > 0, font.size.isFinite, font.size > 0,
               font.tracking.isFinite else { points = []; return }
-        let line = CTLineCreateWithAttributedString(CoreTextMeasurer.attributedString(text, font: font))
+        let caches = TextCaches()
+        let line = CTLineCreateWithAttributedString(caches.attributedString(text, font: font))
         let box = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
         guard !box.isEmpty, box.width.isFinite, box.height.isFinite else { points = []; return }
         // Bound the mask even for long labels and subpixel spacing.

@@ -27,11 +27,11 @@ public struct Viewport3D<Content: SwiftalView>: SwiftalView {
     }
 }
 
-extension Viewport3D: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension Viewport3D {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
         let nodeID = context.nodeID(.viewport3D)
         var children = [LayoutNode]()
-        resolveView(content, context.scoped(nodeID), into: &children)
+        await resolveView(content, context.scoped(nodeID), into: &children)
         let body = ZStackNode(id: Identity.mix(nodeID, NodeTag.implicitGroup.rawValue), alignment: .topLeading,
                               children: children)
         nodes.append(Viewport3DNode(id: nodeID, viewportID: id, camera: camera, depthBuffer: depthBuffer,
@@ -39,12 +39,11 @@ extension Viewport3D: ResolvableView {
     }
 }
 
-final class Viewport3DNode: LayoutNode {
+final class Viewport3DNode: WrapperNode {
     let viewportID: String
     let camera: Camera3D?
     let depthBuffer: DepthBufferMode
     let debugDepthBuffer: Bool
-    let child: LayoutNode
 
     init(id: UInt64, viewportID: String, camera: Camera3D?, depthBuffer: DepthBufferMode, debugDepthBuffer: Bool,
          child: LayoutNode) {
@@ -52,25 +51,19 @@ final class Viewport3DNode: LayoutNode {
         self.camera = camera
         self.depthBuffer = depthBuffer
         self.debugDepthBuffer = debugDepthBuffer
-        self.child = child
-        super.init(id: id)
+        super.init(id: id, flexible: .both, child: child)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { true }
-
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
-        let ideal = child.measure(proposal)
+    override func sizeThatFits(_ proposal: ProposedSize) async -> Size2D {
+        let ideal = await child.measure(proposal)
         return Size2D(width: proposal.width ?? ideal.width, height: proposal.height ?? ideal.height)
     }
 
-    override func place(in rect: Rect2D) {
-        frame = rect
-        child.place(in: rect)
-    }
-
-    override func emit(_ emitter: Emitter) {
-        emitter.within(viewport: viewportID, frame: frame, camera: camera, depthBuffer: depthBuffer,
-                       debugDepthBuffer: debugDepthBuffer) { child.emit(emitter) }
+    override func emitChildren(_ emitter: Emitter) async {
+        let outer = emitter.enter(viewport: viewportID, frame: frame, camera: camera, depthBuffer: depthBuffer,
+                                  debugDepthBuffer: debugDepthBuffer)
+        await child.emit(emitter)
+        emitter.leave(to: outer)
     }
 }
 
@@ -88,11 +81,11 @@ public struct Surface3D<Content: SwiftalView>: SwiftalView {
     public let id: String
     public let transform: Transform3D
     public let accessibilitySummary: String?
-    public let onSummaryPress: (@Sendable () -> Void)?
+    public let onSummaryPress: (@MainActor @Sendable () -> Void)?
     public let content: Content
 
     public init(id: String, transform: Transform3D = .identity, accessibilitySummary: String? = nil,
-                onSummaryPress: (@Sendable () -> Void)? = nil, @ViewBuilder content: () -> Content) {
+                onSummaryPress: (@MainActor @Sendable () -> Void)? = nil, @ViewBuilder content: () -> Content) {
         self.id = id
         self.transform = transform
         self.accessibilitySummary = accessibilitySummary
@@ -101,11 +94,11 @@ public struct Surface3D<Content: SwiftalView>: SwiftalView {
     }
 }
 
-extension Surface3D: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension Surface3D {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
         let nodeID = context.nodeID(.surface3D)
         var children = [LayoutNode]()
-        resolveView(content, context.scoped(nodeID), into: &children)
+        await resolveView(content, context.scoped(nodeID), into: &children)
         let body: LayoutNode = children.count == 1 ? children[0]
             : ZStackNode(id: Identity.mix(nodeID, NodeTag.implicitGroup.rawValue), alignment: .topLeading,
                          children: children)
@@ -114,41 +107,34 @@ extension Surface3D: ResolvableView {
     }
 }
 
-final class Surface3DNode: LayoutNode {
+final class Surface3DNode: WrapperNode {
     let layerID: String
     let declared: Transform3D
     let summary: String?
-    let onSummaryPress: (@Sendable () -> Void)?
-    let child: LayoutNode
+    let onSummaryPress: (@MainActor @Sendable () -> Void)?
 
     init(id: UInt64, layerID: String, declared: Transform3D, summary: String?,
-         onSummaryPress: (@Sendable () -> Void)?, child: LayoutNode) {
+         onSummaryPress: (@MainActor @Sendable () -> Void)?, child: LayoutNode) {
         self.layerID = layerID
         self.declared = declared
         self.summary = summary
         self.onSummaryPress = onSummaryPress
-        self.child = child
-        super.init(id: id)
+        super.init(id: id, child: child)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { child.isFlexible(axis) }
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D { child.measure(proposal) }
 
-    override func place(in rect: Rect2D) {
-        frame = rect
-        child.place(in: rect)
-    }
-
-    override func emit(_ emitter: Emitter) {
+    override func emitChildren(_ emitter: Emitter) async {
         guard let viewport = emitter.viewport3D else {
-            emitter.within(viewport: "surface:" + layerID, frame: frame, camera: nil, depthBuffer: .automatic,
-                           debugDepthBuffer: false) { emitLayer(emitter, viewportID: "surface:" + layerID) }
+            let outer = emitter.enter(viewport: "surface:" + layerID, frame: frame, camera: nil, depthBuffer: .automatic,
+                                      debugDepthBuffer: false)
+            await emitLayer(emitter, viewportID: "surface:" + layerID)
+            emitter.leave(to: outer)
             return
         }
-        emitLayer(emitter, viewportID: viewport.id)
+        await emitLayer(emitter, viewportID: viewport.id)
     }
 
-    private func emitLayer(_ emitter: Emitter, viewportID: String) {
+    private func emitLayer(_ emitter: Emitter, viewportID: String) async {
         let groupId = emitter.allocateSpace()
         var summaryID: UInt64 = 0
         if let summary {
@@ -162,19 +148,19 @@ final class Surface3DNode: LayoutNode {
             parentGroup: UInt16(truncatingIfNeeded: emitter.space), clipRect: emitter.clip,
             accessibilitySummary: summary, summaryNodeID: summaryID, zIndex: emitter.zIndex,
             order: emitter.spatialLayers.count))
-        let saved = emitter.layer3D
+        emitter.breakPaintSegment()
+        let outer = emitter.enter(space: groupId)
         emitter.layer3D = layerID
+        await child.emit(emitter)
+        emitter.leave(to: outer)
         emitter.breakPaintSegment()
-        emitter.within(space: groupId) { child.emit(emitter) }
-        emitter.breakPaintSegment()
-        emitter.layer3D = saved
     }
 }
 
 // MARK: - Scene3D
 
 /// Opaque `Mesh3D` geometry (Pass 1, writes depth) and glowing 3D lines (Pass 2, depth-tested) in the
-/// enclosing `Viewport3D`. `build` runs on the layout queue and receives this view's frame in the viewport's
+/// enclosing `Viewport3D`. `build` runs in the layout pass and receives this view's frame in the viewport's
 /// world coordinates (points, viewport-local, `z == 0` plane). Inside a `Surface3D` the meshes ride on that
 /// surface's plane. Outside a `Viewport3D` the scene gets an implicit `standard2D` viewport over its frame.
 /// Fills its proposal like a `Canvas`. Move it at runtime with `setSpatialTransform(_:forLayer: id)`.
@@ -194,14 +180,14 @@ public struct Scene3D: SwiftalView {
     }
 }
 
-extension Scene3D: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        nodes.append(Scene3DNode(id: context.nodeID(.scene3D), sceneID: id, transform: transform,
-                                 debugDepth: debugDepth, build: build))
+extension Scene3D {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
+        Scene3DNode(id: context.nodeID(.scene3D), sceneID: id, transform: transform,
+                                 debugDepth: debugDepth, build: build)
     }
 }
 
-final class Scene3DNode: LayoutNode {
+final class Scene3DNode: LeafNode {
     let sceneID: String
     let transform: Transform3D
     let debugDepth: Bool
@@ -213,19 +199,19 @@ final class Scene3DNode: LayoutNode {
         self.transform = transform
         self.debugDepth = debugDepth
         self.build = build
-        super.init(id: id)
+        super.init(id: id, flexible: .both)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { true }
-
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
+    override func immediateSize(_ proposal: ProposedSize) -> Size2D {
         Size2D(width: proposal.width ?? 100, height: proposal.height ?? 100)
     }
 
-    override func emit(_ emitter: Emitter) {
+    override func paint(_ emitter: Emitter) {
         guard let viewport = emitter.viewport3D else {
-            emitter.within(viewport: "scene:" + sceneID, frame: frame, camera: nil, depthBuffer: .automatic,
-                           debugDepthBuffer: false) { emitMesh(emitter, viewportID: "scene:" + sceneID, origin: frame.origin) }
+            let outer = emitter.enter(viewport: "scene:" + sceneID, frame: frame, camera: nil, depthBuffer: .automatic,
+                                      debugDepthBuffer: false)
+            emitMesh(emitter, viewportID: "scene:" + sceneID, origin: frame.origin)
+            emitter.leave(to: outer)
             return
         }
         emitMesh(emitter, viewportID: viewport.id, origin: viewport.frame.origin)

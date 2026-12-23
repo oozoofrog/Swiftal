@@ -938,8 +938,9 @@ struct SwiftalMetalTests {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let specA = FontSpec(family: "Menlo-Bold", size: 12, tracking: 0.5)
         let specB = FontSpec(family: "Menlo-Bold", size: 12, tracking: 1.5)
-        let fontA = CoreTextMeasurer.makeCTFont(specA)
-        let fontB = CoreTextMeasurer.makeCTFont(specB)
+        let caches = TextCaches()
+        let fontA = caches.resolveFont(specA).font
+        let fontB = caches.resolveFont(specB).font
         #expect(fontA === fontB)
 
         let atlas = GlyphAtlas()

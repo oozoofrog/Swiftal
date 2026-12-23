@@ -5,6 +5,7 @@ import AppKit
 import UIKit
 #endif
 import CryptoKit
+import Network
 import Swiftal
 import os
 
@@ -69,6 +70,8 @@ import os
     private var failure: Failure?
     private var token: UUID?
     public private(set) var activeTransport: Transport?
+    /// Receives the port of the QUIC listener before the TCP listener binds the same number.
+    package var willBindTCP: (@MainActor (UInt16) -> Void)?
 
     public convenience init() {
         self.init(transport: .automatic)
@@ -245,7 +248,25 @@ import os
         }
     }
 
+    /// Both listeners use one port number. The system chooses it for UDP only, so another socket can hold it for TCP.
     private func shareDualStack(
+        host: SwiftalHostView,
+        id: UUID,
+        onReady: @escaping PreviewLiveLink.Ready,
+        onConnect: @escaping PreviewLiveLink.Connected
+    ) async throws {
+        for _ in 0..<7 {
+            do {
+                return try await shareDualStackOnce(host: host, id: id, onReady: onReady, onConnect: onConnect)
+            } catch NWError.posix(.EADDRINUSE) {
+                guard token == id else { return }
+            }
+        }
+        try await shareDualStackOnce(host: host, id: id, onReady: onReady, onConnect: onConnect)
+    }
+
+    /// Throws `EADDRINUSE` before `onReady` if the TCP listener cannot use the port of the QUIC listener.
+    private func shareDualStackOnce(
         host: SwiftalHostView,
         id: UUID,
         onReady: @escaping PreviewLiveLink.Ready,
@@ -288,6 +309,7 @@ import os
                                     }
                                     let tResult: Result<Void, any Error>
                                     do {
+                                        self.willBindTCP?(port)
                                         try await self.tcpLink.listen(
                                             loopbackOnly: self.loopbackOnly,
                                             port: port,
@@ -323,6 +345,7 @@ import os
                                         tResult = .success(())
                                     } catch {
                                         tResult = .failure(error)
+                                        if !dual.announced, case NWError.posix(.EADDRINUSE) = error { dual.settle(tResult) }
                                     }
                                     signalTCPReady()
                                     dual.tcpFinished = true
@@ -340,7 +363,7 @@ import os
                                     var iter = tcpReadyStream.makeAsyncIterator()
                                     _ = await iter.next()
                                     fallback.cancel()
-                                    guard let self, self.token == id, !dual.announced else { return }
+                                    guard let self, self.token == id, !dual.announced, !dual.resolved else { return }
                                     dual.announced = true
                                     onReady(port, key)
                                 }

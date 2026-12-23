@@ -6,6 +6,18 @@ enum Axis {
     var other: Axis { self == .horizontal ? .vertical : .horizontal }
 }
 
+struct FlexibleAxes: OptionSet {
+    let rawValue: UInt8
+    static let horizontal = FlexibleAxes(rawValue: 1)
+    static let vertical = FlexibleAxes(rawValue: 2)
+    static let both: FlexibleAxes = [.horizontal, .vertical]
+
+    init(rawValue: UInt8) { self.rawValue = rawValue }
+    init(_ axis: Axis) { self = axis == .horizontal ? .horizontal : .vertical }
+
+    func contains(_ axis: Axis) -> Bool { contains(FlexibleAxes(axis)) }
+}
+
 /// SwiftUI-style size proposal: `nil` = "ideal size", `.infinity` = "as large as you like".
 struct ProposedSize: Equatable {
     var width: Float?

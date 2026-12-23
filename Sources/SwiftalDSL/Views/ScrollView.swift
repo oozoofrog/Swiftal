@@ -26,11 +26,11 @@ public struct ScrollView<Content: SwiftalView>: SwiftalView {
     }
 }
 
-extension ScrollView: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension ScrollView {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
         let nodeID = context.nodeID(.scroll)
         var children = [LayoutNode]()
-        resolveView(content, context.scoped(nodeID), into: &children)
+        await resolveView(content, context.scoped(nodeID), into: &children)
         let horizontalOnly = axes == .horizontal
         let body = StackNode(id: nodeID, axis: horizontalOnly ? .horizontal : .vertical,
                              alignment: horizontalOnly ? AxisAlignment(VerticalAlignment.top)
@@ -41,21 +41,15 @@ extension ScrollView: ResolvableView {
     }
 }
 
-final class ScrollNode: LayoutNode {
-    let child: LayoutNode
+final class ScrollNode: WrapperNode {
     let regionID: String
     let axes: ScrollAxis
 
     init(id: UInt64, regionID: String, axes: ScrollAxis, child: LayoutNode) {
-        self.child = child
         self.regionID = regionID
         self.axes = axes
-        super.init(id: id)
-    }
-
-    override func computeFlexible(_ axis: Axis) -> Bool {
         // Vertical and two-axis regions fill both axes (v0.6); horizontal strips hug their content height.
-        axes == .horizontal ? axis == .horizontal : true
+        super.init(id: id, flexible: axes == .horizontal ? .horizontal : .both, child: child)
     }
 
     private func contentProposal(_ proposal: ProposedSize) -> ProposedSize {
@@ -63,21 +57,20 @@ final class ScrollNode: LayoutNode {
                      height: axes.contains(.vertical) ? nil : proposal.height)
     }
 
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
-        let ideal = child.measure(contentProposal(proposal))
+    override func sizeThatFits(_ proposal: ProposedSize) async -> Size2D {
+        let ideal = await child.measure(contentProposal(proposal))
         if axes == .horizontal {
             return Size2D(width: proposal.width ?? ideal.width, height: ideal.height)
         }
         return Size2D(width: proposal.width ?? ideal.width, height: proposal.height ?? ideal.height)
     }
 
-    override func place(in rect: Rect2D) {
-        frame = rect
-        let size = child.measure(contentProposal(ProposedSize(rect.size)))
-        child.place(in: Rect2D(origin: rect.origin, size: size))
+    override func placeChildren(in rect: Rect2D) async {
+        let size = await child.measure(contentProposal(ProposedSize(rect.size)))
+        await child.place(in: Rect2D(origin: rect.origin, size: size))
     }
 
-    override func emit(_ emitter: Emitter) {
+    override func emitChildren(_ emitter: Emitter) async {
         let groupId = emitter.allocateSpace()
         let content = child.frame.size
         emitter.scrollRegions.append(ScrollRegionInfo(
@@ -89,6 +82,8 @@ final class ScrollNode: LayoutNode {
             emitter.scrollViewport = frame
             emitter.scrollContentHeight = content.height
         }
-        emitter.within(space: groupId) { child.emit(emitter) }
+        let outer = emitter.enter(space: groupId)
+        await child.emit(emitter)
+        emitter.leave(to: outer)
     }
 }

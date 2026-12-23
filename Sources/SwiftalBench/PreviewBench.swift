@@ -469,7 +469,7 @@ private func measureSessionMotionToPhoton(rounds: Int) async throws -> (inputMS:
         }
         return l
     }()
-    let scene = host.engine.buildSceneSync()
+    let scene = await host.engine.buildScene()
     guard let hit = scene.hitRegions.first?.frame else {
         throw NSError(domain: "PreviewBench", code: 6, userInfo: [NSLocalizedDescriptionKey: "Missing button hit region"])
     }
@@ -523,7 +523,7 @@ private func measureSessionMotionToPhoton(rounds: Int) async throws -> (inputMS:
             try await Task.sleep(for: .microseconds(250))
         }
         let tHost = hostInputAt.withLock { $0 }
-        _ = host.engine.buildSceneSync()
+        await host.engine.buildScene()
         _ = renderer.render(to: layer)
 
         // Wait until viewer decodes and commits the updated frame to CALayer.contents

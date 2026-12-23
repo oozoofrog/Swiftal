@@ -5,7 +5,6 @@ import Metal
 import SwiftalCore
 import SwiftalDSL
 @testable import SwiftalMetal
-import os
 import simd
 import Testing
 
@@ -47,7 +46,7 @@ private struct Raster {
 /// Viewport 400 × 300 (standard camera: fov 38°, D ≈ 435.6). Back stratum recessed 400 pt (projected scale ≈ 0.52),
 /// front stratum on the z = 0 plane (1:1 with the 2D layout).
 private struct Deck: SwiftalView {
-    let taps: OSAllocatedUnfairLock<[String]>
+    let taps: Signal<[String]>
     var depth: DepthBufferMode = .automatic
 
     var body: some SwiftalView {
@@ -57,14 +56,14 @@ private struct Deck: SwiftalView {
                           accessibilitySummary: "Back stratum") {
                     RoundedRect(cornerRadius: 0, fill: ColorRGBA(r: 1, g: 0, b: 1))
                         .frame(width: 200, height: 140)
-                        .onTap { taps.withLock { $0.append("back") } }
+                        .onTap { taps.update { $0.append("back") } }
                         .accessibility(identifier: "back.card", label: "Back card")
                 }
                 .padding(EdgeInsets(top: 40, leading: 40))
                 Surface3D(id: "front", accessibilitySummary: "Front stratum") {
                     RoundedRect(cornerRadius: 0, fill: ColorRGBA(r: 0, g: 1, b: 1))
                         .frame(width: 160, height: 120)
-                        .onTap { taps.withLock { $0.append("front") } }
+                        .onTap { taps.update { $0.append("front") } }
                         .accessibility(identifier: "front.card", label: "Front card")
                 }
                 .padding(EdgeInsets(top: 120, leading: 180))
@@ -148,7 +147,7 @@ private func restSpaces(_ scene: RenderScene, spatial: [String: Transform3D] = [
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
 struct Spatial3DTests {
-    @Test func strideAndPrecompiledLibrary() throws {
+    @Test func strideAndPrecompiledLibrary() async throws {
         #expect(MemoryLayout<Instance>.stride == 128)
         #expect(MemoryLayout<GlyphQuad>.stride == 80)
         #expect(MemoryLayout<SpaceGPU>.stride == 32)
@@ -160,9 +159,9 @@ struct Spatial3DTests {
         #expect(MemoryLayout<SpatialLayerGPU>.stride == 80)
         #expect(MemoryLayout<MeshUniforms>.stride == 192)
         let renderer = try privateRenderer()
-        let engine = SwiftalEngine(root: Deck(taps: .init(initialState: [])), consumer: renderer,
-                                   viewport: Size2D(width: 400, height: 300), scale: 1)
-        _ = try renderer.renderOffscreen(scene: engine.buildSceneSync())
+        let engine = await SwiftalEngine(root: Deck(taps: .init([])), consumer: renderer,
+                                         viewport: Size2D(width: 400, height: 300), scale: 1)
+        _ = try await renderer.renderOffscreen(scene: engine.buildScene())
         let snapshot = renderer.context.resourceSnapshot()
         #expect(snapshot.usedPrecompiledLibrary)
         // 5 base + 7 lazily built depth-pass pipelines (the 2D image pipeline stays unloaded: no images here).
@@ -170,11 +169,11 @@ struct Spatial3DTests {
         #expect(SwiftalShaders.Spatial.pipelineCount == 7)
     }
 
-    @Test func cameraAndSpatialFlightsNeverLayOut() throws {
+    @Test @MainActor func cameraAndSpatialFlightsNeverLayOut() async throws {
         let renderer = try privateRenderer()
-        let engine = SwiftalEngine(root: Deck(taps: .init(initialState: [])), consumer: renderer,
+        let engine = SwiftalEngine(root: Deck(taps: .init([])), consumer: renderer,
                                    viewport: Size2D(width: 400, height: 300), scale: 2)
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         #expect(scene.has3D && scene.spatialLayers.count == 2 && scene.meshes3D.count == 1)
         _ = try renderer.measureSubmittedFrame()
         let passes = engine.layoutPassCount
@@ -215,9 +214,9 @@ struct Spatial3DTests {
         let memoryless = context.device.supportsFamily(.apple4)
         do {
             let renderer = try MetalBackgroundRenderer(context: context)
-            let explicit = SwiftalEngine(root: Deck(taps: .init(initialState: []), depth: .enabled), consumer: renderer,
-                                         viewport: Size2D(width: 400, height: 300), scale: 2)
-            let scene = explicit.buildSceneSync()
+            let explicit = await SwiftalEngine(root: Deck(taps: .init([]), depth: .enabled), consumer: renderer,
+                                               viewport: Size2D(width: 400, height: 300), scale: 2)
+            let scene = await explicit.buildScene()
             for cycle in 0..<3 {
                 _ = try renderer.renderOffscreen(scene: scene, screenEffect: cycle == 1 ? .cyberpunkCRT() : .off)
                 let live = renderer.resourceSnapshot()
@@ -239,9 +238,9 @@ struct Spatial3DTests {
             #expect(dropped.depthTextureBytes == 0 && dropped.meshBufferBytes == 0 && dropped.intermediateTextureBytes == 0)
 
             // `.automatic` depth on Apple GPUs is memoryless: never resident, counted as 0 bytes.
-            let automatic = SwiftalEngine(root: Deck(taps: .init(initialState: [])), consumer: renderer,
-                                          viewport: Size2D(width: 400, height: 300), scale: 2)
-            _ = try renderer.renderOffscreen(scene: automatic.buildSceneSync())
+            let automatic = await SwiftalEngine(root: Deck(taps: .init([])), consumer: renderer,
+                                                viewport: Size2D(width: 400, height: 300), scale: 2)
+            _ = try await renderer.renderOffscreen(scene: automatic.buildScene())
             #expect(renderer.resourceSnapshot().depthTextureBytes == (memoryless ? 0 : 400 * 2 * 300 * 2 * 4))
             await renderer.releaseResources(.allRecreatable)
             withExtendedLifetime((explicit, automatic)) {}
@@ -255,7 +254,7 @@ struct Spatial3DTests {
         #expect(final.intermediateTextureBytes == 0)
     }
 
-    @Test func flowPointMovesInOrderAndRepeatsWithoutLayout() throws {
+    @Test @MainActor func flowPointMovesInOrderAndRepeatsWithoutLayout() async throws {
         let renderer = try privateRenderer()
         let size = Size2D(width: 80, height: 80)
         let view = Canvas(size: size) { _, pen in
@@ -263,7 +262,7 @@ struct Spatial3DTests {
                           phase: 0, color: .white, diameter: 6)
         }
         let engine = SwiftalEngine(root: view, consumer: renderer, viewport: size, scale: 1, clearColor: .black)
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         func image(_ t: Double) throws -> Raster {
             Raster(try renderer.renderOffscreen(scene: scene, animationClock: t))
         }
@@ -275,10 +274,10 @@ struct Spatial3DTests {
         #expect(engine.layoutPassCount == 1)
     }
 
-    @Test func unlitMeshUsesVertexColorForEveryNormal() throws {
+    @Test func unlitMeshUsesVertexColorForEveryNormal() async throws {
         let renderer = try privateRenderer()
         let viewport = Size2D(width: 120, height: 120)
-        func pixel(_ normal: SIMD3<Float>) throws -> SIMD3<Int> {
+        func pixel(_ normal: SIMD3<Float>) async throws -> SIMD3<Int> {
             let view = Viewport3D(id: "unlit", depthBuffer: .enabled) {
                 Scene3D(id: "flat") { _ in
                     var mesh = Mesh3D.box(center: [60, 60, 0], size: [80, 80, 4],
@@ -290,19 +289,19 @@ struct Spatial3DTests {
                     return mesh
                 }
             }
-            let engine = SwiftalEngine(root: view, consumer: renderer, viewport: viewport, scale: 1)
-            return Raster(try renderer.renderOffscreen(scene: engine.buildSceneSync())).rgb(60, 60)
+            let engine = await SwiftalEngine(root: view, consumer: renderer, viewport: viewport, scale: 1)
+            return Raster(try await renderer.renderOffscreen(scene: engine.buildScene())).rgb(60, 60)
         }
-        let front = try pixel([0, 0, 1])
+        let front = try await pixel([0, 0, 1])
         #expect(front.x > 100 && front.y == 0 && front.z == 0)
-        #expect(try pixel([1, 0, 0]) == front)
+        #expect(try await pixel([1, 0, 0]) == front)
     }
 
-    @Test func glassPassPreservesMeshDepth() throws {
+    @Test func glassPassPreservesMeshDepth() async throws {
         let renderer = try privateRenderer()
-        var scene = SwiftalEngine(root: Occlusion(wallZ: -200), consumer: renderer,
-                                  viewport: Size2D(width: 200, height: 200), scale: 1, clearColor: .black)
-            .buildSceneSync()
+        var scene = await SwiftalEngine(root: Occlusion(wallZ: -200), consumer: renderer,
+                                        viewport: Size2D(width: 200, height: 200), scale: 1, clearColor: .black)
+            .buildScene()
         let reference = Raster(try renderer.renderOffscreen(scene: scene))
         let wall = try #require(scene.primitives.firstIndex { $0.kind == .roundedRect })
         scene.primitives[wall].kind = .glassPanel
@@ -313,30 +312,30 @@ struct Spatial3DTests {
         #expect(glass.rgb(50, 100).x > 200)
     }
 
-    @Test func opaqueMeshOccludesRecessedSurface() throws {
+    @Test func opaqueMeshOccludesRecessedSurface() async throws {
         let renderer = try privateRenderer()
-        func render(_ wallZ: Float) throws -> Raster {
-            let engine = SwiftalEngine(root: Occlusion(wallZ: wallZ), consumer: renderer,
-                                       viewport: Size2D(width: 200, height: 200), scale: 1, clearColor: .black)
-            return Raster(try renderer.renderOffscreen(scene: engine.buildSceneSync()))
+        func render(_ wallZ: Float) async throws -> Raster {
+            let engine = await SwiftalEngine(root: Occlusion(wallZ: wallZ), consumer: renderer,
+                                             viewport: Size2D(width: 200, height: 200), scale: 1, clearColor: .black)
+            return Raster(try await renderer.renderOffscreen(scene: engine.buildScene()))
         }
         // Wall 200 pt behind the box: the box hides the wall's middle, the wall shows around it.
-        let behind = try render(-200)
+        let behind = try await render(-200)
         let center = behind.rgb(100, 100), rim = behind.rgb(50, 100)
         #expect(center.z > center.x + 60, "box (blue) must occlude the recessed wall: \(center)")
         #expect(rim.x > 200 && rim.z < 40, "wall visible beside the box: \(rim)")
         // Wall 100 pt in front of the box: depth-tested surface paints over the box.
-        let front = try render(100)
+        let front = try await render(100)
         let covered = front.rgb(100, 100)
         #expect(covered.x > 200 && covered.z < 40, "nearer surface must cover the box: \(covered)")
     }
 
-    @Test func raycastHitTestingAndAccessibilityBounds() throws {
-        let taps = OSAllocatedUnfairLock<[String]>(initialState: [])
+    @Test @MainActor func raycastHitTestingAndAccessibilityBounds() async throws {
+        let taps = Signal<[String]>([])
         let renderer = try privateRenderer()
         let engine = SwiftalEngine(root: Deck(taps: taps), consumer: renderer,
                                    viewport: Size2D(width: 400, height: 300), scale: 2)
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         let spaces = restSpaces(scene)
         let regions = Dictionary(uniqueKeysWithValues: scene.accessibilityNodes.compactMap { node in
             node.identifier.map { ($0, node) }
@@ -382,7 +381,7 @@ struct Spatial3DTests {
         #expect(engine.handleTap(at: overlap))
         engine.setSpatialTransform(.identity, forLayer: "front")
         #expect(engine.handleTap(at: Point2D(x: 300, y: 200)))
-        #expect(taps.withLock { $0 } == ["front", "back", "front"])
+        #expect(taps.peek() == ["front", "back", "front"])
 
         // Accessibility: the recessed back stratum collapses to its summary; the front one exposes its content.
         let ids = Set(scene.accessibleNodes(spaces: spaces).compactMap(\.identifier))
@@ -400,13 +399,13 @@ struct Spatial3DTests {
         #expect(engine.layoutPassCount == 1)
     }
 
-    @Test func restPoseMatches2DAndReduceMotionSnaps() async throws {
+    @Test @MainActor func restPoseMatches2DAndReduceMotionSnaps() async throws {
         let renderer = try privateRenderer()
         let size = Size2D(width: 400, height: 300)
         let flat = SwiftalEngine(root: Card(), consumer: renderer, viewport: size, scale: 2, clearColor: .black)
-        let reference = Raster(try renderer.renderOffscreen(scene: flat.buildSceneSync()))
+        let reference = Raster(try await renderer.renderOffscreen(scene: flat.buildScene()))
         let spatial = SwiftalEngine(root: SurfacedCard(), consumer: renderer, viewport: size, scale: 2, clearColor: .black)
-        let surfaced = spatial.buildSceneSync()
+        let surfaced = await spatial.buildScene()
         #expect(surfaced.has3D)
         let rest = Raster(try renderer.renderOffscreen(scene: surfaced))
         let diff = rest.difference(reference, threshold: 24)
@@ -417,22 +416,20 @@ struct Spatial3DTests {
         // Reduce Motion: zero-duration flights land immediately, finish their completion and never animate.
         let declared = try #require(spatial.camera(forViewport: "parity"))
         let target = declared.orbited(yaw: 0.4, pitch: 0.1)
-        let done = OSAllocatedUnfairLock(initialState: 0)
+        var done = 0
         spatial.playCameraTransition(CameraTransition(viewportID: "parity", from: declared, to: target,
-                                                      timeline: GPUTimeline(duration: 0))) { done.withLock { $0 += 1 } }
+                                                      timeline: GPUTimeline(duration: 0))) { done += 1 }
         let tilt = Transform3D(rotationEuler: SIMD3(0.2, 0, 0))
         spatial.playSpatialTransition(SpatialTransition(id: "card", from: .identity, to: tilt,
-                                                        timeline: GPUTimeline(duration: 0))) { done.withLock { $0 += 1 } }
+                                                        timeline: GPUTimeline(duration: 0))) { done += 1 }
         #expect(spatial.camera(forViewport: "parity") == target && renderer.camera(forViewport: "parity") == target)
         #expect(spatial.spatialTransform(forLayer: "card") == tilt && renderer.spatialTransform(forLayer: "card") == tilt)
         #expect(!renderer.isAnimating)
         let flown = Raster(try renderer.renderOffscreen(scene: surfaced, cameras: ["parity": target],
                                                         spatialTransforms: ["card": tilt]))
         #expect(flown.difference(reference, threshold: 24).count > rest.width * rest.height / 50)
-        for _ in 0..<400 where done.withLock({ $0 }) < 2 {
-            await MainActor.run { _ = RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005)) }
-        }
-        #expect(done.withLock { $0 } == 2)
+        for _ in 0..<400 where done < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(done == 2)
         #expect(spatial.layoutPassCount == 1)
     }
 
@@ -471,8 +468,8 @@ struct Spatial3DTests {
         #expect(Transform3D().interpolated(to: Transform3D(depthBrightness: 0.5), t: 0.5).depthBrightness == 0.75)
 
         // 2. Hit-testing / AX bounds follow the head shift: the recessed stratum slides, the focal one stays.
-        let deck = SwiftalEngine(root: Deck(taps: .init(initialState: [])), consumer: try privateRenderer(),
-                                 viewport: size, scale: 1).buildSceneSync()
+        let deck = await SwiftalEngine(root: Deck(taps: .init([])), consumer: try privateRenderer(),
+                                       viewport: size, scale: 1).buildScene()
         let shifted = deck.resolveSpaces(scrollOffset: { _ in .zero }, transform: { $0.declared },
                                          spatial: { _, declared in declared }, camera: { $0.camera.withParallax(offset) })
         let still = restSpaces(deck)
@@ -490,9 +487,9 @@ struct Spatial3DTests {
 
         // 3. depthBrightness dims RGB of recessed surfaces and of meshes (alpha / coverage untouched).
         let renderer = try privateRenderer()
-        let occlusion = SwiftalEngine(root: Occlusion(wallZ: -200), consumer: renderer,
-                                      viewport: Size2D(width: 200, height: 200), scale: 1, clearColor: .black)
-            .buildSceneSync()
+        let occlusion = await SwiftalEngine(root: Occlusion(wallZ: -200), consumer: renderer,
+                                            viewport: Size2D(width: 200, height: 200), scale: 1, clearColor: .black)
+            .buildScene()
         let lit = Raster(try renderer.renderOffscreen(scene: occlusion))
         let dimmed = Raster(try renderer.renderOffscreen(scene: occlusion, spatialTransforms: [
             "wall": Transform3D(translation: SIMD3(0, 0, -200), depthBrightness: 0.5),
@@ -509,8 +506,8 @@ struct Spatial3DTests {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
         do {
             let bench = try MetalBackgroundRenderer(context: context)
-            let scene = SwiftalEngine(root: WellAndDie(), consumer: bench, viewport: size, scale: 2, clearColor: .black)
-                .buildSceneSync()
+            let scene = await SwiftalEngine(root: WellAndDie(), consumer: bench, viewport: size, scale: 2, clearColor: .black)
+                .buildScene()
             func render(_ dx: Float) throws -> Raster {
                 Raster(try bench.renderOffscreen(scene: scene, cameras: ["bench": rest.withParallax(SIMD2(dx, 0))]))
             }

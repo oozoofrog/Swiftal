@@ -1,8 +1,8 @@
 import SwiftalCore
 
-/// Mutated under the engine lock. Deliver the resulting batches only after unlocking.
+/// Deliver the resulting batches only after the mutating call returns: a handler can call the engine again.
 struct TouchRouter: Sendable {
-    typealias Handler = @Sendable ([TouchEvent]) -> Void
+    typealias Handler = @MainActor @Sendable ([TouchEvent]) -> Void
 
     struct Batch: Sendable {
         let handler: Handler
@@ -26,8 +26,8 @@ struct TouchRouter: Sendable {
     private var captures: [UInt64: Capture] = [:]
     private var pendingCancellations: [UInt64: Batch] = [:]
 
-    // A node can disappear and return between two main-thread geometry updates.
-    // Retire its contacts at publication, but leave callbacks on the input thread.
+    // A node can disappear and return between two geometry updates of the host.
+    // Retire its contacts at publication, but call the handlers with the next input.
     mutating func detachMissing(from handlers: [UInt64: InteractionHandlers]) {
         for (id, contact) in captures where handlers[contact.nodeID]?.touches == nil {
             captures.removeValue(forKey: id)

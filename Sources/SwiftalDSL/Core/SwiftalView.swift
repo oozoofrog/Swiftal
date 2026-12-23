@@ -2,11 +2,31 @@ import SwiftalCore
 
 /// A declarative, value-typed description of UI.
 ///
-/// Bodies are evaluated by `SwiftalEngine` on its serial background layout queue, never on the
+/// Bodies are evaluated by `SwiftalEngine` in its background layout pass, never on the
 /// main thread, so every view must be `Sendable`.
 public protocol SwiftalView: Sendable {
     associatedtype Body: SwiftalView
     @ViewBuilder var body: Body { get }
+
+    // How the layout pass lowers the view. Only the built-in views implement these two. They are requirements, because
+    // a cast to an internal protocol looks the conformance up and copies the view to the heap, once for every view.
+
+    /// The node of a view that is one leaf. Synchronous, so it must not lead to another view of unknown type.
+    func _leaf(_ context: _ResolveContext) -> _LayoutNode?
+    /// Appends the nodes of a view for which `_leaf` returned nil.
+    func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async
+}
+
+extension SwiftalView {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? { nil }
+
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
+        guard Body.self != Never.self else {
+            assertionFailure("\(Self.self) declares Body == Never but is not a built-in SwiftalView")
+            return
+        }
+        await resolveView(body, context, into: &nodes)
+    }
 }
 
 extension SwiftalView where Body == Never {
@@ -48,10 +68,22 @@ public enum ConditionalContent<TrueContent: SwiftalView, FalseContent: SwiftalVi
 
 extension Optional: SwiftalView where Wrapped: SwiftalView {
     public typealias Body = Never
+
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? { self?._leaf(context) }
+
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
+        await self?._resolve(context, into: &nodes)
+    }
 }
 
 extension Array: SwiftalView where Element: SwiftalView {
     public typealias Body = Never
+
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
+        for (index, view) in enumerated() {
+            await resolveView(view, context.child(index), into: &nodes)
+        }
+    }
 }
 
 /// Type-erased, `Sendable` view wrapper for heterogeneous containers.
@@ -76,47 +108,38 @@ struct ClosureView<Content: SwiftalView>: SwiftalView {
 
 // MARK: - Structural lowering
 
-extension EmptyView: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {}
+extension EmptyView {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {}
 }
 
-extension TupleView: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension TupleView {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
         var index = 0
         for child in repeat each value {
-            resolveView(child, context.child(index), into: &nodes)
+            await resolveView(child, context.child(index), into: &nodes)
             index += 1
         }
     }
 }
 
-extension ConditionalContent: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension ConditionalContent {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
         switch self {
-        case .first(let view): resolveView(view, context.child(0), into: &nodes)
-        case .second(let view): resolveView(view, context.child(1), into: &nodes)
+        case .first(let view): view._leaf(context.child(0))
+        case .second(let view): view._leaf(context.child(1))
+        }
+    }
+
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
+        switch self {
+        case .first(let view): await view._resolve(context.child(0), into: &nodes)
+        case .second(let view): await view._resolve(context.child(1), into: &nodes)
         }
     }
 }
 
-extension Optional: ResolvableView where Wrapped: SwiftalView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        if let view = self {
-            resolveView(view, context, into: &nodes)
-        }
-    }
-}
-
-extension Array: ResolvableView where Element: SwiftalView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        for (index, view) in enumerated() {
-            resolveView(view, context.child(index), into: &nodes)
-        }
-    }
-}
-
-extension AnySwiftalView: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        resolveView(storage, context, into: &nodes)
+extension AnySwiftalView {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
+        await resolveView(storage, context, into: &nodes)
     }
 }

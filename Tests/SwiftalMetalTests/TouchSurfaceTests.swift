@@ -8,7 +8,7 @@ import Testing
 
 @Suite(.enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
 struct TouchSurfaceTests {
-    @Test func completedFramesReplaceTheTextureDuringTwoFingerCapture() throws {
+    @Test @MainActor func completedFramesReplaceTheTextureDuringTwoFingerCapture() async throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let context = try SwiftalMetalContext(device: device)
         let renderer = try MetalBackgroundRenderer(context: context)
@@ -19,7 +19,7 @@ struct TouchSurfaceTests {
             out.image(rect: rect, textureKey: key)
         }.onTouches { events in contacts.value = events }
         let engine = SwiftalEngine(root: canvas, viewport: .init(width: 80, height: 60), scale: 1)
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         let passes = engine.layoutPassCount
 
         func frame(_ color: MTLClearColor) throws -> MTLTexture {
@@ -71,7 +71,7 @@ struct TouchSurfaceTests {
 }
 
 extension TouchSurfaceTests {
-    @Test func crtTouchTracksScrollAndScaleDuringCapture() throws {
+    @Test @MainActor func crtTouchTracksScrollAndScaleDuringCapture() async throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let renderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: device))
         let events = Signal<[TouchEvent]>([])
@@ -81,7 +81,7 @@ extension TouchSurfaceTests {
             }.frame(width: 200, height: 400)
         }.frame(width: 200, height: 200)
         let engine = SwiftalEngine(root: surface, consumer: renderer, viewport: .init(width: 200, height: 200))
-        _ = engine.buildSceneSync()
+        _ = await engine.buildScene()
         renderer.setScreenEffect(.init(curvature: 0.04))
         engine.setScrollOffset(.init(x: 0, y: 30), forRegion: "scroll")
         func finger(_ id: UInt64, _ phase: PointerPhase, _ x: Float) -> TouchEvent {

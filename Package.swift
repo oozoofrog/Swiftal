@@ -1,6 +1,9 @@
 // swift-tools-version: 6.2
 import PackageDescription
 
+/// Only for targets without heavy nonisolated async work: such a function would run on its caller, often the main actor.
+let nonisolatedNonsending: [SwiftSetting] = [.enableUpcomingFeature("NonisolatedNonsendingByDefault")]
+
 let package = Package(
     name: "Swiftal",
     platforms: [
@@ -18,6 +21,7 @@ let package = Package(
     targets: [
         .target(
             name: "SwiftalCore",
+            swiftSettings: nonisolatedNonsending,
             linkerSettings: [
                 .linkedFramework("AppKit", .when(platforms: [.macOS])),
                 .linkedFramework("CoreText"),
@@ -26,7 +30,8 @@ let package = Package(
         ),
         .target(
             name: "SwiftalDSL",
-            dependencies: ["SwiftalCore"]
+            dependencies: ["SwiftalCore"],
+            swiftSettings: nonisolatedNonsending
         ),
         .target(
             name: "SwiftalMetal",

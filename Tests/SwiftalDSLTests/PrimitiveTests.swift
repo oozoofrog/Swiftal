@@ -12,12 +12,21 @@ struct PrimitiveTests {
         #expect(width > 0 && width <= 6)
     }
 
-    @Test func namedFaceAndTracking() throws {
+    @Test func aPassReusesItsFonts() async {
+        let same = BodyLog<Bool>()
+        let font = FontSpec(family: "Menlo-Bold", size: 12)
+        _ = await render(Canvas(size: Size2D(width: 8, height: 8)) { _, _ in
+            same.append(CoreTextMeasurer.makeCTFont(font) === CoreTextMeasurer.makeCTFont(font))
+        })
+        #expect(await same.finish() == [true])
+    }
+
+    @Test func namedFaceAndTracking() async throws {
         let text = "CPU 0123"
         let font = FontSpec(family: "Menlo-Bold", size: 16, monospacedDigits: true)
         let face = CoreTextMeasurer.makeCTFont(font)
         #expect(CTFontCopyPostScriptName(face) as String == "Menlo-Bold")
-        let run = try #require(render(Text(text).font(font).tracking(0.7)).textRuns.first)
+        let run = try #require(await render(Text(text).font(font).tracking(0.7)).textRuns.first)
         var tracked = font
         tracked.tracking = 0.7
         #expect(run.font == tracked)
@@ -29,14 +38,14 @@ struct PrimitiveTests {
         }
     }
 
-    @Test func sparklineEmitsSlotAndRegistersStreamOnce() async throws {
+    @Test @MainActor func sparklineEmitsSlotAndRegistersStreamOnce() async throws {
         let stream = GPURingStream(capacity: 64, minValue: 0, maxValue: 100)
         let consumer = MockConsumer()
         let engine = makeEngine(
             VStack { Sparkline(stream: stream, color: .magenta, strokeWidth: 3, fillAlpha: 0.4).frame(width: 120, height: 32) },
             consumer: consumer
         )
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         engine.invalidate()
         await engine.waitUntilIdle()
 
@@ -48,24 +57,23 @@ struct PrimitiveTests {
         #expect(slot.param1 == 0.4)
         #expect(slot.fill == .magenta)
 
-        let state = consumer.snapshot
-        #expect(state.streamIDs == [stream.id])
-        #expect(state.scenes.count == 2)
-        #expect(state.scenes.last?.primitives.first?.streamID == stream.id)
+        #expect(consumer.streamIDs == [stream.id])
+        #expect(consumer.scenes.count == 2)
+        #expect(consumer.scenes.last?.primitives.first?.streamID == stream.id)
     }
 
-    @Test func streamsRegisterWithLateAttachedConsumer() async {
+    @Test @MainActor func streamsRegisterWithLateAttachedConsumer() async {
         let stream = GPURingStream()
         let engine = makeEngine(Sparkline(stream: stream))
-        _ = engine.buildSceneSync()
+        _ = await engine.buildScene()
         let consumer = MockConsumer()
         engine.attach(consumer: consumer)
         await engine.waitUntilIdle()
-        #expect(consumer.snapshot.streamIDs == [stream.id])
+        #expect(consumer.streamIDs == [stream.id])
     }
 
-    @Test func chamferCardDrawsBackgroundBehindContent() {
-        let scene = render(ChamferCard(cut: 12, glow: 6) {
+    @Test func chamferCardDrawsBackgroundBehindContent() async {
+        let scene = await render(ChamferCard(cut: 12, glow: 6) {
             Text("ok").padding(10)
         })
         let card = scene.primitives[0]
@@ -79,26 +87,26 @@ struct PrimitiveTests {
         #expect(scene.textRuns[0].frame == rect(10, 10, 16, 16))
     }
 
-    @Test func glassPanelParameters() {
-        let scene = render(GlassPanel { Text("g").padding(4) })
+    @Test func glassPanelParameters() async {
+        let scene = await render(GlassPanel { Text("g").padding(4) })
         let panel = scene.primitives[0]
         #expect(panel.kind == .glassPanel)
         #expect(panel.cornerRadius == 14)
         #expect(panel.param0 == 0.7)
         #expect(panel.param2 == 8 && panel.param3 == 4)
         #expect(panel.glassGroup == 0)
-        let grouped = render(GlassPanel(glassGroup: 42) { Text("g") })
+        let grouped = await render(GlassPanel(glassGroup: 42) { Text("g") })
         #expect(grouped.primitives.first?.glassGroup == 42)
         for profile in GlassProfile.allCases {
-            var glass = render(GlassPanel(profile: profile, appearance: .dark, glassGroup: 7) { Text("g") }).primitives[0]
+            var glass = await render(GlassPanel(profile: profile, appearance: .dark, glassGroup: 7) { Text("g") }).primitives[0]
             #expect(glass.glassProfile == profile && glass.glassGroup == 7)
             #expect(glass.requiresBackdrop && glass.glassAppearance == .dark)
             glass.glassProfile = nil
             #expect(!glass.requiresBackdrop)
         }
-        let flat = render(GlassPanel(blurRadius: 0, refraction: 0) { Text("g") })
+        let flat = await render(GlassPanel(blurRadius: 0, refraction: 0) { Text("g") })
         #expect(!flat.primitives[0].requiresBackdrop)
-        let stacked = render(ZStack {
+        let stacked = await render(ZStack {
             Text("behind")
             GlassPanel { Text("inside") }
         })
@@ -110,8 +118,8 @@ struct PrimitiveTests {
         #expect(panel.frame == rect(0, 0, 16, 24))
     }
 
-    @Test func circleHeatBarAndLineTrace() {
-        let scene = render(VStack(alignment: .leading, spacing: 0) {
+    @Test func circleHeatBarAndLineTrace() async {
+        let scene = await render(VStack(alignment: .leading, spacing: 0) {
             Circle(fill: .green, ringWidth: 3, sweep: 0.75).frame(width: 100, height: 50)
             HeatBar(fraction: 0.5).frame(width: 120)
             LineTrace(from: Point2D(x: 0, y: 0), to: Point2D(x: 100, y: 50), color: .amber).padding(10)
@@ -137,8 +145,8 @@ struct PrimitiveTests {
         #expect(line.frame == rect(5.25, 63.25, 109.5, 59.5))
     }
 
-    @Test func canvasEmitsIntoLayoutWithInheritedState() {
-        let scene = render(
+    @Test func canvasEmitsIntoLayoutWithInheritedState() async {
+        let scene = await render(
             Canvas(size: Size2D(width: 40, height: 20)) { bounds, emitter in
                 emitter.roundedRect(bounds, fill: .yellow, cornerRadius: 2)
                 emitter.text("hi", frame: bounds)
@@ -158,8 +166,8 @@ struct PrimitiveTests {
         #expect(scene.textRuns[0].nodeID == primitive.nodeID)
     }
 
-    @Test func textEnvironmentPropagates() {
-        let scene = render(VStack {
+    @Test func textEnvironmentPropagates() async {
+        let scene = await render(VStack {
             Text("a")
             Text("b").foregroundColor(.green)
             Text("c").multilineTextAlignment(.center)
@@ -171,8 +179,8 @@ struct PrimitiveTests {
         #expect(scene.textRuns.map(\.alignment) == [.leading, .leading, .center])
     }
 
-    @Test func chamferReshapesOwnBackgroundOrDrawsOutline() {
-        let reshaped = render(Text("x").padding(4).background(.surface).chamfer(6, border: .cyan, borderWidth: 1))
+    @Test func chamferReshapesOwnBackgroundOrDrawsOutline() async {
+        let reshaped = await render(Text("x").padding(4).background(.surface).chamfer(6, border: .cyan, borderWidth: 1))
         let background = reshaped.primitives[0]
         #expect(background.kind == .chamferRect)
         #expect(background.frame == rect(0, 0, 16, 24))
@@ -180,14 +188,14 @@ struct PrimitiveTests {
         #expect(background.borderColor == .cyan)
         #expect(background.fill == .surface)
 
-        let outline = render(block(20, 20).padding(2).chamfer(8, border: .magenta, borderWidth: 2))
+        let outline = await render(block(20, 20).padding(2).chamfer(8, border: .magenta, borderWidth: 2))
         #expect(outline.primitives.map(\.kind) == [.roundedRect, .chamferRect])
         #expect(outline.primitives[1].frame == rect(0, 0, 24, 24))
         #expect(outline.primitives[1].fill == .clear)
     }
 
-    @Test func borderGlowAndOpacity() {
-        let scene = render(block(10, 10)
+    @Test func borderGlowAndOpacity() async {
+        let scene = await render(block(10, 10)
             .border(.cyan, width: 2, cornerRadius: 3)
             .glow(.magenta, radius: 12)
             .opacity(0.5)

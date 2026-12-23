@@ -64,7 +64,7 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     #expect(calls.withLock { $0 } == 2)
 }
 
-@Test func numericTextZeroLayoutZeroShapingZeroRasterSteadyState() throws {
+@Test @MainActor func numericTextZeroLayoutZeroShapingZeroRasterSteadyState() async throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     let cpu = GPUNumericStream(initial: "12.4%", maxSlots: 6)
     let mem = GPUNumericStream(initial: "64.0%", maxSlots: 6)
@@ -96,7 +96,7 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    let scene = engine.buildSceneSync(viewport: viewport, scale: 2, clearColor: .black)
+    let scene = await engine.buildScene(viewport: viewport, scale: 2, clearColor: .black)
     #expect(scene.numericTextSlots.count == 3)
     let passCountBefore = engine.layoutPassCount
 
@@ -123,14 +123,14 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     #expect(after.glyphCount > 0)
 }
 
-@Test func numericTextPixelsChangeShrinkClearColorOverrideAndAlign() throws {
+@Test func numericTextPixelsChangeShrinkClearColorOverrideAndAlign() async throws {
     guard MTLCreateSystemDefaultDevice() != nil else { return }
     let stream = GPUNumericStream(initial: "100.0%", maxSlots: 7)
 
     // Numeric-only scene (no static TextRuns) must still publish a GlyphPage and render.
     let renderer = try MetalBackgroundRenderer()
     let viewport = Size2D(width: 240, height: 48)
-    let engine = SwiftalEngine(
+    let engine = await SwiftalEngine(
         consumer: renderer,
         viewport: viewport,
         scale: 2,
@@ -142,7 +142,7 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
         }
     }
 
-    let scene = engine.buildSceneSync(viewport: viewport, scale: 2, clearColor: .black)
+    let scene = await engine.buildScene(viewport: viewport, scale: 2, clearColor: .black)
     #expect(scene.textRuns.isEmpty)
     #expect(scene.numericTextSlots.count == 1)
 
@@ -241,7 +241,7 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     #expect(released.intermediateTextureBytes == 0)
 }
 
-@Test func numericStreamVsTextLayoutBenchmark() async throws {
+@Test @MainActor func numericStreamVsTextLayoutBenchmark() async throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     let fieldCount = 12
     let iterations = 120
@@ -264,7 +264,7 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    _ = textEngine.buildSceneSync(viewport: viewport, scale: 2, clearColor: .ground)
+    _ = await textEngine.buildScene(viewport: viewport, scale: 2, clearColor: .ground)
     for _ in 0..<3 { _ = try textRenderer.measureSubmittedFrame() }
     let textLayoutsBefore = textEngine.layoutPassCount
     let textBaseline = textRenderer.metrics
@@ -297,7 +297,7 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    _ = streamEngine.buildSceneSync(viewport: viewport, scale: 2, clearColor: .ground)
+    _ = await streamEngine.buildScene(viewport: viewport, scale: 2, clearColor: .ground)
     for _ in 0..<3 { _ = try streamRenderer.measureSubmittedFrame() }
     let streamBaseline = streamRenderer.metrics
     let streamLayoutsBefore = streamEngine.layoutPassCount

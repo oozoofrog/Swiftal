@@ -5,10 +5,10 @@ struct ParticleDemo: SwiftalView {
     private let morph = Signal<MorphDemo?>(nil)
     private let effect: Signal<ParticleAttraction>
     private let selection: Signal<ParticleAttraction.Preset>
-    private let close: @Sendable () -> Void
+    private let close: @MainActor @Sendable () -> Void
 
     init(preset: ParticleAttraction.Preset = .vortex, start: Double = GPUMotionClock.now(),
-         close: @escaping @Sendable () -> Void) {
+         close: @escaping @MainActor @Sendable () -> Void) {
         selection = Signal(preset)
         effect = Signal(.init(preset: preset, center: .zero, pulseStart: start))
         self.close = close
@@ -24,7 +24,7 @@ struct ParticleDemo: SwiftalView {
         effect.value = .init(preset: preset, center: .zero, pulseStart: GPUMotionClock.now())
     }
 
-    func replay() {
+    @MainActor func replay() {
         effect.update {
             if $0.timing.speed == 0 { $0.setSpeed(1) }
             $0.pulseStart = GPUMotionClock.now()
@@ -95,7 +95,7 @@ struct ParticleDemo: SwiftalView {
     }
 
     private func control(_ name: String, _ value: Double, _ range: ClosedRange<Double>,
-                         change: @escaping @Sendable (Double) -> Void) -> some SwiftalView {
+                         change: @escaping @MainActor @Sendable (Double) -> Void) -> some SwiftalView {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(name).font(.init(size: 13, weight: .medium)).foregroundColor(.white)
@@ -142,29 +142,29 @@ extension ParticleDemo {
     private enum ExportError: Error { case missingSpeed, wrongSpeed, wrongPreset, failedToClose }
 
     /// Exercise the same controls as the live app, then capture a reproducible phase.
-    static func exportFrames(to directory: String, root: DemoRoot) throws {
+    @MainActor static func exportFrames(to directory: String, root: DemoRoot) async throws {
         let engine = SwiftalEngine(root: root, viewport: .init(width: 820, height: 540), scale: 1)
         let renderer = try MetalBackgroundRenderer()
-        func tap(_ label: String) throws -> RenderScene {
-            let scene = engine.buildSceneSync()
+        func tap(_ label: String) async throws -> RenderScene {
+            let scene = await engine.buildScene()
             guard let node = scene.accessibilityNodes.first(where: { $0.label == label }),
                   engine.handleTap(at: .init(x: node.frame.midX, y: node.frame.midY)) else {
                 throw NSError(domain: "ParticleDemo", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing \(label)"])
             }
-            return engine.buildSceneSync()
+            return await engine.buildScene()
         }
-        let initial = try tap("Particles")
+        let initial = try await tap("Particles")
         guard let slider = initial.accessibilityNodes.first(where: { $0.label == "Speed" }) else {
             throw ExportError.missingSpeed
         }
         let point = Point2D(x: slider.frame.midX, y: slider.frame.midY)
         _ = engine.handlePointer(.init(phase: .began, location: point))
         _ = engine.handlePointer(.init(phase: .ended, location: point))
-        guard engine.buildSceneSync().particleAttraction?.timing.speed == 2 else {
+        guard await engine.buildScene().particleAttraction?.timing.speed == 2 else {
             throw ExportError.wrongSpeed
         }
         for preset in ParticleAttraction.Preset.allCases {
-            let scene = try tap(preset.rawValue.capitalized)
+            let scene = try await tap(preset.rawValue.capitalized)
             guard let flow = scene.particleAttraction, let start = flow.pulseStart,
                   flow.region != nil else { throw ExportError.wrongPreset }
             var expected = ParticleAttraction(preset: preset, center: flow.center, pulseStart: start)
@@ -174,6 +174,6 @@ extension ParticleDemo {
             let image = try renderer.renderOffscreen(scene: scene, animationClock: start + time)
             try savePNG(image, to: directory + "/" + preset.rawValue + ".png")
         }
-        guard try tap("Dashboard").particleAttraction == nil else { throw ExportError.failedToClose }
+        guard try await tap("Dashboard").particleAttraction == nil else { throw ExportError.failedToClose }
     }
 }

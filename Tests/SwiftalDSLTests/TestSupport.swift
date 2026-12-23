@@ -1,5 +1,4 @@
 import Foundation
-import os
 import SwiftalCore
 import SwiftalDSL
 
@@ -14,42 +13,79 @@ struct FixedMeasurer: TextMeasurer {
     }
 }
 
-/// Records submitted scenes / registered streams and the threads they arrived on.
+/// Records what the engine sends, in order, and the threads it arrived on.
 final class MockConsumer: SwiftalSceneConsumer {
-    struct State: Sendable {
-        var scenes: [RenderScene] = []
-        var streamIDs: [UInt32] = []
-        var submittedOnMain: [Bool] = []
+    enum Call: Equatable {
+        case begin, end
+        case submit(revision: UInt64)
+        case camera(String)
     }
 
-    let state = OSAllocatedUnfairLock(initialState: State())
+    private(set) var scenes: [RenderScene] = []
+    private(set) var streamIDs: [UInt32] = []
+    private(set) var submittedOnMain: [Bool] = []
+    private(set) var calls: [Call] = []
+
+    func beginUpdate() { calls.append(.begin) }
+    func endUpdate() { calls.append(.end) }
 
     func submit(scene: RenderScene) {
-        let onMain = pthread_main_np() != 0
-        state.withLock {
-            $0.scenes.append(scene)
-            $0.submittedOnMain.append(onMain)
-        }
+        scenes.append(scene)
+        submittedOnMain.append(pthread_main_np() != 0)
+        calls.append(.submit(revision: scene.revision))
     }
 
-    func registerStream(_ stream: GPURingStream) {
-        state.withLock { $0.streamIDs.append(stream.id) }
-    }
+    func registerStream(_ stream: GPURingStream) { streamIDs.append(stream.id) }
 
-    var snapshot: State { state.withLock { $0 } }
+    func setCamera3D(_ camera: Camera3D, forViewport id: String) { calls.append(.camera(id)) }
 }
 
-/// Thread-safe append-only log for tap / hover / thread probes.
-final class Log<Element: Sendable>: Sendable {
-    private let storage = OSAllocatedUnfairLock(initialState: [Element]())
+/// Append-only log for handlers and callbacks.
+@MainActor
+final class Log<Element: Sendable> {
+    private(set) var entries: [Element] = []
 
-    func append(_ element: Element) {
-        storage.withLock { $0.append(element) }
-    }
+    nonisolated init() {}
 
-    var entries: [Element] { storage.withLock { $0 } }
+    func append(_ element: Element) { entries.append(element) }
 }
 
+/// Append-only log for `body`, which runs off the main actor.
+final class BodyLog<Element: Sendable>: Sendable {
+    private let (stream, continuation) = AsyncStream.makeStream(of: Element.self)
+
+    func append(_ element: Element) { continuation.yield(element) }
+
+    /// Ends the log and returns its entries. Read it once, when no pass runs.
+    func finish() async -> [Element] {
+        continuation.finish()
+        return await stream.reduce(into: []) { $0.append($1) }
+    }
+}
+
+/// Holds passes at a known point, so a test decides what happens while a pass runs.
+final class Gate: Sendable {
+    private let pipe = Pipe()
+    private let (arrivals, arrived) = AsyncStream.makeStream(of: Void.self)
+
+    /// Call it in `body`: reports the arrival and blocks the pass until `open`.
+    func pass() {
+        arrived.yield()
+        _ = try? pipe.fileHandleForReading.read(upToCount: 1)
+    }
+
+    /// Lets `passes` passes through, also ones that arrive later.
+    func open(_ passes: Int = 1) {
+        try? pipe.fileHandleForWriting.write(contentsOf: Data(count: passes))
+    }
+
+    /// Waits until the next pass has reached the gate.
+    func arrival() async {
+        for await _ in arrivals { return }
+    }
+}
+
+@MainActor
 func makeEngine<V: SwiftalView>(
     _ view: V,
     consumer: (any SwiftalSceneConsumer)? = nil,
@@ -58,8 +94,9 @@ func makeEngine<V: SwiftalView>(
     SwiftalEngine(root: view, consumer: consumer, measurer: FixedMeasurer(), viewport: viewport)
 }
 
-func render<V: SwiftalView>(_ view: V, viewport: Size2D = Size2D(width: 800, height: 600)) -> RenderScene {
-    makeEngine(view, viewport: viewport).buildSceneSync()
+@MainActor
+func render<V: SwiftalView>(_ view: V, viewport: Size2D = Size2D(width: 800, height: 600)) async -> RenderScene {
+    await makeEngine(view, viewport: viewport).buildScene()
 }
 
 func rect(_ x: Float, _ y: Float, _ width: Float, _ height: Float) -> Rect2D {

@@ -6,8 +6,8 @@ public struct RoundedRect: SwiftalView {
     public let cornerRadius: Float
     public let fill: ColorRGBA
 
-    // Keep this at <= 24 bytes: larger values are heap-boxed by the `as? any ResolvableView` cast in
-    // `resolveView`, once per node. Gradients go through `.linearGradient(...)` instead.
+    // Keep this at <= 24 bytes: larger values are heap-boxed in an `AnySwiftalView`. Gradients go through
+    // `.linearGradient(...)` instead.
     public init(cornerRadius: Float = 8, fill: ColorRGBA = .surface) {
         self.cornerRadius = cornerRadius
         self.fill = fill
@@ -88,29 +88,29 @@ public struct Sparkline: SwiftalView {
     }
 }
 
-extension RoundedRect: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        nodes.append(ShapeNode(
+extension RoundedRect {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
+        ShapeNode(
             id: context.nodeID(.shape),
             template: RenderPrimitive(frame: .zero, kind: .roundedRect, fill: fill, cornerRadius: cornerRadius),
             sizing: .fill(ideal: Size2D(width: 10, height: 10))
-        ))
+        )
     }
 }
 
-extension Circle: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        nodes.append(ShapeNode(
+extension Circle {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
+        ShapeNode(
             id: context.nodeID(.shape),
             template: RenderPrimitive(frame: .zero, kind: .circle, fill: fill, borderColor: fill, param0: ringWidth, param1: sweep),
             sizing: .square(ideal: 24)
-        ))
+        )
     }
 }
 
-extension HeatBar: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        nodes.append(ShapeNode(
+extension HeatBar {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
+        ShapeNode(
             id: context.nodeID(.shape),
             template: RenderPrimitive(
                 frame: .zero,
@@ -122,19 +122,19 @@ extension HeatBar: ResolvableView {
                 param2: gap
             ),
             sizing: .flexibleWidth(height: 8, idealWidth: 120)
-        ))
+        )
     }
 }
 
-extension LineTrace: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        nodes.append(LineNode(id: context.nodeID(.line), from: from, to: to, color: color, width: width, glow: glow))
+extension LineTrace {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
+        LineNode(id: context.nodeID(.line), from: from, to: to, color: color, width: width, glow: glow)
     }
 }
 
-extension Sparkline: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        nodes.append(ShapeNode(
+extension Sparkline {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
+        ShapeNode(
             id: context.nodeID(.shape),
             template: RenderPrimitive(
                 frame: .zero,
@@ -149,6 +149,6 @@ extension Sparkline: ResolvableView {
             ),
             sizing: .fill(ideal: Size2D(width: 120, height: 32)),
             stream: stream
-        ))
+        )
     }
 }

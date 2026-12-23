@@ -98,7 +98,7 @@ struct OrbitScene: SwiftalView {
     }
 
     private func control(_ title: String, id: String, tint: ColorRGBA?,
-                         action: @escaping @Sendable () -> Void) -> some SwiftalView {
+                         action: @escaping @MainActor @Sendable () -> Void) -> some SwiftalView {
         Button(action: action) {
             Text(title)
                 .font(.init(size: 16 * scale, weight: .semibold))

@@ -1,6 +1,6 @@
 import SwiftalCore
 
-/// Only geometry crosses the layout queue. The document is accessed on the main actor.
+/// The layout pass reads only its geometry. The document is accessed on the main actor.
 package struct RichTextPlacement: Sendable {
     #if os(macOS)
     package let document: RichTextDocument
@@ -19,25 +19,24 @@ public struct RichTextEditor: SwiftalView {
     public init(_ document: RichTextDocument) { self.document = document }
 }
 
-extension RichTextEditor: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
-        nodes.append(RichEditorNode(id: context.nodeID(.textInput), document: document))
+extension RichTextEditor {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
+        RichEditorNode(id: context.nodeID(.textInput), document: document)
     }
 }
 
-private final class RichEditorNode: LayoutNode {
+private final class RichEditorNode: LeafNode {
     let document: RichTextDocument
     init(id: UInt64, document: RichTextDocument) {
         self.document = document
-        super.init(id: id)
+        super.init(id: id, flexible: .both)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { true }
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
+    override func immediateSize(_ proposal: ProposedSize) -> Size2D {
         Size2D(width: proposal.width ?? 320, height: proposal.height ?? 240)
     }
 
-    override func emit(_ emitter: Emitter) {
+    override func paint(_ emitter: Emitter) {
         guard !emitter.inert else { return }
         emitter.richEditors.append(RichTextPlacement(document: document, frame: frame,
                                                        clip: emitter.clip, group: emitter.space))

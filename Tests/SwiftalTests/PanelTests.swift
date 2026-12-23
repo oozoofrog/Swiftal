@@ -2,19 +2,18 @@ import AppKit
 import CoreText
 import Swiftal
 import Testing
-import os
 
 private func pixels(_ image: CGImage) -> Data { image.dataProvider!.data! as Data }
 
 private struct BodyRows: SwiftalView {
     let count: Int
-    let press: @Sendable (Int) -> Void
-    let adjust: @Sendable (Int) -> Void
-    let hover: @Sendable (Int) -> Void
+    let press: @MainActor @Sendable (Int) -> Void
+    let adjust: @MainActor @Sendable (Int) -> Void
+    let hover: @MainActor @Sendable (Int) -> Void
 
-    init(count: Int = 3, press: @escaping @Sendable (Int) -> Void = { _ in },
-         adjust: @escaping @Sendable (Int) -> Void = { _ in },
-         hover: @escaping @Sendable (Int) -> Void = { _ in }) {
+    init(count: Int = 3, press: @escaping @MainActor @Sendable (Int) -> Void = { _ in },
+         adjust: @escaping @MainActor @Sendable (Int) -> Void = { _ in },
+         hover: @escaping @MainActor @Sendable (Int) -> Void = { _ in }) {
         self.count = count
         self.press = press
         self.adjust = adjust
@@ -45,14 +44,14 @@ struct PanelTests {
     let size = Size2D(width: 120, height: 140)
 
     @Test(arguments: [GPUProceduralEffect.grid, .shimmer, .scanline, .stripes, .sparks, .pulse])
-    func procedural(_ kind: GPUProceduralEffect) throws {
+    @MainActor func procedural(_ kind: GPUProceduralEffect) async throws {
         let renderer = try MetalBackgroundRenderer()
         let engine = SwiftalEngine(consumer: renderer, viewport: size, scale: 1) {
             Canvas { frame, draw in
                 draw.effect(.init(kind: kind, seed: 37), in: frame, color: .cyan)
             }
         }
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         func frame(_ t: Double) throws -> Data { pixels(try renderer.renderOffscreen(scene: scene, animationClock: t)) }
         let first = try frame(0)
         #expect(try frame(0.5) != first)
@@ -68,7 +67,7 @@ struct PanelTests {
     }
 
     @Test(arguments: [GPUProceduralEffect.arc, .ember, .shockwave, .jitterOutline])
-    func canvasAdditiveVFX(_ kind: GPUProceduralEffect) throws {
+    @MainActor func canvasAdditiveVFX(_ kind: GPUProceduralEffect) async throws {
         let renderer = try MetalBackgroundRenderer()
         let engine = SwiftalEngine(consumer: renderer, viewport: size, scale: 1) {
             Canvas { frame, draw in
@@ -76,7 +75,7 @@ struct PanelTests {
                             secondary: .danger, glow: 5, intensity: 1.25)
             }
         }
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         let fx = try #require(scene.primitives.first?.effect)
         #expect(fx.secondaryColor == .danger && fx.glow == 5 && fx.intensity == 1.25 && !fx.staticUnderReduceMotion)
         func frame(_ t: Double) throws -> Data { pixels(try renderer.renderOffscreen(scene: scene, animationClock: t)) }
@@ -87,10 +86,10 @@ struct PanelTests {
     }
 
     @Test(arguments: [CRTTransitionKind.powerOn, .powerOff, .glitch])
-    func transition(_ kind: CRTTransitionKind) throws {
+    @MainActor func transition(_ kind: CRTTransitionKind) async throws {
         let renderer = try MetalBackgroundRenderer()
         let engine = SwiftalEngine(root: BodyRows(), consumer: renderer, viewport: size, scale: 1)
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         let transition = CRTTransition(kind: kind, timeline: .init(startTime: 255.75, duration: 1))
         func frame(_ t: Double) throws -> Data {
             pixels(try renderer.renderOffscreen(scene: scene, transition: transition, animationClock: 255.75 + t))
@@ -103,10 +102,10 @@ struct PanelTests {
         #expect(engine.layoutPassCount == 1)
     }
 
-    @Test func tubeRasterLocksFromBelowAndDecaysToASpot() throws {
+    @Test @MainActor func tubeRasterLocksFromBelowAndDecaysToASpot() async throws {
         let renderer = try MetalBackgroundRenderer()
         let engine = SwiftalEngine(root: BodyRows(), consumer: renderer, viewport: size, scale: 1)
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         let effect = CRTScreenEffect(curvature: 0)
         func frame(_ kind: CRTTransitionKind, _ t: Double) throws -> NSBitmapImageRep {
             let power = CRTTransition(kind: kind, timeline: .init(startTime: 255.75, duration: 1))
@@ -187,13 +186,12 @@ struct PanelTests {
         #expect(!renderer.isAnimating)
     }
 
-    @Test func scrollGeometryAndInput() throws {
-        let tapped = OSAllocatedUnfairLock(initialState: -1)
-        let hovered = OSAllocatedUnfairLock(initialState: -1)
+    @Test @MainActor func scrollGeometryAndInput() async throws {
+        var tapped = -1, hovered = -1
         let renderer = try MetalBackgroundRenderer()
-        let engine = SwiftalEngine(root: BodyRows(press: { i in tapped.withLock { $0 = i } },
-            hover: { i in hovered.withLock { $0 = i } }), consumer: renderer, viewport: size, scale: 1)
-        let scene = engine.buildSceneSync()
+        let engine = SwiftalEngine(root: BodyRows(press: { tapped = $0 }, hover: { hovered = $0 }),
+                                   consumer: renderer, viewport: size, scale: 1)
+        let scene = await engine.buildScene()
         #expect(engine.scrollOverflow == 200)
         #expect(engine.scrollContentHeight == 300)
         #expect(engine.scrollViewportHeight == 100)
@@ -224,8 +222,8 @@ struct PanelTests {
         #expect(engine.handleTap(at: .init(x: 30, y: 70)))
         #expect(engine.handleHover(at: .init(x: 30, y: 70)))
         #expect(!engine.handleTap(at: .init(x: 30, y: 10)))
-        #expect(tapped.withLock { $0 } == 1)
-        #expect(hovered.withLock { $0 } == 1)
+        #expect(tapped == 1)
+        #expect(hovered == 1)
         engine.scrollBy(deltaY: 500)
         #expect(engine.scrollOffsetY == 200)
         engine.setScrollOffsetY(-1)
@@ -233,13 +231,13 @@ struct PanelTests {
         #expect(engine.layoutPassCount == 1)
     }
 
-    @Test func scrollCost() throws {
+    @Test @MainActor func scrollCost() async throws {
         // Text drawn by a parallel test on the shared context would rebuild this renderer's slots.
         let renderer = try MetalBackgroundRenderer(
             context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
         let engine = SwiftalEngine(root: BodyRows(count: 50), consumer: renderer,
                                    viewport: Size2D(width: 820, height: 540), scale: 2)
-        _ = engine.buildSceneSync()
+        _ = await engine.buildScene()
         _ = try renderer.measureSubmittedFrame()
         let start = renderer.metrics
         var times = [Double]()
@@ -255,17 +253,18 @@ struct PanelTests {
         #expect(engine.layoutPassCount == 1)
     }
 
-    @Test func wrappingAndTruncation() throws {
+    @Test func wrappingAndTruncation() async throws {
         let text = "한글 CPU 123 한국어 mixed English 456"
         let font = FontSpec(size: 14, monospaced: true)
         let viewport = Size2D(width: 120, height: 240)
-        let result = try SwiftalSnapshot.render(root: Text(text).font(font).frame(width: 90), viewport: viewport,
+        let result = try await SwiftalSnapshot.render(root: Text(text).font(font).frame(width: 90), viewport: viewport,
                                                 scale: 1, clearColor: .clear)
         let run = try #require(result.scene.textRuns.first)
-        let layout = CoreTextMeasurer.layout(text, font: font, width: 90, limit: nil, mode: .tail)
+        let caches = TextCaches()
+        let layout = caches.layout(text, font: font, width: 90, limit: nil, mode: .tail)
         #expect(layout.rows.count >= 3)
         #expect(layout.size == run.frame.size)
-        let explicit = CoreTextMeasurer.layout("첫 줄\nEnglish\n", font: font, width: 90, limit: nil, mode: .tail)
+        let explicit = caches.layout("첫 줄\nEnglish\n", font: font, width: 90, limit: nil, mode: .tail)
         #expect(explicit.rows.count == 3 && explicit.size.width < 90)
         let data = pixels(result.image)
         for row in layout.rows {
@@ -280,7 +279,7 @@ struct PanelTests {
         var previous = Data()
         for mode in [TextTruncationMode.tail, .middle, .none] {
             let root = Text(text).font(font).lineLimit(1).truncationMode(mode).frame(width: 90)
-            let single = try SwiftalSnapshot.render(root: root, viewport: viewport, scale: 1, clearColor: .clear)
+            let single = try await SwiftalSnapshot.render(root: root, viewport: viewport, scale: 1, clearColor: .clear)
             let row = try #require(single.scene.textRuns.first)
             #expect(row.frame.height < run.frame.height)
             #expect(row.lineLimit == 1 && row.truncationMode == mode)
@@ -297,8 +296,8 @@ struct PanelTests {
         view.setFrameSize(NSSize(width: 120, height: 140))
         await host.engine.waitUntilIdle()
         let passes = host.engine.layoutPassCount
-        let changes = OSAllocatedUnfairLock(initialState: [Float]())
-        host.onScrollChange = { y in changes.withLock { $0.append(y) } }
+        var changes = [Float]()
+        host.onScrollChange = { changes.append($0) }
         let cg = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
                                       wheel1: -37, wheel2: 0, wheel3: 0))
         cg.location = CGPoint(x: 30, y: (NSScreen.screens.first?.frame.height ?? 0) - 70)
@@ -306,7 +305,7 @@ struct PanelTests {
         view.scrollWheel(with: wheel)
         #expect(host.scrollOffsetY > 0)
         #expect(view.renderer.scrollOffsetY == host.scrollOffsetY)
-        #expect(changes.withLock { $0 } == [host.scrollOffsetY])
+        #expect(changes == [host.scrollOffsetY])
         #expect(host.engine.layoutPassCount == passes)
         view.mouseExited(with: wheel)
     }
@@ -331,12 +330,11 @@ struct PanelTests {
         #expect(try sparks(1, 256) != settled)
     }
 
-    @Test @MainActor func keyboardAndAccessibility() throws {
-        let actions = OSAllocatedUnfairLock(initialState: [Int]())
-        let host = try SwiftalHostView(root: BodyRows(press: { i in actions.withLock { $0.append(i) } },
-            adjust: { i in actions.withLock { $0.append(10 * i) } }))
+    @Test @MainActor func keyboardAndAccessibility() async throws {
+        var actions = [Int]()
+        let host = try SwiftalHostView(root: BodyRows(press: { actions.append($0) }, adjust: { actions.append(10 * $0) }))
         let view = host.metalView
-        let scene = host.engine.buildSceneSync(viewport: size, scale: 1)
+        let scene = await host.engine.buildScene(viewport: size, scale: 1)
         let passes = host.engine.layoutPassCount
         #expect(!view.acceptsFirstResponder)
         host.allowsKeyboardFocus = true
@@ -371,7 +369,7 @@ struct PanelTests {
         #expect(slider.accessibilityPerformPress())
         #expect(slider.accessibilityPerformIncrement())
         #expect(slider.accessibilityPerformDecrement())
-        #expect(actions.withLock { $0 } == [0, 1, 10, -10, 1, 10, -10])
+        #expect(actions == [0, 1, 10, -10, 1, 10, -10])
         key(48, .shift)
         #expect(host.focusedID == "row-0")
         #expect(slider.accessibilityFrame() == .zero)

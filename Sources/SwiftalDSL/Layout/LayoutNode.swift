@@ -1,29 +1,101 @@
 import SwiftalCore
 
-/// One node of the per-pass layout tree. Confined to the engine's serial layout queue.
+/// One node of the per-pass layout tree. Confined to the engine's `LayoutDomain`.
 ///
 /// Protocol: `measure(_:)` (pure, memoised per proposal) → `place(in:)` (assigns `frame`) → `emit(_:)`.
-class LayoutNode {
+///
+/// The functions that recurse are async: their frames live on the heap, so the depth of a tree does not depend on
+/// the small stack of a pool thread. They never suspend. An async call costs several times as much as a plain call,
+/// so a node that needs no recursion to answer uses the synchronous functions: `immediateSize(_:)` and `paint(_:)`.
+public class _LayoutNode {
     let id: UInt64
-    var frame: Rect2D = .zero
+    /// Axes along which the node grows to absorb extra space (drives stack flex distribution).
+    final fileprivate(set) var flexible: FlexibleAxes
+    /// Levels of nodes below this one.
+    final let height: Int
+    final private(set) var frame: Rect2D = .zero
 
+    init(id: UInt64, flexible: FlexibleAxes, height: Int) {
+        self.id = id
+        self.flexible = flexible
+        self.height = height
+    }
+
+    @inline(__always)
+    final func measure(_ proposal: ProposedSize) async -> Size2D {
+        if let size = immediateSize(proposal) { return size }
+        let size = await sizeThatFits(proposal)
+        remember(size, for: proposal)
+        return size
+    }
+
+    @inline(__always)
+    final func place(in rect: Rect2D) async {
+        frame = rect
+        if height > 0 { await placeChildren(in: rect) }
+    }
+
+    @inline(__always)
+    final func emit(_ emitter: Emitter) async {
+        if height > 0 { await emitChildren(emitter) } else { paint(emitter) }
+    }
+
+    /// The size, if the node knows it without asking other nodes.
+    func immediateSize(_ proposal: ProposedSize) -> Size2D? { nil }
+    fileprivate func remember(_ size: Size2D, for proposal: ProposedSize) {}
+
+    // Leaves only.
+    func paint(_ emitter: Emitter) {}
+
+    // Containers only.
+    func sizeThatFits(_ proposal: ProposedSize) async -> Size2D { .zero }
+    func placeChildren(in rect: Rect2D) async {}
+    func emitChildren(_ emitter: Emitter) async {}
+    /// Appends the direct children.
+    func appendChildren(to list: inout [LayoutNode]) {}
+
+    /// This node and everything below it, parents first.
+    final func flattened() -> [LayoutNode] {
+        var list = [self]
+        var next = 0
+        while next < list.count {
+            list[next].appendChildren(to: &list)
+            next += 1
+        }
+        return list
+    }
+}
+
+extension [LayoutNode] {
+    fileprivate var flexible: FlexibleAxes { reduce(into: []) { $0.formUnion($1.flexible) } }
+    fileprivate var height: Int { reduce(0) { Swift.max($0, $1.height) } }
+}
+
+typealias LayoutNode = _LayoutNode
+
+/// A node without children. It overrides `immediateSize(_:)` and `paint(_:)`.
+class LeafNode: LayoutNode {
+    init(id: UInt64, flexible: FlexibleAxes = []) {
+        super.init(id: id, flexible: flexible, height: 0)
+    }
+}
+
+/// A node with children. It overrides the async functions and `appendChildren(to:)`.
+class ContainerNode: LayoutNode {
     // 4-slot memo of proposal → size; stack distribution probes a node with at most a few distinct proposals.
     private var keys: (ProposedSize?, ProposedSize?, ProposedSize?, ProposedSize?) = (nil, nil, nil, nil)
     private var values: (Size2D, Size2D, Size2D, Size2D) = (.zero, .zero, .zero, .zero)
     private var cursor = 0
-    private var flexibleH: Bool?
-    private var flexibleV: Bool?
 
-    init(id: UInt64) {
-        self.id = id
-    }
-
-    final func measure(_ proposal: ProposedSize) -> Size2D {
+    override func immediateSize(_ proposal: ProposedSize) -> Size2D? {
         if keys.0 == proposal { return values.0 }
         if keys.1 == proposal { return values.1 }
         if keys.2 == proposal { return values.2 }
         if keys.3 == proposal { return values.3 }
-        let size = sizeThatFits(proposal)
+        return nil
+    }
+
+    fileprivate final override func remember(_ size: Size2D, for proposal: ProposedSize) {
         switch cursor {
         case 0: keys.0 = proposal; values.0 = size
         case 1: keys.1 = proposal; values.1 = size
@@ -31,34 +103,29 @@ class LayoutNode {
         default: keys.3 = proposal; values.3 = size
         }
         cursor = (cursor + 1) & 3
-        return size
+    }
+}
+
+/// A node with one child. Without overrides, the child gets the same proposal and the same place.
+class WrapperNode: ContainerNode {
+    final let child: LayoutNode
+
+    /// `flexible` is nil when the node grows as its child does.
+    init(id: UInt64, flexible: FlexibleAxes? = nil, child: LayoutNode) {
+        self.child = child
+        super.init(id: id, flexible: flexible ?? child.flexible, height: child.height + 1)
     }
 
-    /// Whether the node grows to absorb extra space along `axis` (drives stack flex distribution).
-    final func isFlexible(_ axis: Axis) -> Bool {
-        switch axis {
-        case .horizontal:
-            if let cached = flexibleH { return cached }
-            let value = computeFlexible(.horizontal)
-            flexibleH = value
-            return value
-        case .vertical:
-            if let cached = flexibleV { return cached }
-            let value = computeFlexible(.vertical)
-            flexibleV = value
-            return value
-        }
-    }
+    final override func appendChildren(to list: inout [LayoutNode]) { list.append(child) }
 
-    func sizeThatFits(_ proposal: ProposedSize) -> Size2D { .zero }
-    func computeFlexible(_ axis: Axis) -> Bool { false }
-    func place(in rect: Rect2D) { frame = rect }
-    func emit(_ emitter: Emitter) {}
+    override func sizeThatFits(_ proposal: ProposedSize) async -> Size2D { await child.measure(proposal) }
+    override func placeChildren(in rect: Rect2D) async { await child.place(in: rect) }
+    override func emitChildren(_ emitter: Emitter) async { await child.emit(emitter) }
 }
 
 // MARK: - Stacks
 
-final class StackNode: LayoutNode {
+final class StackNode: ContainerNode {
     let axis: Axis
     let alignment: AxisAlignment
     let spacing: Float
@@ -69,19 +136,17 @@ final class StackNode: LayoutNode {
         self.alignment = alignment
         self.spacing = spacing
         self.children = children
-        super.init(id: id)
         for case let spacer as SpacerNode in children {
             spacer.axis = axis
         }
+        super.init(id: id, flexible: children.flexible, height: children.height + 1)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool {
-        children.contains { $0.isFlexible(axis) }
-    }
+    override func appendChildren(to list: inout [LayoutNode]) { list += children }
 
     /// Rigid children take their ideal main size; flexible children split the remainder,
     /// least-flexible (smallest cap) first, so `Spacer`s soak up whatever is left.
-    private func distribute(_ proposal: ProposedSize) -> [Size2D] {
+    private func distribute(_ proposal: ProposedSize) async -> [Size2D] {
         let count = children.count
         var sizes = [Size2D](repeating: .zero, count: count)
         guard count > 0 else { return sizes }
@@ -91,11 +156,11 @@ final class StackNode: LayoutNode {
         var flexible: [Int] = []
 
         for (index, child) in children.enumerated() {
-            if mainProposal != nil, child.isFlexible(axis) {
+            if mainProposal != nil, child.flexible.contains(axis) {
                 flexible.append(index)
                 continue
             }
-            let size = child.measure(ProposedSize(axis: axis, main: nil, cross: crossProposal))
+            let size = await child.measure(ProposedSize(axis: axis, main: nil, cross: crossProposal))
             sizes[index] = size
             used += size.value(axis)
         }
@@ -104,13 +169,15 @@ final class StackNode: LayoutNode {
 
         guard mainProposal.isFinite else {
             for index in flexible {
-                sizes[index] = children[index].measure(ProposedSize(axis: axis, main: mainProposal, cross: crossProposal))
+                sizes[index] = await children[index].measure(ProposedSize(axis: axis, main: mainProposal, cross: crossProposal))
             }
             return sizes
         }
 
-        let caps = flexible.map {
-            children[$0].measure(ProposedSize(axis: axis, main: .infinity, cross: crossProposal)).value(axis)
+        var caps = [Float]()
+        for index in flexible {
+            let size = await children[index].measure(ProposedSize(axis: axis, main: .infinity, cross: crossProposal))
+            caps.append(size.value(axis))
         }
         let order = flexible.indices.sorted { (caps[$0], $0) < (caps[$1], $1) }
         var remaining = max(0, mainProposal - used)
@@ -118,7 +185,7 @@ final class StackNode: LayoutNode {
         for slot in order {
             let index = flexible[slot]
             let share = remaining / Float(left)
-            let size = children[index].measure(ProposedSize(axis: axis, main: share, cross: crossProposal))
+            let size = await children[index].measure(ProposedSize(axis: axis, main: share, cross: crossProposal))
             sizes[index] = size
             remaining = max(0, remaining - size.value(axis))
             left -= 1
@@ -126,8 +193,8 @@ final class StackNode: LayoutNode {
         return sizes
     }
 
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
-        let sizes = distribute(proposal)
+    override func sizeThatFits(_ proposal: ProposedSize) async -> Size2D {
+        let sizes = await distribute(proposal)
         guard !sizes.isEmpty else { return .zero }
         var main = spacing * Float(sizes.count - 1)
         var cross: Float = 0
@@ -138,9 +205,8 @@ final class StackNode: LayoutNode {
         return Size2D(axis: axis, main: main, cross: cross)
     }
 
-    override func place(in rect: Rect2D) {
-        frame = rect
-        let sizes = distribute(ProposedSize(rect.size))
+    override func placeChildren(in rect: Rect2D) async {
+        let sizes = await distribute(ProposedSize(rect.size))
         let crossExtent = rect.size.value(axis.other)
         var cursor = rect.origin(axis)
         let crossOrigin = rect.origin(axis.other)
@@ -149,68 +215,63 @@ final class StackNode: LayoutNode {
             let childRect = axis == .horizontal
                 ? Rect2D(x: cursor, y: crossOffset, width: size.width, height: size.height)
                 : Rect2D(x: crossOffset, y: cursor, width: size.width, height: size.height)
-            child.place(in: childRect)
+            await child.place(in: childRect)
             cursor += size.value(axis) + spacing
         }
     }
 
-    override func emit(_ emitter: Emitter) {
-        for child in children { child.emit(emitter) }
+    override func emitChildren(_ emitter: Emitter) async {
+        for child in children { await child.emit(emitter) }
     }
 }
 
-final class ZStackNode: LayoutNode {
+final class ZStackNode: ContainerNode {
     let alignment: Alignment
     let children: [LayoutNode]
 
     init(id: UInt64, alignment: Alignment, children: [LayoutNode]) {
         self.alignment = alignment
         self.children = children
-        super.init(id: id)
+        super.init(id: id, flexible: children.flexible, height: children.height + 1)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool {
-        children.contains { $0.isFlexible(axis) }
-    }
+    override func appendChildren(to list: inout [LayoutNode]) { list += children }
 
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
+    override func sizeThatFits(_ proposal: ProposedSize) async -> Size2D {
         var result = Size2D.zero
         for child in children {
-            let size = child.measure(proposal)
+            let size = await child.measure(proposal)
             result.width = max(result.width, size.width)
             result.height = max(result.height, size.height)
         }
         return result
     }
 
-    override func place(in rect: Rect2D) {
-        frame = rect
+    override func placeChildren(in rect: Rect2D) async {
         let proposal = ProposedSize(rect.size)
         for child in children {
-            child.place(in: alignment.place(child.measure(proposal), in: rect))
+            await child.place(in: alignment.place(await child.measure(proposal), in: rect))
         }
     }
 
-    override func emit(_ emitter: Emitter) {
-        for child in children { child.emit(emitter) }
+    override func emitChildren(_ emitter: Emitter) async {
+        for child in children { await child.emit(emitter) }
     }
 }
 
-final class SpacerNode: LayoutNode {
+final class SpacerNode: LeafNode {
     let minLength: Float
     /// Set by the enclosing stack; `nil` means the spacer expands on both axes.
-    var axis: Axis?
+    var axis: Axis? {
+        didSet { flexible = axis.map { FlexibleAxes($0) } ?? .both }
+    }
 
     init(id: UInt64, minLength: Float) {
         self.minLength = minLength
-        super.init(id: id)
+        super.init(id: id, flexible: .both)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool {
-        self.axis.map { $0 == axis } ?? true
-    }
-
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
+    override func immediateSize(_ proposal: ProposedSize) -> Size2D {
         guard let axis else {
             return Size2D(width: max(minLength, proposal.width ?? minLength), height: max(minLength, proposal.height ?? minLength))
         }
@@ -220,7 +281,42 @@ final class SpacerNode: LayoutNode {
 
 // MARK: - Leaves
 
-final class TextNode: LayoutNode {
+/// Measures text for the nodes of one pass. The caches of the pass's domain are at hand here; a call of
+/// `CoreTextMeasurer` has to find the running pass first.
+final class TextSizer {
+    private let measurer: any TextMeasurer
+    private let caches: TextCaches
+    let isCoreText: Bool
+
+    init(measurer: any TextMeasurer, caches: TextCaches) {
+        self.measurer = measurer
+        self.caches = caches
+        isCoreText = measurer is CoreTextMeasurer
+    }
+
+    /// Text without a line limit. A client's measurer can answer this overload in its own way.
+    func size(of text: String, font: FontSpec, maxWidth: Float?) -> Size2D {
+        if isCoreText {
+            return caches.measure(text, font: font, maxWidth: maxWidth, lineLimit: nil, truncationMode: .tail)
+        }
+        return measurer.measure(text, font: font, maxWidth: maxWidth)
+    }
+
+    func size(of text: String, spans: [Markdown.Span], font: FontSpec, maxWidth: Float?, lineLimit: Int?,
+              truncationMode: TextTruncationMode) -> Size2D {
+        if !spans.isEmpty {
+            return caches.layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode, spans: spans).size
+        }
+        if isCoreText {
+            return caches.measure(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode)
+        }
+        return measurer.measure(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode)
+    }
+
+    func fixedCellMetrics(for font: FontSpec) -> CoreTextMeasurer.FixedCellMetrics { caches.fixedCellMetrics(for: font) }
+}
+
+final class TextNode: LeafNode {
     let spans: [Markdown.Span]
     let text: String
     let font: FontSpec
@@ -228,10 +324,13 @@ final class TextNode: LayoutNode {
     let alignment: TextAlignment
     let lineLimit: Int?
     let truncationMode: TextTruncationMode
-    let measurer: any TextMeasurer
+    let sizer: TextSizer
+    /// Size without a line break. It holds for every width that the text fits into.
+    private var natural: Size2D?
+    private var last: (width: Float?, size: Size2D)?
 
     init(id: UInt64, text: String, spans: [Markdown.Span] = [], font: FontSpec, color: ColorRGBA, alignment: TextAlignment,
-         lineLimit: Int?, truncationMode: TextTruncationMode, measurer: any TextMeasurer) {
+         lineLimit: Int?, truncationMode: TextTruncationMode, sizer: TextSizer) {
         self.text = text
         self.spans = spans
         self.font = font
@@ -239,21 +338,27 @@ final class TextNode: LayoutNode {
         self.alignment = alignment
         self.lineLimit = lineLimit
         self.truncationMode = truncationMode
-        self.measurer = measurer
+        self.sizer = sizer
         super.init(id: id)
     }
 
     /// Single-line ideal size, wrapping only when a finite width smaller than the ideal is proposed.
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
+    override func immediateSize(_ proposal: ProposedSize) -> Size2D {
         let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
-        if !spans.isEmpty {
-            return CoreTextMeasurer.layout(text, font: font, width: width, limit: lineLimit,
-                                           mode: truncationMode, spans: spans).size
+        if let natural, width.map({ $0 >= natural.width }) ?? true { return natural }
+        if let last, last.width == width { return last.size }
+        let size = sizer.size(of: text, spans: spans, font: font, maxWidth: width, lineLimit: lineLimit,
+                              truncationMode: truncationMode)
+        // Wrapped text is as wide as its proposal. A line limit can cut the text at a line break of its own.
+        if sizer.isCoreText, lineLimit == nil, width.map({ size.width < $0 }) ?? true {
+            natural = size
+        } else {
+            last = (width, size)
         }
-        return measurer.measure(text, font: font, maxWidth: width, lineLimit: lineLimit, truncationMode: truncationMode)
+        return size
     }
 
-    override func emit(_ emitter: Emitter) {
+    override func paint(_ emitter: Emitter) {
         var run = TextRun(
             text: text,
             frame: frame,
@@ -270,7 +375,7 @@ final class TextNode: LayoutNode {
     }
 }
 
-final class NumericTextNode: LayoutNode {
+final class NumericTextNode: LeafNode {
     let stream: GPUNumericStream
     let maxSlots: Int
     let slotAdvance: Float
@@ -278,6 +383,7 @@ final class NumericTextNode: LayoutNode {
     let font: FontSpec
     let color: ColorRGBA
     let alignment: TextAlignment
+    private let metrics: CoreTextMeasurer.FixedCellMetrics
 
     init(
         id: UInt64,
@@ -287,7 +393,8 @@ final class NumericTextNode: LayoutNode {
         charset: String,
         font: FontSpec,
         color: ColorRGBA,
-        alignment: TextAlignment
+        alignment: TextAlignment,
+        sizer: TextSizer
     ) {
         self.stream = stream
         self.maxSlots = max(1, maxSlots)
@@ -296,18 +403,18 @@ final class NumericTextNode: LayoutNode {
         self.font = font
         self.color = color
         self.alignment = alignment
+        metrics = sizer.fixedCellMetrics(for: font)
         super.init(id: id)
     }
 
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
-        let metrics = CoreTextMeasurer.fixedCellMetrics(for: font)
+    override func immediateSize(_ proposal: ProposedSize) -> Size2D {
         let advance = slotAdvance > 0 ? slotAdvance : metrics.advance
         let idealWidth = (advance * Float(maxSlots)).rounded(.up)
         let width = proposal.width.flatMap { $0.isFinite ? min($0, idealWidth) : nil } ?? idealWidth
         return Size2D(width: max(0, width), height: metrics.lineHeight)
     }
 
-    override func emit(_ emitter: Emitter) {
+    override func paint(_ emitter: Emitter) {
         emitter.register(stream)
         emitter.numericTextSlots.append(NumericTextSlot(
             streamID: stream.id,
@@ -335,10 +442,18 @@ enum ShapeSizing {
     /// Fills the proposed width; fixed height.
     case flexibleWidth(height: Float, idealWidth: Float)
     case fixed(Size2D)
+
+    var flexible: FlexibleAxes {
+        switch self {
+        case .fill, .square: .both
+        case .flexibleWidth: .horizontal
+        case .fixed: []
+        }
+    }
 }
 
 /// GPU-native SDF leaf: copies `template` and stamps frame / clip / opacity / zIndex / nodeID at emit time.
-final class ShapeNode: LayoutNode {
+final class ShapeNode: LeafNode {
     let template: RenderPrimitive
     let sizing: ShapeSizing
     let stream: GPURingStream?
@@ -347,18 +462,10 @@ final class ShapeNode: LayoutNode {
         self.template = template
         self.sizing = sizing
         self.stream = stream
-        super.init(id: id)
+        super.init(id: id, flexible: sizing.flexible)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool {
-        switch sizing {
-        case .fill, .square: true
-        case .flexibleWidth: axis == .horizontal
-        case .fixed: false
-        }
-    }
-
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
+    override func immediateSize(_ proposal: ProposedSize) -> Size2D {
         switch sizing {
         case .fill(let ideal):
             return Size2D(width: proposal.width ?? ideal.width, height: proposal.height ?? ideal.height)
@@ -372,7 +479,7 @@ final class ShapeNode: LayoutNode {
         }
     }
 
-    override func emit(_ emitter: Emitter) {
+    override func paint(_ emitter: Emitter) {
         var primitive = template
         primitive.frame = frame
         primitive.clipRect = emitter.clip
@@ -387,7 +494,7 @@ final class ShapeNode: LayoutNode {
 }
 
 /// `LineTrace`: endpoints are local to the node; emitted in viewport space (`param0...3`).
-final class LineNode: LayoutNode {
+final class LineNode: LeafNode {
     let from: Point2D
     let to: Point2D
     let color: ColorRGBA
@@ -403,11 +510,11 @@ final class LineNode: LayoutNode {
         super.init(id: id)
     }
 
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
+    override func immediateSize(_ proposal: ProposedSize) -> Size2D {
         Size2D(width: max(0, from.x, to.x), height: max(0, from.y, to.y))
     }
 
-    override func emit(_ emitter: Emitter) {
+    override func paint(_ emitter: Emitter) {
         let x1 = frame.x + from.x, y1 = frame.y + from.y
         let x2 = frame.x + to.x, y2 = frame.y + to.y
         let pad = width * 0.5 + glow
@@ -434,23 +541,21 @@ final class LineNode: LayoutNode {
     }
 }
 
-final class CanvasNode: LayoutNode {
+final class CanvasNode: LeafNode {
     let size: Size2D?
     let draw: @Sendable (Rect2D, inout PrimitiveEmitter) -> Void
 
     init(id: UInt64, size: Size2D?, draw: @escaping @Sendable (Rect2D, inout PrimitiveEmitter) -> Void) {
         self.size = size
         self.draw = draw
-        super.init(id: id)
+        super.init(id: id, flexible: size == nil ? .both : [])
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { size == nil }
-
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
+    override func immediateSize(_ proposal: ProposedSize) -> Size2D {
         size ?? Size2D(width: proposal.width ?? 10, height: proposal.height ?? 10)
     }
 
-    override func emit(_ emitter: Emitter) {
+    override func paint(_ emitter: Emitter) {
         var canvas = PrimitiveEmitter(bounds: frame)
         draw(frame, &canvas)
         // Local `transformed` scopes become global GPU spaces (parents first, so ids stay ordered).
@@ -511,58 +616,54 @@ final class CanvasNode: LayoutNode {
 
 // MARK: - Modifier nodes
 
-final class PaddingNode: LayoutNode {
+final class PaddingNode: WrapperNode {
     let insets: EdgeInsets
-    let child: LayoutNode
 
     init(id: UInt64, insets: EdgeInsets, child: LayoutNode) {
         self.insets = insets
-        self.child = child
-        super.init(id: id)
+        super.init(id: id, child: child)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { child.isFlexible(axis) }
 
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
-        let size = child.measure(proposal.inset(by: insets))
+    override func sizeThatFits(_ proposal: ProposedSize) async -> Size2D {
+        let size = await child.measure(proposal.inset(by: insets))
         return Size2D(width: size.width + insets.horizontalTotal, height: size.height + insets.verticalTotal)
     }
 
-    override func place(in rect: Rect2D) {
-        frame = rect
-        child.place(in: rect.inset(by: insets))
+    override func placeChildren(in rect: Rect2D) async {
+        await child.place(in: rect.inset(by: insets))
     }
 
-    override func emit(_ emitter: Emitter) { child.emit(emitter) }
 }
 
+@usableFromInline
 struct FrameSpec: Sendable {
-    var width: Float?
-    var height: Float?
-    var minWidth: Float?
-    var maxWidth: Float?
-    var minHeight: Float?
-    var maxHeight: Float?
-    var alignment: Alignment
+    @usableFromInline var width, height, minWidth, maxWidth, minHeight, maxHeight: Float?
+    @usableFromInline var alignment: Alignment
+
+    @inlinable
+    init(width: Float?, height: Float?, minWidth: Float?, maxWidth: Float?, minHeight: Float?, maxHeight: Float?,
+         alignment: Alignment) {
+        self.width = width
+        self.height = height
+        self.minWidth = minWidth
+        self.maxWidth = maxWidth
+        self.minHeight = minHeight
+        self.maxHeight = maxHeight
+        self.alignment = alignment
+    }
 }
 
 /// SwiftUI `frame` semantics: fixed dimensions win; otherwise min/max clamp the child against the proposal.
-final class FrameNode: LayoutNode {
+final class FrameNode: WrapperNode {
     let spec: FrameSpec
-    let child: LayoutNode
 
     init(id: UInt64, spec: FrameSpec, child: LayoutNode) {
         self.spec = spec
-        self.child = child
-        super.init(id: id)
-    }
-
-    override func computeFlexible(_ axis: Axis) -> Bool {
-        let fixed = axis == .horizontal ? spec.width : spec.height
-        let maximum = axis == .horizontal ? spec.maxWidth : spec.maxHeight
-        if fixed != nil { return false }
-        if maximum != nil { return true }
-        return child.isFlexible(axis)
+        var flexible: FlexibleAxes = []
+        if spec.width == nil, spec.maxWidth != nil || child.flexible.contains(.horizontal) { flexible.insert(.horizontal) }
+        if spec.height == nil, spec.maxHeight != nil || child.flexible.contains(.vertical) { flexible.insert(.vertical) }
+        super.init(id: id, flexible: flexible, child: child)
     }
 
     private static func clamp(_ value: Float, _ lower: Float?, _ upper: Float?) -> Float {
@@ -587,57 +688,56 @@ final class FrameNode: LayoutNode {
         return result
     }
 
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
-        let size = child.measure(childProposal(proposal))
+    override func sizeThatFits(_ proposal: ProposedSize) async -> Size2D {
+        let size = await child.measure(childProposal(proposal))
         return Size2D(
             width: Self.resolve(fixed: spec.width, minimum: spec.minWidth, maximum: spec.maxWidth, proposed: proposal.width, child: size.width),
             height: Self.resolve(fixed: spec.height, minimum: spec.minHeight, maximum: spec.maxHeight, proposed: proposal.height, child: size.height)
         )
     }
 
-    override func place(in rect: Rect2D) {
-        frame = rect
-        let size = child.measure(childProposal(ProposedSize(rect.size)))
-        child.place(in: spec.alignment.place(size, in: rect))
+    override func placeChildren(in rect: Rect2D) async {
+        let size = await child.measure(childProposal(ProposedSize(rect.size)))
+        await child.place(in: spec.alignment.place(size, in: rect))
     }
 
-    override func emit(_ emitter: Emitter) { child.emit(emitter) }
 }
 
-/// `background` / `overlay`: sized by `main`; decorations are proposed `main`'s size and centred on it.
-final class DecorationNode: LayoutNode {
+/// `background` / `overlay`: sized by `main`; the decoration is proposed `main`'s size and centred on it.
+final class DecorationNode: ContainerNode {
     let main: LayoutNode
-    let behind: [LayoutNode]
-    let front: [LayoutNode]
+    let decoration: LayoutNode?
+    let inFront: Bool
 
-    init(id: UInt64, main: LayoutNode, behind: [LayoutNode], front: [LayoutNode]) {
+    init(id: UInt64, main: LayoutNode, decoration: LayoutNode?, inFront: Bool) {
         self.main = main
-        self.behind = behind
-        self.front = front
-        super.init(id: id)
+        self.decoration = decoration
+        self.inFront = inFront
+        super.init(id: id, flexible: main.flexible, height: max(main.height, decoration?.height ?? 0) + 1)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { main.isFlexible(axis) }
-
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D { main.measure(proposal) }
-
-    override func place(in rect: Rect2D) {
-        frame = rect
-        main.place(in: rect)
-        let proposal = ProposedSize(rect.size)
-        for decoration in behind { decoration.place(in: Alignment.center.place(decoration.measure(proposal), in: rect)) }
-        for decoration in front { decoration.place(in: Alignment.center.place(decoration.measure(proposal), in: rect)) }
+    override func appendChildren(to list: inout [LayoutNode]) {
+        list.append(main)
+        if let decoration { list.append(decoration) }
     }
 
-    override func emit(_ emitter: Emitter) {
-        for decoration in behind { decoration.emit(emitter) }
-        main.emit(emitter)
-        for decoration in front { decoration.emit(emitter) }
+    override func sizeThatFits(_ proposal: ProposedSize) async -> Size2D { await main.measure(proposal) }
+
+    override func placeChildren(in rect: Rect2D) async {
+        await main.place(in: rect)
+        guard let decoration else { return }
+        await decoration.place(in: Alignment.center.place(await decoration.measure(ProposedSize(rect.size)), in: rect))
+    }
+
+    override func emitChildren(_ emitter: Emitter) async {
+        if !inFront, let decoration { await decoration.emit(emitter) }
+        await main.emit(emitter)
+        if inFront, let decoration { await decoration.emit(emitter) }
     }
 }
 
 /// Pass-through layout that changes inherited emit state (clip / opacity / zIndex).
-final class EffectNode: LayoutNode {
+final class EffectNode: WrapperNode {
     enum Effect {
         case inert
         case clip
@@ -646,44 +746,35 @@ final class EffectNode: LayoutNode {
     }
 
     let effect: Effect
-    let child: LayoutNode
 
     init(id: UInt64, effect: Effect, child: LayoutNode) {
         self.effect = effect
-        self.child = child
-        super.init(id: id)
+        super.init(id: id, child: child)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { child.isFlexible(axis) }
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D { child.measure(proposal) }
 
-    override func place(in rect: Rect2D) {
-        frame = rect
-        child.place(in: rect)
-    }
-
-    override func emit(_ emitter: Emitter) {
+    override func emitChildren(_ emitter: Emitter) async {
         switch effect {
         case .inert:
             let saved = emitter.inert
             emitter.inert = true
-            child.emit(emitter)
+            await child.emit(emitter)
             emitter.inert = saved
         case .clip:
             let saved = emitter.clip
             emitter.clip = saved.intersected(with: frame)
-            child.emit(emitter)
+            await child.emit(emitter)
             emitter.clip = saved
         case .opacity(let value):
             let saved = emitter.opacity
             emitter.opacity = saved * value
-            child.emit(emitter)
+            await child.emit(emitter)
             emitter.opacity = saved
         case .zIndex(let value):
             let saved = emitter.zIndex
             emitter.zIndex = saved &+ value
             if value != 0 { emitter.needsZSort = true }
-            child.emit(emitter)
+            await child.emit(emitter)
             emitter.zIndex = saved
         }
     }
@@ -691,31 +782,22 @@ final class EffectNode: LayoutNode {
 
 /// `.chamfer(...)`: re-shapes the view's own rounded-rect decorations (those exactly covering its frame)
 /// into `.chamferRect`; emits a border-only chamfer outline when there is nothing to re-shape.
-final class ChamferNode: LayoutNode {
+final class ChamferNode: WrapperNode {
     let cut: Float
     let border: ColorRGBA
     let borderWidth: Float
-    let child: LayoutNode
 
     init(id: UInt64, cut: Float, border: ColorRGBA, borderWidth: Float, child: LayoutNode) {
         self.cut = cut
         self.border = border
         self.borderWidth = borderWidth
-        self.child = child
-        super.init(id: id)
+        super.init(id: id, child: child)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { child.isFlexible(axis) }
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D { child.measure(proposal) }
 
-    override func place(in rect: Rect2D) {
-        frame = rect
-        child.place(in: rect)
-    }
-
-    override func emit(_ emitter: Emitter) {
+    override func emitChildren(_ emitter: Emitter) async {
         let start = emitter.primitives.count
-        child.emit(emitter)
+        await child.emit(emitter)
         var reshaped = false
         for index in start..<emitter.primitives.count
         where emitter.primitives[index].kind == .roundedRect && emitter.primitives[index].frame == frame {
@@ -745,26 +827,17 @@ final class ChamferNode: LayoutNode {
 }
 
 /// Registers a `HitRegion` (frame + inherited clip/zIndex + paint order) and its tap/hover closures.
-final class InteractionNode: LayoutNode {
+final class InteractionNode: WrapperNode {
     var handlers: InteractionHandlers
-    let child: LayoutNode
 
     init(id: UInt64, handlers: InteractionHandlers, child: LayoutNode) {
         self.handlers = handlers
-        self.child = child
-        super.init(id: id)
+        super.init(id: id, child: child)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { child.isFlexible(axis) }
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D { child.measure(proposal) }
 
-    override func place(in rect: Rect2D) {
-        frame = rect
-        child.place(in: rect)
-    }
-
-    override func emit(_ emitter: Emitter) {
+    override func emitChildren(_ emitter: Emitter) async {
         emitter.addHitRegion(nodeID: id, frame: frame, handlers: handlers)
-        child.emit(emitter)
+        await child.emit(emitter)
     }
 }

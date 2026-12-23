@@ -81,7 +81,7 @@ struct DemoRoot: SwiftalView {
 
 struct SwiftalHUDView: SwiftalView {
     let model: DemoModel
-    var openParticles: (@Sendable () -> Void)? = nil
+    var openParticles: (@MainActor @Sendable () -> Void)? = nil
 
     var body: some SwiftalView {
         let isOverdrive = model.overdrive.value
@@ -265,70 +265,49 @@ func savePNG(_ image: CGImage, to path: String) throws {
     }
 }
 
-if CommandLine.arguments.count == 3, ["--glass-profiles", "--glass-profiles-dark"].contains(CommandLine.arguments[1]) {
-    try GlassDemo.profiles(to: CommandLine.arguments[2], appearance: CommandLine.arguments[1].hasSuffix("-dark") ? .dark : .light)
-    exit(0)
-}
-
-if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--glass-frames" {
-    try GlassDemo.snapshots(to: CommandLine.arguments[2])
-    exit(0)
-}
-
-if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--particle-frames" {
-    try ParticleDemo.exportFrames(to: CommandLine.arguments[2], root: DemoRoot(model: DemoModel()))
-    exit(0)
-}
-
-if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--text-snapshot" {
-    let result = try SwiftalSnapshot.render(root: TextDemo(), viewport: Size2D(width: 820, height: 540), scale: 1)
-    try savePNG(result.image, to: CommandLine.arguments[2])
-    exit(0)
-}
-
-if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--render-preview" {
-    let model = DemoModel()
-    let viewport = Size2D(width: 820, height: 540)
-    let result = try SwiftalSnapshot.render(
-        root: SwiftalHUDView(model: model),
-        viewport: viewport,
-        scale: 2,
-        clearColor: .ground,
-        streams: [model.cpuStream, model.gpuStream, model.aneStream]
-    )
-    try savePNG(result.image, to: CommandLine.arguments[2])
-    print("Rendered Swiftal GPU Preview: \(result.image.width)x\(result.image.height) px")
-    print(String(format: "Layout: %.2f ms | Primitives: %d | TextRuns: %d | Glyphs: %d | DrawCalls: %d | CPU Encode: %.3f ms | GPU: %.3f ms",
-                 result.scene.layoutDurationUs / 1000.0,
-                 result.scene.primitives.count,
-                 result.scene.textRuns.count,
-                 result.metrics.glyphCount,
-                 result.metrics.drawCallCount,
-                 result.metrics.cpuEncodeMS,
-                 result.metrics.gpuMS))
-    exit(0)
-}
-
-if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--topview-3d-video" {
-    let directory = CommandLine.arguments[2]
-    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
-    try renderTopViewVideo(to: directory)
-    exit(0)
-}
-
-if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--3d-snapshot" {
-    let directory = CommandLine.arguments[2]
-    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
-    try render3DSnapshots(to: directory)
-    exit(0)
-}
-
-if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--3d-video" {
-    let directory = CommandLine.arguments[2]
-    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
-    try render3DVideoFrames(to: directory)
-    exit(0)
-}
+/// `SwiftalDemo <option> <path>` writes files and exits.
+private let exports: [String: @MainActor (String) async throws -> Void] = [
+    "--glass-profiles": { try GlassDemo.profiles(to: $0, appearance: .light) },
+    "--glass-profiles-dark": { try GlassDemo.profiles(to: $0, appearance: .dark) },
+    "--glass-frames": { try GlassDemo.snapshots(to: $0) },
+    "--particle-frames": { try await ParticleDemo.exportFrames(to: $0, root: DemoRoot(model: DemoModel())) },
+    "--text-snapshot": { path in
+        let result = try await SwiftalSnapshot.render(root: TextDemo(), viewport: Size2D(width: 820, height: 540), scale: 1)
+        try savePNG(result.image, to: path)
+    },
+    "--render-preview": { path in
+        let model = DemoModel()
+        let result = try await SwiftalSnapshot.render(
+            root: SwiftalHUDView(model: model),
+            viewport: Size2D(width: 820, height: 540),
+            scale: 2,
+            clearColor: .ground,
+            streams: [model.cpuStream, model.gpuStream, model.aneStream]
+        )
+        try savePNG(result.image, to: path)
+        print("Rendered Swiftal GPU Preview: \(result.image.width)x\(result.image.height) px")
+        print(String(format: "Layout: %.2f ms | Primitives: %d | TextRuns: %d | Glyphs: %d | DrawCalls: %d | CPU Encode: %.3f ms | GPU: %.3f ms",
+                     result.scene.layoutDurationUs / 1000.0,
+                     result.scene.primitives.count,
+                     result.scene.textRuns.count,
+                     result.metrics.glyphCount,
+                     result.metrics.drawCallCount,
+                     result.metrics.cpuEncodeMS,
+                     result.metrics.gpuMS))
+    },
+    "--topview-3d-video": { directory in
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        try await renderTopViewVideo(to: directory)
+    },
+    "--3d-snapshot": { directory in
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        try await render3DSnapshots(to: directory)
+    },
+    "--3d-video": { directory in
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        try await render3DVideoFrames(to: directory)
+    }
+]
 
 /// Launch with --panel to exercise a fixed header and a scrollable keyboard/AX list.
 private struct PanelDemo: SwiftalView {
@@ -455,7 +434,22 @@ final class DemoAppDelegate: NSObject, NSApplicationDelegate {
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     let delegate = DemoAppDelegate()
-    app.delegate = delegate
-    app.setActivationPolicy(.regular)
+    let arguments = CommandLine.arguments
+    if arguments.count == 3, let export = exports[arguments[1]] {
+        // `app.run()` serves the main actor. A top-level `await` would occupy the main actor instead, and the
+        // engines of the windows could not publish.
+        Task {
+            do {
+                try await export(arguments[2])
+                exit(0)
+            } catch {
+                fputs("SwiftalDemo error: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    } else {
+        app.delegate = delegate
+        app.setActivationPolicy(.regular)
+    }
     app.run()
 }

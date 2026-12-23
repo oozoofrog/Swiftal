@@ -24,11 +24,11 @@ public struct Slider: SwiftalView {
     public let fillColor: ColorRGBA
     public let thumbColor: ColorRGBA
     public let label: String
-    public let onChange: @Sendable (Double) -> Void
+    public let onChange: @MainActor @Sendable (Double) -> Void
 
     public init(value: Double, in range: ClosedRange<Double> = 0...1, step: Double = 0,
                 trackColor: ColorRGBA = .track, fillColor: ColorRGBA = .cyan, thumbColor: ColorRGBA = .white,
-                label: String = "", onChange: @escaping @Sendable (Double) -> Void) {
+                label: String = "", onChange: @escaping @MainActor @Sendable (Double) -> Void) {
         self.value = value
         self.range = range
         self.step = step
@@ -78,7 +78,7 @@ public struct Slider: SwiftalView {
                 let next = Slider.resolve(range.lowerBound + f * span, range: range, step: step)
                 onChange(next)
             }
-            let adjust: @Sendable (Int) -> Void = { delta in
+            let adjust: @MainActor @Sendable (Int) -> Void = { delta in
                 onChange(Slider.resolve(value + Double(delta) * increment, range: range, step: step))
             }
             handlers.adjust = adjust
@@ -98,10 +98,10 @@ public struct Toggle: SwiftalView {
     public let label: String
     public let style: ToggleStyle
     public let accentColor: ColorRGBA
-    public let onChange: @Sendable (Bool) -> Void
+    public let onChange: @MainActor @Sendable (Bool) -> Void
 
     public init(isOn: Bool, label: String = "", style: ToggleStyle = .switch, accentColor: ColorRGBA = .cyan,
-                onChange: @escaping @Sendable (Bool) -> Void) {
+                onChange: @escaping @MainActor @Sendable (Bool) -> Void) {
         self.isOn = isOn
         self.label = label
         self.style = style
@@ -151,10 +151,10 @@ public struct SegmentedControl: SwiftalView {
     public let accentColor: ColorRGBA
     public let surfaceColor: ColorRGBA
     public let textColor: ColorRGBA
-    public let onSelect: @Sendable (Int) -> Void
+    public let onSelect: @MainActor @Sendable (Int) -> Void
 
     public init(options: [String], selectedIndex: Int, accentColor: ColorRGBA = .cyan, surfaceColor: ColorRGBA = .surface,
-                textColor: ColorRGBA = .text, onSelect: @escaping @Sendable (Int) -> Void) {
+                textColor: ColorRGBA = .text, onSelect: @escaping @MainActor @Sendable (Int) -> Void) {
         self.options = options
         self.selectedIndex = selectedIndex
         self.accentColor = accentColor
@@ -193,11 +193,11 @@ public struct PickerButton: SwiftalView {
     public let textColor: ColorRGBA
     public let surfaceColor: ColorRGBA
     public let borderColor: ColorRGBA
-    public let onSelect: @Sendable (Int) -> Void
+    public let onSelect: @MainActor @Sendable (Int) -> Void
 
     public init(title: String, options: [String], selectedIndex: Int, textColor: ColorRGBA = .text,
                 surfaceColor: ColorRGBA = .surface, borderColor: ColorRGBA = .track,
-                onSelect: @escaping @Sendable (Int) -> Void) {
+                onSelect: @escaping @MainActor @Sendable (Int) -> Void) {
         self.title = title
         self.options = options
         self.selectedIndex = selectedIndex

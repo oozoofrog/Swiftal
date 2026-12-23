@@ -42,21 +42,21 @@ private struct Item: Identifiable, Sendable {
 
 @Suite("ViewBuilder & structural views")
 struct ViewBuilderTests {
-    @Test func ifElseAndOptional() {
-        #expect(render(Conditional(flag: true, detail: nil)).textRuns.map(\.text) == ["yes"])
-        #expect(render(Conditional(flag: false, detail: "info")).textRuns.map(\.text) == ["no", "info"])
+    @Test func ifElseAndOptional() async {
+        #expect(await render(Conditional(flag: true, detail: nil)).textRuns.map(\.text) == ["yes"])
+        #expect(await render(Conditional(flag: false, detail: "info")).textRuns.map(\.text) == ["no", "info"])
     }
 
-    @Test func switchUsesNestedEither() {
-        #expect(render(Switching(mode: .a)).textRuns.map(\.text) == ["A"])
-        #expect(render(Switching(mode: .b)).textRuns.map(\.text) == ["B"])
-        let scene = render(Switching(mode: .c))
+    @Test func switchUsesNestedEither() async {
+        #expect(await render(Switching(mode: .a)).textRuns.map(\.text) == ["A"])
+        #expect(await render(Switching(mode: .b)).textRuns.map(\.text) == ["B"])
+        let scene = await render(Switching(mode: .c))
         #expect(scene.textRuns.isEmpty)
         #expect(scene.primitives.map(\.kind) == [.roundedRect])
     }
 
-    @Test func forLoopUsesBuildArray() {
-        let scene = render(VStack {
+    @Test func forLoopUsesBuildArray() async {
+        let scene = await render(VStack {
             for index in 0..<4 {
                 Text("row\(index)")
             }
@@ -72,8 +72,8 @@ struct ViewBuilderTests {
         #expect(type(of: ViewBuilder.buildBlock()) == EmptyView.self)
     }
 
-    @Test func moreThanTenChildren() {
-        let scene = render(VStack(spacing: 0) {
+    @Test func moreThanTenChildren() async {
+        let scene = await render(VStack(spacing: 0) {
             Text("0"); Text("1"); Text("2"); Text("3"); Text("4"); Text("5")
             Text("6"); Text("7"); Text("8"); Text("9"); Text("10"); Text("11")
         })
@@ -81,8 +81,8 @@ struct ViewBuilderTests {
         #expect(scene.textRuns.last?.frame.y == 176) // 11 rows × 16 pt
     }
 
-    @Test func emptyViewTakesNoSlotOrSpacing() {
-        let scene = render(VStack(spacing: 10) {
+    @Test func emptyViewTakesNoSlotOrSpacing() async {
+        let scene = await render(VStack(spacing: 10) {
             block(10, 10)
             EmptyView()
             block(10, 10)
@@ -90,9 +90,9 @@ struct ViewBuilderTests {
         #expect(scene.primitives.map(\.frame) == [rect(0, 0, 10, 10), rect(0, 20, 10, 10)])
     }
 
-    @Test func forEachVariants() {
+    @Test func forEachVariants() async {
         let items = [Item(id: "x"), Item(id: "y")]
-        let scene = render(VStack {
+        let scene = await render(VStack {
             ForEach(items) { item in Text(item.id) }
             ForEach(["p", "q"], id: \.self) { value in Text(value) }
             ForEach(0..<3) { index in Text("\(index)") }
@@ -101,39 +101,39 @@ struct ViewBuilderTests {
         #expect(Set(scene.textRuns.map(\.nodeID)).count == 7)
     }
 
-    @Test func forEachIdentityFollowsDataNotPosition() {
-        func scene(_ ids: [String]) -> RenderScene {
-            render(VStack { ForEach(ids.map(Item.init(id:))) { Text($0.id) } })
+    @Test func forEachIdentityFollowsDataNotPosition() async {
+        func scene(_ ids: [String]) async -> RenderScene {
+            await render(VStack { ForEach(ids.map(Item.init(id:))) { Text($0.id) } })
         }
-        let first = scene(["a", "b"])
-        let again = scene(["a", "b"])
-        let swapped = scene(["b", "a"])
+        let first = await scene(["a", "b"])
+        let again = await scene(["a", "b"])
+        let swapped = await scene(["b", "a"])
         #expect(first.textRuns.map(\.nodeID) == again.textRuns.map(\.nodeID))
         let idOfB = first.textRuns.first { $0.text == "b" }?.nodeID
         #expect(swapped.textRuns.first { $0.text == "b" }?.nodeID == idOfB)
         #expect(swapped.textRuns.first?.frame.y == 0)
     }
 
-    @Test func explicitIDChangesNodeID() {
-        let plain = render(Text("t")).textRuns[0].nodeID
-        let one = render(Text("t").id(1)).textRuns[0].nodeID
-        let oneAgain = render(Text("t").id(1)).textRuns[0].nodeID
-        let two = render(Text("t").id("two")).textRuns[0].nodeID
+    @Test func explicitIDChangesNodeID() async {
+        let plain = await render(Text("t")).textRuns[0].nodeID
+        let one = await render(Text("t").id(1)).textRuns[0].nodeID
+        let oneAgain = await render(Text("t").id(1)).textRuns[0].nodeID
+        let two = await render(Text("t").id("two")).textRuns[0].nodeID
         #expect(one == oneAgain)
         #expect(Set([plain, one, two]).count == 3)
     }
 
-    @Test func anySwiftalViewErasesHeterogeneousViews() {
+    @Test func anySwiftalViewErasesHeterogeneousViews() async {
         let views: [AnySwiftalView] = [AnySwiftalView(Text("a")), AnySwiftalView(block(5, 5)), AnySwiftalView(AnySwiftalView(Text("b")))]
-        let scene = render(HStack {
+        let scene = await render(HStack {
             ForEach(views.indices, id: \.self) { views[$0] }
         })
         #expect(scene.textRuns.map(\.text) == ["a", "b"])
         #expect(scene.primitives.count == 1)
     }
 
-    @Test func nestedStacks() {
-        let scene = render(VStack(alignment: .leading, spacing: 4) {
+    @Test func nestedStacks() async {
+        let scene = await render(VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 2) {
                 block(10, 10)
                 block(20, 20)

@@ -12,9 +12,7 @@ struct NotesView: SwiftalView {
     let state: Signal<BrowserState>
 
     private func action(_ label: String, _ run: @escaping @MainActor @Sendable () throws -> Void) -> some SwiftalView {
-        let press: @Sendable () -> Void = {
-            Task { @MainActor in library.perform { try run() } }
-        }
+        let press: @MainActor @Sendable () -> Void = { library.perform { try run() } }
         return AnySwiftalView(Button(action: press) {
             Text(label, lineLimit: 1).font(FontSpec(size: 13, weight: .medium))
                 .padding(horizontal: 8, vertical: 6).background(sidebar, cornerRadius: 6)
@@ -22,7 +20,7 @@ struct NotesView: SwiftalView {
     }
 
     private func folderRow(_ name: String, count: Int, selected: Bool, open: @escaping @MainActor @Sendable () throws -> Void) -> some SwiftalView {
-        let press: @Sendable () -> Void = { Task { @MainActor in library.perform { try open() } } }
+        let press: @MainActor @Sendable () -> Void = { library.perform { try open() } }
         return HStack(spacing: 6) {
             Text(name, lineLimit: 1)
             Spacer()
@@ -56,7 +54,7 @@ struct NotesView: SwiftalView {
     }
 
     private func noteRow(_ note: Note, selected: Bool) -> some SwiftalView {
-        let press: @Sendable () -> Void = { Task { @MainActor in library.perform { try library.select(note.id) } } }
+        let press: @MainActor @Sendable () -> Void = { library.perform { try library.select(note.id) } }
         return VStack(alignment: .leading, spacing: 5) {
             Text((note.pinned ? "◆ " : "") + note.title, lineLimit: 1).font(FontSpec(size: 15, weight: .semibold))
             Text(note.modified.formatted(date: .numeric, time: .omitted) + "  " + note.preview, lineLimit: 1)
@@ -78,7 +76,7 @@ struct NotesView: SwiftalView {
             TextField(id: "search", text: current.query, placeholder: "제목 및 본문 검색",
                       textColor: ink, placeholderColor: secondary, backgroundColor: sidebar, borderColor: separator,
                       onChange: { query in state.update { $0.query = query } },
-                      onCommit: { _ in Task { @MainActor in library.perform { try library.select(state.peek().results.first?.id) } } })
+                      onCommit: { _ in library.perform { try library.select(state.peek().results.first?.id) } })
             ScrollView(.vertical, id: "results") {
                 if results.isEmpty { Text("메모 없음").foregroundColor(secondary).padding(12) }
                 ForEach(results) { note in noteRow(note, selected: note.id == current.selection) }
@@ -128,9 +126,7 @@ struct NotesView: SwiftalView {
                         PickerButton(title: "폴더 이동", options: current.book.folders,
                                      selectedIndex: current.book.folders.firstIndex(of: note.folder) ?? 0,
                                      textColor: ink, surfaceColor: sidebar, borderColor: separator) { index in
-                            Task { @MainActor in
-                                library.perform { try library.editSelection { $0.folder = current.book.folders[index] } }
-                            }
+                            library.perform { try library.editSelection { $0.folder = current.book.folders[index] } }
                         }.frame(maxWidth: 170)
                     }
                     Spacer()

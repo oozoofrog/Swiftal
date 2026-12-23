@@ -37,7 +37,7 @@ struct AnchoredGlyphTests {
             return try MetalBackgroundRenderer(context: SwiftalMetalContext(device: device))
         }
 
-        private func scene(_ ink: ReliefInk) -> RenderScene {
+        private func scene(_ ink: ReliefInk) async -> RenderScene {
             let view = Viewport3D(id: "stage", depthBuffer: .enabled) {
                 Scene3D(id: "plate") { _ in
                     var mesh = Mesh3D.box(center: [96, 80, 0], size: [176, 144, 4],
@@ -47,16 +47,16 @@ struct AnchoredGlyphTests {
                     return mesh
                 }
             }
-            return SwiftalEngine(root: view, viewport: .init(width: 192, height: 160),
-                                 scale: 1, clearColor: .clear).buildSceneSync()
+            return await SwiftalEngine(root: view, viewport: .init(width: 192, height: 160),
+                                       scale: 1, clearColor: .clear).buildScene()
         }
 
         // Read every BGRA pixel, including transparent holes, without row padding.
         private func pixels(_ renderer: MetalBackgroundRenderer, _ ink: ReliefInk, at time: Double,
-                            reduced: Bool = false) throws -> [UInt32] {
+                            reduced: Bool = false) async throws -> [UInt32] {
             var fx = CRTScreenEffect.off
             fx.reduceMotion = reduced
-            let image = try renderer.renderOffscreen(scene: scene(ink), screenEffect: fx, animationClock: time)
+            let image = try await renderer.renderOffscreen(scene: scene(ink), screenEffect: fx, animationClock: time)
             let data = try #require(image.dataProvider?.data)
             let bytes = try #require(CFDataGetBytePtr(data))
             return withExtendedLifetime(data) {
@@ -67,17 +67,17 @@ struct AnchoredGlyphTests {
             }
         }
 
-        @Test func thinSurfacePreservesOpaqueMarksAndUsesPremultipliedGaps() throws {
+        @Test func thinSurfacePreservesOpaqueMarksAndUsesPremultipliedGaps() async throws {
             let renderer = try renderer()
             var ink = ReliefInk.anchoredGlyphs(center: center, unit: 3, animated: false)
-            let base = try pixels(renderer, ink, at: 0)
+            let base = try await pixels(renderer, ink, at: 0)
             ink.glyphSurfaceOpacity = .nan
-            #expect(try pixels(renderer, ink, at: 0) == base)
+            #expect(try await pixels(renderer, ink, at: 0) == base)
             ink.glyphSurfaceOpacity = 0
-            #expect(try pixels(renderer, ink, at: 0) == base)
+            #expect(try await pixels(renderer, ink, at: 0) == base)
             ink.glyphSurfaceOpacity = 0.4
-            let lit = try pixels(renderer, ink, at: 0)
-            #expect(try pixels(renderer, ink, at: 5, reduced: true) == lit)
+            let lit = try await pixels(renderer, ink, at: 0)
+            #expect(try await pixels(renderer, ink, at: 5, reduced: true) == lit)
             let changes = zip(base, lit).filter { $0 != $1 }
             #expect(!changes.isEmpty && lit.first == 0)
             #expect(changes.allSatisfy { old, pixel in
@@ -86,30 +86,30 @@ struct AnchoredGlyphTests {
             })
         }
 
-        @Test func tremorMovesOnlySomeStrokesAndRespectsReducedMotion() throws {
+        @Test func tremorMovesOnlySomeStrokesAndRespectsReducedMotion() async throws {
             let renderer = try renderer()
             var ink = ReliefInk.anchoredGlyphs(center: center, unit: 7)
             ink.glyphMotion = .tremor(activity: 0.14, intensity: 0.76)
-            let a = try pixels(renderer, ink, at: 0)
-            let b = try pixels(renderer, ink, at: 0.24)
+            let a = try await pixels(renderer, ink, at: 0)
+            let b = try await pixels(renderer, ink, at: 0.24)
             let changed = zip(a,b).filter { $0 != $1 }.count
             #expect(changed > 0 && changed < a.filter { $0 != 0 }.count / 4)
             #expect(b.allSatisfy { $0 == 0 || $0 == 0xff305880 })
-            #expect(try pixels(renderer, ink, at: 256).elementsEqual(a))
-            let limited = try pixels(renderer, ink, at: 4, reduced: true)
+            #expect(try await pixels(renderer, ink, at: 256).elementsEqual(a))
+            let limited = try await pixels(renderer, ink, at: 4, reduced: true)
             ink.animated = false
-            #expect(try pixels(renderer, ink, at: 3).elementsEqual(limited))
+            #expect(try await pixels(renderer, ink, at: 3).elementsEqual(limited))
             ink.animated = true
             ink.glyphMotion = .tremor(activity: 1, intensity: .infinity)
-            #expect(try pixels(renderer, ink, at: 2).elementsEqual(limited))
+            #expect(try await pixels(renderer, ink, at: 2).elementsEqual(limited))
         }
 
         @Test(arguments: [Float(7), Float(2)])
-        func glintsChangeOnlyAMinorityOfFixedStrokes(unit: Float) throws {
+        func glintsChangeOnlyAMinorityOfFixedStrokes(unit: Float) async throws {
             let renderer = try renderer()
             var ink = ReliefInk.anchoredGlyphs(center: center, unit: unit)
             ink.animated = false
-            let base = try pixels(renderer, ink, at: 0)
+            let base = try await pixels(renderer, ink, at: 0)
             let painted = base.filter { $0 != 0 }.count
             try #require(painted > 100 && painted < base.count / 2)
             #expect(base.allSatisfy { $0 == 0 || $0 == 0xff305880 })
@@ -117,7 +117,7 @@ struct AnchoredGlyphTests {
             ink.animated = true
             var highlights = [Set<Int>]()
             for time in [0.0, 0.375, 1.75, 4.5, 255.875] {
-                let frame = try pixels(renderer, ink, at: time)
+                let frame = try await pixels(renderer, ink, at: time)
                 #expect(frame.indices.allSatisfy { frame[$0] >> 24 == base[$0] >> 24 })
                 let changed = Set(frame.indices.filter { frame[$0] != base[$0] })
                 #expect(changed.allSatisfy { base[$0] != 0 })
@@ -127,24 +127,24 @@ struct AnchoredGlyphTests {
             // Different subsets of cells must light up and return to baseline.
             #expect(highlights.contains { !$0.isEmpty })
             #expect(Set(highlights).count > 2)
-            let first = try pixels(renderer, ink, at: 0.375)
-            let wrapped = try pixels(renderer, ink, at: 256.375)
+            let first = try await pixels(renderer, ink, at: 0.375)
+            let wrapped = try await pixels(renderer, ink, at: 256.375)
             #expect(first.elementsEqual(wrapped))
         }
 
-        @Test func inactiveHighlightsKeepTheBaseColorAndStopFrameDemand() throws {
+        @Test func inactiveHighlightsKeepTheBaseColorAndStopFrameDemand() async throws {
             let renderer = try renderer()
             let active = ReliefInk.anchoredGlyphs(center: center, unit: 7)
             var still = active
             still.animated = false
-            let base = try pixels(renderer, still, at: 0)
-            renderer.submit(scene: scene(active))
+            let base = try await pixels(renderer, still, at: 0)
+            await renderer.submit(scene: scene(active))
             #expect(renderer.isAnimating)
             var reduced = CRTScreenEffect.off
             reduced.reduceMotion = true
             renderer.setScreenEffect(reduced)
             #expect(!renderer.isAnimating)
-            let accessible = try pixels(renderer, active, at: 3.5, reduced: true)
+            let accessible = try await pixels(renderer, active, at: 3.5, reduced: true)
             #expect(accessible.elementsEqual(base))
             renderer.setScreenEffect(.off)
             #expect(renderer.isAnimating)
@@ -155,29 +155,29 @@ struct AnchoredGlyphTests {
                 disabled.append(.anchoredGlyphs(center: center, unit: 7, intensity: value))
             }
             for ink in disabled {
-                renderer.submit(scene: scene(ink))
+                await renderer.submit(scene: scene(ink))
                 #expect(!renderer.isAnimating)
-                let frame = try pixels(renderer, ink, at: 3.5)
+                let frame = try await pixels(renderer, ink, at: 3.5)
                 #expect(frame.elementsEqual(base))
             }
         }
 
-        @Test func patternIsIgnoredOnlyForAnchoredOverlays() throws {
+        @Test func patternIsIgnoredOnlyForAnchoredOverlays() async throws {
             let renderer = try renderer()
             var ink = ReliefInk.anchoredGlyphs(center: center, unit: 7, activity: 1, intensity: 1)
-            let expected = try pixels(renderer, ink, at: 2.25)
+            let expected = try await pixels(renderer, ink, at: 2.25)
             for pattern in ReliefInk.Pattern.allCases {
                 ink.pattern = pattern
-                let frame = try pixels(renderer, ink, at: 2.25)
+                let frame = try await pixels(renderer, ink, at: 2.25)
                 #expect(frame.elementsEqual(expected))
             }
             ink.glyphOverlay = false
             ink.glyphMotion = .anchored(activity: 0, intensity: 0)
-            renderer.submit(scene: scene(ink))
+            await renderer.submit(scene: scene(ink))
             #expect(renderer.isAnimating)
-            let world = try pixels(renderer, ink, at: 2.25)
+            let world = try await pixels(renderer, ink, at: 2.25)
             ink.glyphMotion = .stream
-            let reference = try pixels(renderer, ink, at: 2.25)
+            let reference = try await pixels(renderer, ink, at: 2.25)
             #expect(world.elementsEqual(reference))
         }
     }

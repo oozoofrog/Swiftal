@@ -13,8 +13,8 @@ import AppKit
 ///
 /// Threading: AppKit events are routed to view handlers (`.onTap`, `.onPointer`, `.onDrag`,
 /// `.onRightClick`, `.onScroll`, `.onMagnify`, control callbacks, `TextField` `onChange` / `onCommit`)
-/// synchronously on the main thread. Host callbacks (`onKeyDown`, `onKeyUp`, `onFlagsChanged`, `onEscape`,
-/// `menuPresenter`) also run on the main thread. Layout and Metal encoding stay on background queues.
+/// synchronously on the main actor. Host and engine callbacks (`onKeyDown`, `onKeyUp`, `onFlagsChanged`,
+/// `onEscape`, `menuPresenter`, `engine.onScenePublished`) also run there. Layout and Metal encoding never do.
 @MainActor
 public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     public let metalView: SwiftalMetalView
@@ -99,7 +99,7 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
     public func scrollBy(deltaX: Float = 0, deltaY: Float = 0, forRegion id: String) {
         engine.scrollBy(deltaX: deltaX, deltaY: deltaY, forRegion: id)
     }
-    public var onScrollRegionChange: (@Sendable (String, Point2D) -> Void)? {
+    public var onScrollRegionChange: (@MainActor @Sendable (String, Point2D) -> Void)? {
         get { engine.onScrollRegionChange }
         set { engine.onScrollRegionChange = newValue }
     }
@@ -109,7 +109,7 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
         engine.setTransform(GroupTransform(offset: offset, scale: scale), forGroup: id)
     }
     public func transform(id: String) -> GroupTransform? { engine.transform(forGroup: id) }
-    public var onTransformChange: (@Sendable (String, GroupTransform) -> Void)? {
+    public var onTransformChange: (@MainActor @Sendable (String, GroupTransform) -> Void)? {
         get { engine.onTransformChange }
         set { engine.onTransformChange = newValue }
     }
@@ -165,7 +165,7 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
     public var scrollContentHeight: Float { engine.scrollContentHeight }
     public var scrollViewportHeight: Float { engine.scrollViewportHeight }
     public var scrollOverflow: Float { engine.scrollOverflow }
-    public var onScrollChange: (@Sendable (Float) -> Void)? {
+    public var onScrollChange: (@MainActor @Sendable (Float) -> Void)? {
         get { engine.onScrollChange }
         set { engine.onScrollChange = newValue }
     }
@@ -309,28 +309,18 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
             self.engine.endTextEditing()
         }
         engine.onPresentMenu = { [weak self] request in
-            Self.onMain { self?.presentMenu(request) }
+            self?.presentMenu(request)
         }
         engine.onBeginTextEditing = { [weak self] region in
-            Self.onMain { self?.showEditor(region) }
+            self?.showEditor(region)
         }
         engine.onEndTextEditing = { [weak self] id in
-            Self.onMain { self?.hideEditor(id) }
+            self?.hideEditor(id)
         }
         engine.onGeometryChange = { [weak self] in
-            Self.onMain {
-                self?.repositionEditor()
-                self?.positionRichEditors()
-                self?.updateWindowGlass()
-            }
-        }
-    }
-
-    private nonisolated static func onMain(_ body: @escaping @MainActor @Sendable () -> Void) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { body() }
-        } else {
-            DispatchQueue.main.async { MainActor.assumeIsolated { body() } }
+            self?.repositionEditor()
+            self?.positionRichEditors()
+            self?.updateWindowGlass()
         }
     }
 
@@ -370,8 +360,8 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
     // MARK: Menus
 
     private final class MenuAction: NSObject {
-        let onSelect: @Sendable (Int) -> Void
-        init(_ onSelect: @escaping @Sendable (Int) -> Void) { self.onSelect = onSelect }
+        let onSelect: @MainActor @Sendable (Int) -> Void
+        init(_ onSelect: @escaping @MainActor @Sendable (Int) -> Void) { self.onSelect = onSelect }
     }
 
     private func presentMenu(_ request: MenuRequest) {
@@ -699,20 +689,20 @@ public enum SwiftalSnapshot {
         spatialTransforms: [String: Transform3D] = [:],
         debugDepthViewports: Set<String> = [],
         device: MTLDevice? = MTLCreateSystemDefaultDevice()
-    ) throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
+    ) async throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
         let renderer = try MetalBackgroundRenderer(device: device)
         for stream in streams { renderer.registerStream(stream) }
         for stream in numericStreams { renderer.registerNumericStream(stream) }
         // Registered into the context's shared registry, so live hosts on the same context see them too.
         for (key, image) in textures { try renderer.textures.register(image, for: key) }
-        let engine = SwiftalEngine(
+        let engine = await SwiftalEngine(
             root: root,
             consumer: renderer,
             viewport: viewport,
             scale: scale,
             clearColor: clearColor
         )
-        let scene = engine.buildSceneSync(viewport: viewport, scale: scale, clearColor: clearColor)
+        let scene = await engine.buildScene()
         let image = try renderer.renderOffscreen(scene: scene, streams: streams, numericStreams: numericStreams,
                                                  crtEnvelope: crtEnvelope,
                                                  screenEffect: screenEffect, envelope: envelope, transition: transition,

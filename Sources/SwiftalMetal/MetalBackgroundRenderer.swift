@@ -69,7 +69,7 @@ public struct OffscreenBenchmark: Sendable {
 
 /// Mutable Metal resources are confined to renderQueue. Cross-thread inputs, free
 /// slot indices and completion statistics are protected by separate short locks.
-public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sendable {
+nonisolated public final class MetalBackgroundRenderer: SwiftalSceneConsumer, @unchecked Sendable {
     public let device: MTLDevice
     public let context: SwiftalMetalContext
     private let shaders: SwiftalShaders

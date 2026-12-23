@@ -11,13 +11,13 @@ struct TileRayRenderTests {
     // Use a small odd viewport so every landing can be tested, including
     // clipped right and bottom tiles and the transposed short-axis mapping.
     @Test(arguments: [1, 2])
-    func eachRayHitsExactlyOnePhysicalTile(scale: Int) throws {
+    func eachRayHitsExactlyOnePhysicalTile(scale: Int) async throws {
         let size = scale == 1 ? Size2D(width: 39, height: 23) : Size2D(width: 13, height: 21)
         let raster = Canvas(size: size) { _, out in
             out.roundedRect(.init(width: size.width, height: size.height),
                             fill: .init(hex: 0xff0000), cornerRadius: 0)
         }
-        let base = SwiftalEngine(root: raster, viewport: size, scale: Float(scale), clearColor: .clear).buildSceneSync()
+        let base = await SwiftalEngine(root: raster, viewport: size, scale: Float(scale), clearColor: .clear).buildScene()
         let renderer = try MetalBackgroundRenderer()
         let width = Int(size.width)*scale, height = Int(size.height)*scale
         let columns = (width+3)/4, total = columns*((height+3)/4)

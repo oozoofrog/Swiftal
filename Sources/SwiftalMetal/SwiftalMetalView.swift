@@ -460,13 +460,14 @@ private final class PanelElement: NSAccessibilityElement {
 
     override func accessibilityPerformPress() -> Bool {
         guard node.isEnabled, let press = node.pressAction else { return false }
-        press()
+        // AppKit calls accessibility actions on the main thread.
+        MainActor.assumeIsolated { press() }
         return true
     }
 
     private func adjust(_ delta: Int) -> Bool {
         guard node.isEnabled, let adjust = node.adjustAction else { return false }
-        adjust(delta)
+        MainActor.assumeIsolated { adjust(delta) }
         return true
     }
 

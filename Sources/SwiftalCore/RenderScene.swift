@@ -585,7 +585,13 @@ public struct RenderScene: Equatable, Sendable {
 }
 
 /// Seam implemented by SwiftalMetal (and mock backends in tests) to receive background-built scenes & streams.
+/// The engine calls it on the main actor.
+@MainActor
 public protocol SwiftalSceneConsumer: AnyObject, Sendable {
+    /// The calls between `beginUpdate()` and `endUpdate()` belong to one published scene. They include the calls that
+    /// `SwiftalEngine.onScenePublished` makes, and a consumer can show them together. Every other call stands alone.
+    func beginUpdate()
+    func endUpdate()
     func playScrollTransition(_ transition: ScrollTransition)
     func setScrollOffsetY(_ offset: Float)
     func setFocus(id: String?)
@@ -716,6 +722,8 @@ public struct CRTScreenEffect: Hashable, Sendable {
 }
 
 extension SwiftalSceneConsumer {
+    public func beginUpdate() {}
+    public func endUpdate() {}
     public func registerNumericStream(_ stream: GPUNumericStream) {}
     public func playScrollTransition(_ transition: ScrollTransition) { setScrollOffsetY(transition.to) }
     public func setScrollOffsetY(_ offset: Float) {}
@@ -750,7 +758,7 @@ extension SwiftalSceneConsumer {
 /// Runs `completion` on the main actor once `end` (`GPUMotionClock` time) has passed.
 /// Completions whose end has already passed run in call order.
 package func scheduleSpatialCompletion(_ completion: (@MainActor @Sendable () -> Void)?, end: Double,
-                                       isCurrent: (@Sendable () -> Bool)? = nil) {
+                                       isCurrent: (@MainActor @Sendable () -> Bool)? = nil) {
     guard let completion, end.isFinite else { return }
     // `Duration` traps on overflow, and a finite timeline can end 1e38 seconds away.
     let delay = min(max(0, end - GPUMotionClock.now()), 1e9)

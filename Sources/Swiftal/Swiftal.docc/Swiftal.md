@@ -33,7 +33,7 @@ import Swiftal
 @MainActor
 func installPanel(in controller: UIViewController) throws {
     let count = Signal(0)
-    let increment: @Sendable () -> Void = { count.update { $0 += 1 } }
+    let increment: @MainActor @Sendable () -> Void = { count.update { $0 += 1 } }
     controller.view = try SwiftalHostView {
         VStack {
             Text("Count \(count.value)")
@@ -72,7 +72,7 @@ import Swiftal
 
 @MainActor
 func makeSurface(context: SwiftalMetalContext, key: TextureKey,
-                 receive: @escaping @Sendable ([TouchEvent]) -> Void) throws -> SwiftalHostView {
+                 receive: @escaping @MainActor @Sendable ([TouchEvent]) -> Void) throws -> SwiftalHostView {
     try SwiftalHostView(context: context) {
         Canvas { frame, out in
             out.image(rect: frame, textureKey: key, contentMode: .stretch)
@@ -117,8 +117,8 @@ fit, fill or a cropped UV rectangle, also invert that image mapping.
 `timestamp` is in seconds. A synthetic cancellation retains the last sample time.
 
 Custom hosts can call `SwiftalEngine.handleTouches(_:)` with a batch of changed
-contacts and forward only unclaimed IDs to legacy controls. Serialize calls on
-the input thread. The next batch delivers pending cancellations before new
+contacts and forward only unclaimed IDs to legacy controls. Call it on the
+main actor. The next batch delivers pending cancellations before new
 contacts. Call `cancelTouches()` on teardown to finish all outstanding contacts.
 
 ## Set up a standalone macOS executable
@@ -228,10 +228,8 @@ accepts a Metal device. Use `host.engine` to inspect `latestScene` and
 - Compose `Text`, `Button`, `Slider` and `Toggle` in `HStack`, `VStack` or `ZStack`.
   Apply `.frame`, `.padding` and `.background` in layout order. A `Canvas` fills its
   proposal by default. Its rectangle is already in viewport points, with y increasing downwards.
-- Keep `body` and canvas closures free of AppKit access. They run on the layout queue.
-  Read `signal.value` there to track dependencies. Use `peek()` for an untracked read
-  and `update` for an atomic mutation. Group changes with `host.engine.withBatchedUpdates`.
-  Host input handlers run on the main thread. Direct signal subscriptions run on the writer's thread.
+- Read `signal.value` in `body` to track dependencies. Use `peek()` for an untracked read
+  and `update` for a mutation in place. Group changes with `host.engine.withBatchedUpdates`.
 - For fast samples, keep a `GPURingStream(capacity:minValue:maxValue:)` in the model,
   bind it to `Sparkline(stream:)` and call `push(_:)`. Reading samples into the view
   tree on every tick defeats the stream's layout savings.
@@ -239,6 +237,44 @@ accepts a Metal device. Use `host.engine` to inspect `latestScene` and
   group with `host.setTransform(id:offset:scale:)`. For a `Viewport3D` containing
   `Surface3D` layers, use `setCamera3D(_:forViewport:)` and `setSpatialTransform(_:forLayer:)`.
   Keep IDs stable across rebuilds.
+
+## Concurrency
+
+Swiftal uses no locks and no dispatch queue for layout and state. The compiler checks most of these rules.
+
+| Code | Where it runs |
+| --- | --- |
+| `body`, `ViewBuilder` content and `Canvas` closures | On the engine's layout actor, never on the main thread. Do not use AppKit or UIKit there. |
+| View handlers, signal subscriptions, engine and host callbacks | On the main actor |
+| `SwiftalEngine` and `SwiftalHostView` methods | On the main actor. Input, focus, scroll, camera and hit-test methods return at once. |
+
+- A layout pass works on one snapshot of all signals. A write during a pass causes another pass.
+  Many writes in one main-actor turn cost one pass.
+- Read and write signals on the main actor. In `body` you can only read them. Any other use of
+  `value` or `peek()` stops the process. This includes a task that `body` starts.
+- A synchronous engine method stops the process if another thread calls it. In a Dispatch closure
+  the compiler only warns about such a call.
+- `update` changes a large value without a copy, unless a layout pass runs at that time.
+- `onScenePublished` runs once for each published scene, in publish order.
+- A new scene waits for the main actor. Do not call `NSApplication.run()` or `NSAlert.runModal()` from a
+  `Task` or after a top-level `await`, because Swiftal cannot publish until that call returns.
+
+`host.engine.buildScene()` runs a pass and returns its scene. Use `update` to change a window or a
+layer in the same step as the scene:
+
+```swift
+await host.engine.update(viewport: Size2D(width: 420, height: 480)) {
+    isExpanded.value = true
+} apply: { commit in
+    window.setContentSize(NSSize(width: 420, height: 480))
+    _ = commit()
+}
+```
+
+The first closure changes state. The pass then runs with the new viewport while input continues on the old
+scene. `commit()` publishes the new scene and returns it. If `apply` does not call `commit`, the
+old scene and viewport stay. Overlapping updates run in order.
+`waitUntilIdle()` suspends until all scheduled passes and updates are done.
 
 ## Text input and Markdown
 
@@ -766,7 +802,7 @@ let image = try renderer.renderOffscreen(scene: scene)
 print(image.width, image.height)
 ```
 
-For a DSL root, `SwiftalSnapshot.render(root:viewport:scale:)` returns an image,
+For a DSL root, `await SwiftalSnapshot.render(root:viewport:scale:)` returns an image,
 scene and metrics. For live manual drawing, create `SwiftalMetalView(frame:renderer:)`,
 rebuild the scene using the size and scale from `onViewportChange` and call
 `renderer.submit(scene:)`. Use `renderOffscreen` for synchronous readback outside the live frame loop.

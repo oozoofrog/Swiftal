@@ -2,45 +2,45 @@ import SwiftalCore
 import SwiftalDSL
 import Testing
 
-@Suite("Hit-testing & interaction routing")
+@MainActor @Suite("Hit-testing & interaction routing")
 struct InteractionTests {
-    @Test func laterSiblingWinsByPaintOrder() {
+    @Test func laterSiblingWinsByPaintOrder() async {
         let log = Log<String>()
         let engine = makeEngine(ZStack {
             block(100, 100).onTap { log.append("a") }
             block(100, 100).onTap { log.append("b") }
         })
-        _ = engine.buildSceneSync()
+        _ = await engine.buildScene()
         #expect(engine.handleTap(at: Point2D(x: 50, y: 50)))
         #expect(log.entries == ["b"])
     }
 
-    @Test func zIndexBeatsPaintOrder() {
+    @Test func zIndexBeatsPaintOrder() async {
         let log = Log<String>()
         let engine = makeEngine(ZStack {
             block(100, 100).onTap { log.append("a") }.zIndex(1)
             block(100, 100).onTap { log.append("b") }
         })
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         #expect(scene.hitRegions.map(\.zIndex) == [1, 0])
         #expect(engine.handleTap(at: Point2D(x: 50, y: 50)))
         #expect(log.entries == ["a"])
     }
 
-    @Test func nestedTapTargetIsTopmost() {
+    @Test func nestedTapTargetIsTopmost() async {
         let log = Log<String>()
         let engine = makeEngine(ZStack {
             block(20, 20).onTap { log.append("inner") }
         }
         .frame(width: 100, height: 100)
         .onTap { log.append("card") })
-        _ = engine.buildSceneSync()
+        _ = await engine.buildScene()
         engine.handleTap(at: Point2D(x: 50, y: 50))
         engine.handleTap(at: Point2D(x: 5, y: 5))
         #expect(log.entries == ["inner", "card"])
     }
 
-    @Test func clippedBoundsLimitHits() {
+    @Test func clippedBoundsLimitHits() async {
         let log = Log<String>()
         let engine = makeEngine(
             block(200, 200)
@@ -48,14 +48,14 @@ struct InteractionTests {
                 .frame(width: 50, height: 50, alignment: .topLeading)
                 .clipped()
         )
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         #expect(scene.hitRegions.first?.clipRect == rect(0, 0, 50, 50))
         #expect(engine.handleTap(at: Point2D(x: 100, y: 100)) == false)
         #expect(engine.handleTap(at: Point2D(x: 25, y: 25)))
         #expect(log.entries == ["clipped"])
     }
 
-    @Test func buttonRegistersHitRegionAndLabel() {
+    @Test func buttonRegistersHitRegionAndLabel() async {
         let log = Log<String>()
         let engine = makeEngine(VStack(alignment: .leading, spacing: 0) {
             Button("Go") { log.append("go") }
@@ -63,7 +63,7 @@ struct InteractionTests {
                 Text("Custom").padding(4)
             }
         })
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         // "Go" = 16x16 text + (14, 6) padding → 44x28 label.
         #expect(scene.hitRegions.map(\.frame) == [rect(0, 0, 44, 28), rect(0, 28, 56, 24)])
         #expect(scene.primitives.map(\.kind) == [.roundedRect, .roundedRect])
@@ -74,14 +74,14 @@ struct InteractionTests {
         #expect(log.entries == ["go", "custom"])
     }
 
-    @Test func hoverEnterExitAndMergedRegion() {
+    @Test func hoverEnterExitAndMergedRegion() async {
         let log = Log<String>()
         let engine = makeEngine(
             block(100, 100)
                 .onTap { log.append("tap") }
                 .onHover { log.append("hover:\($0)") }
         )
-        let scene = engine.buildSceneSync()
+        let scene = await engine.buildScene()
         #expect(scene.hitRegions.count == 1)
 
         #expect(engine.handleHover(at: Point2D(x: 50, y: 50)))
@@ -95,27 +95,27 @@ struct InteractionTests {
         #expect(log.entries == ["hover:true", "hover:false", "hover:true", "hover:false", "tap"])
     }
 
-    @Test func hoverRespectsZIndex() {
+    @Test func hoverRespectsZIndex() async {
         let log = Log<String>()
         let engine = makeEngine(ZStack {
             block(100, 100).onHover { log.append("low:\($0)") }
             block(100, 100).onHover { log.append("high:\($0)") }.zIndex(2)
             block(100, 100).onHover { log.append("late:\($0)") }
         })
-        _ = engine.buildSceneSync()
+        _ = await engine.buildScene()
         engine.handleHover(at: Point2D(x: 50, y: 50))
         #expect(log.entries == ["high:true"])
     }
 
-    @Test func tapsFromManyThreadsAreSafe() async {
+    @Test func tapsFromManyTasksAreSafe() async {
         let log = Log<Int>()
         let engine = makeEngine(block(100, 100).onTap { log.append(1) })
-        _ = engine.buildSceneSync()
+        _ = await engine.buildScene()
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<64 {
                 group.addTask {
-                    engine.handleTap(at: Point2D(x: 10, y: 10))
-                    engine.handleHover(at: Point2D(x: 10, y: 10))
+                    await engine.handleTap(at: Point2D(x: 10, y: 10))
+                    await engine.handleHover(at: Point2D(x: 10, y: 10))
                 }
             }
         }

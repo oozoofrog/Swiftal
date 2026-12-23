@@ -17,7 +17,7 @@ struct DepthCrossingRenderTests {
 
     // Both plates have the same pigment and silhouette. Swapping their depths
     // distinguishes a depth-driven reveal from a fixed screen-space sweep.
-    private func scene(leftZ: Float = 9, scale: Float = 1) -> RenderScene {
+    private func scene(leftZ: Float = 9, scale: Float = 1) async -> RenderScene {
         let stage = Viewport3D(id: "stage", depthBuffer: .enabled) {
             Scene3D(id: "plates") { _ in
                 var mesh = Mesh3D()
@@ -33,8 +33,8 @@ struct DepthCrossingRenderTests {
                 return mesh
             }
         }
-        var scene = SwiftalEngine(root: stage, viewport: .init(width: 240, height: 160),
-                                  scale: scale, clearColor: .clear).buildSceneSync()
+        var scene = await SwiftalEngine(root: stage, viewport: .init(width: 240, height: 160),
+                                        scale: scale, clearColor: .clear).buildScene()
         var flow = ParticleAttraction(center: .init(x: 120, y: 80), protectedRadius: 10,
                                       strength: 1, pulseStart: 0)
         flow.foregroundMeshID = "plates"
@@ -72,9 +72,9 @@ struct DepthCrossingRenderTests {
         return count
     }
 
-    @Test func withdrawalClearsTheRearPlateFirst() throws {
+    @Test func withdrawalClearsTheRearPlateFirst() async throws {
         let renderer = try makeRenderer()
-        var stage = scene()
+        var stage = await scene()
         stage.particleAttraction?.playback = .orbit(commit: 11, release: 13)
         let assembled = try pixels(renderer, stage, at: 11, window: crossing)
         #expect(marks(assembled, left: false) > 50)
@@ -83,9 +83,9 @@ struct DepthCrossingRenderTests {
         #expect(marks(withdrawing, left: false) == 0)
     }
 
-    @Test func receivingBurstIgnoresCrossing() throws {
+    @Test func receivingBurstIgnoresCrossing() async throws {
         let renderer = try makeRenderer()
-        var stage = scene()
+        var stage = await scene()
         stage.particleAttraction?.playback = .burst
         stage.particleAttraction?.foregroundMeshID = nil
         let original = try pixels(renderer, stage, at: 1.3, window: nil)
@@ -93,10 +93,10 @@ struct DepthCrossingRenderTests {
     }
 
     @Test(arguments: [Float(1), 2])
-    func foregroundFollowsDepthAtBothBackingScales(scale: Float) throws {
+    func foregroundFollowsDepthAtBothBackingScales(scale: Float) async throws {
         let renderer = try makeRenderer()
         for leftZ: Float in [9, -9] {
-            let stage = scene(leftZ: leftZ, scale: scale)
+            let stage = await scene(leftZ: leftZ, scale: scale)
             let mid = try pixels(renderer, stage, at: 7.7, window: crossing)
             let end = try pixels(renderer, stage, at: 10, window: crossing)
             #expect(try end == pixels(renderer, stage, at: 10, window: nil))
@@ -108,9 +108,9 @@ struct DepthCrossingRenderTests {
         }
     }
 
-    @Test func crossingOverridesWakeOnlyWhenValidAndRespectsReducedMotion() throws {
+    @Test func crossingOverridesWakeOnlyWhenValidAndRespectsReducedMotion() async throws {
         let renderer = try makeRenderer()
-        let stage = scene()
+        let stage = await scene()
         let wake = try pixels(renderer, stage, at: 5, window: nil, wake: true)
         #expect(try wake != pixels(renderer, stage, at: 5, window: nil))
         #expect(try wake == pixels(renderer, stage, at: 5, window: [0.3, 0.8, 4, 4], wake: true))

@@ -4,9 +4,9 @@ import Swiftal
 struct MorphDemo: SwiftalView {
     private let effect: Signal<ParticleMorph>
     private let title: String
-    let close: @Sendable () -> Void
+    let close: @MainActor @Sendable () -> Void
 
-    init(start: Double = GPUMotionClock.now(), close: @escaping @Sendable () -> Void) {
+    init(start: Double = GPUMotionClock.now(), close: @escaping @MainActor @Sendable () -> Void) {
         let args = CommandLine.arguments
         let labels: (String, String)
         if let index = args.firstIndex(of: "--morph"), index + 2 < args.count,
@@ -23,14 +23,14 @@ struct MorphDemo: SwiftalView {
         self.close = close
     }
 
-    func replay() {
+    @MainActor func replay() {
         effect.update {
             if $0.speed == 0 { $0.setSpeed(1) }
             $0.restart()
         }
     }
 
-    private func change(_ edit: (inout ParticleMorph.Style) -> Void) {
+    @MainActor private func change(_ edit: (inout ParticleMorph.Style) -> Void) {
         effect.update {
             var style = $0.style
             edit(&style)
@@ -39,7 +39,7 @@ struct MorphDemo: SwiftalView {
     }
 
     private func choices(_ label: String, _ names: [String], _ selected: Int,
-                         select: @escaping @Sendable (Int) -> Void) -> some SwiftalView {
+                         select: @escaping @MainActor @Sendable (Int) -> Void) -> some SwiftalView {
         HStack(spacing: 12) {
             Text(label).font(.init(size: 14, weight: .semibold)).foregroundColor(.muted)
             SegmentedControl(options: names, selectedIndex: selected, onSelect: select)

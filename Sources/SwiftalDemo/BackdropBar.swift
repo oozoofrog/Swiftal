@@ -17,11 +17,11 @@ struct BackdropBar: SwiftalView {
     let tune: @MainActor @Sendable (GlassOptics) -> Void
     let apply: @MainActor @Sendable (CGImage) throws -> Void
 
-    private func change(_ edit: (inout GlassOptics) -> Void) {
+    @MainActor private func change(_ edit: (inout GlassOptics) -> Void) {
         var next = settings.peek()
         edit(&next)
         settings.value = next
-        MainActor.assumeIsolated { tune(next) }
+        tune(next)
     }
 
     @MainActor private func choose(_ preset: Backdrop?) {
@@ -48,9 +48,9 @@ struct BackdropBar: SwiftalView {
                 Toggle(isOn: state.showBackdrop, label: "샘플 배경") { on in change { $0.showBackdrop = on } }
                 SegmentedControl(options: Backdrop.allCases.map(\.rawValue),
                                  selectedIndex: state.showBackdrop ? state.preset.flatMap { Backdrop.allCases.firstIndex(of: $0) } ?? -1 : -1) { i in
-                    MainActor.assumeIsolated { choose(Backdrop.allCases[i]) }
+                    choose(Backdrop.allCases[i])
                 }
-                Button(state.preset == nil ? "사진 변경…" : "사진 열기…") { MainActor.assumeIsolated { choose(nil) } }
+                Button(state.preset == nil ? "사진 변경…" : "사진 열기…") { choose(nil) }
             }
             HStack(alignment: .center, spacing: 20) {
                 control("강도", state.strength, 0...100, 1, "%.0f%%") { v in change { $0.strength = v } }
@@ -68,7 +68,7 @@ struct BackdropBar: SwiftalView {
 
     private func control(_ name: String, _ value: Float, _ range: ClosedRange<Double>,
                          _ step: Double, _ format: String,
-                         update: @escaping @Sendable (Float) -> Void) -> some SwiftalView {
+                         update: @escaping @MainActor @Sendable (Float) -> Void) -> some SwiftalView {
         VStack(spacing: 4) {
             HStack(spacing: 6) {
                 Text(name)
@@ -81,7 +81,7 @@ struct BackdropBar: SwiftalView {
         }.frame(width: 201)
     }
 
-    private func stepButton(_ label: String, action: @escaping @Sendable () -> Void) -> some SwiftalView {
+    private func stepButton(_ label: String, action: @escaping @MainActor @Sendable () -> Void) -> some SwiftalView {
         Button(action: action) {
             Text(label).padding(horizontal: 7, vertical: 2).background(.surface, cornerRadius: 5)
         }

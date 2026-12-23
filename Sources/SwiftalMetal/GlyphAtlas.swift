@@ -88,6 +88,7 @@ final class GlyphAtlas {
     private var entries = [Key: Entry]()
     final class Lines {
         fileprivate var cache = [ShapedKey: [ShapedLine]]()
+        fileprivate let text = TextCaches()
     }
     private let lines: Lines
     private(set) var page: GlyphPage?
@@ -199,8 +200,8 @@ final class GlyphAtlas {
 
     private func prewarm(_ key: NumericFontKey, scale: Float, device: MTLDevice) throws -> PrewarmedFontTable {
         if let hit = prewarmed[key] { return hit }
-        let baseFont = CoreTextMeasurer.resolveFont(key.font).font
-        let metrics = CoreTextMeasurer.fixedCellMetrics(for: key.font)
+        let baseFont = lines.text.resolveFont(key.font).font
+        let metrics = lines.text.fixedCellMetrics(for: key.font)
         var table = [UInt16: PrewarmedGlyph]()
         var seen = Set<UInt16>()
         for codeUnit in key.charset.utf16 {
@@ -248,8 +249,8 @@ final class GlyphAtlas {
             return hit
         }
         shapeMissCount &+= 1
-        let layout = CoreTextMeasurer.layout(run.text, font: run.font, width: run.frame.width,
-                                             limit: run.lineLimit, mode: run.truncationMode, spans: run.spans)
+        let layout = lines.text.layout(run.text, font: run.font, width: run.frame.width,
+                                       limit: run.lineLimit, mode: run.truncationMode, spans: run.spans)
         let result = layout.rows.map { row in
             let line = row.line
             var shapedGlyphs = [ShapedGlyph]()

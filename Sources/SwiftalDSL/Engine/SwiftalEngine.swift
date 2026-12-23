@@ -1,204 +1,106 @@
-import Darwin
 import Foundation
-import os
 import SwiftalCore
 
 /// Background layout, diff and interaction engine.
 ///
-/// Every pass — `body` evaluation, `measure` → `place` → `emit`, zIndex sort — runs on one dedicated
-/// serial `userInteractive` queue (`swiftal.layout`), never on the main thread. Invalidations are
-/// single-flight / latest-wins: however many arrive while a pass is running, at most one follow-up pass runs.
+/// The engine lives on the main actor: input, focus, scroll and camera calls return at once, and every view
+/// handler and callback runs there. A layout pass — `body` evaluation, `measure` → `place` → `emit`, zIndex
+/// sort — runs on the engine's own actor, never on the main thread. A pass works on a snapshot of the signals
+/// and the viewport, and the main actor publishes its result in one synchronous step.
+///
+/// Invalidations are single-flight / latest-wins: however many arrive while a pass is running, at most one
+/// follow-up pass runs. An idle engine schedules nothing.
 ///
 /// The root view is placed at the viewport's top-leading corner at its measured size
 /// (use `.frame(maxWidth: .infinity, maxHeight: .infinity)` on the root to fill the viewport).
-public final class SwiftalEngine: @unchecked Sendable {
-    public static let layoutQueueLabel = "swiftal.layout"
-
-    private enum Phase: Sendable {
-        case idle, scheduled, running, runningDirty
-    }
-
-    private struct Hovered: Sendable {
+@MainActor
+public final class SwiftalEngine {
+    private struct Hovered {
         let nodeID: UInt64
-        let handler: @Sendable (Bool) -> Void
+        let handler: @MainActor @Sendable (Bool) -> Void
     }
 
-    private struct Shared: Sendable {
-        var phase: Phase = .idle
-        var batchDepth = 0
-        var deferredInvalidation = false
-        var viewport: Size2D
-        var scale: Float
-        var clearColor: ColorRGBA
-        var consumer: (any SwiftalSceneConsumer)?
-        var scene: RenderScene?
-        var handlers: [UInt64: InteractionHandlers] = [:]
-        var hovered: Hovered?
-        /// Persistent per-region offsets keyed by `ScrollRegionInfo.id`.
-        var scrollOffsets: [String: Point2D] = [:]
-        /// GPU-interpolated transition of the primary region (legacy vertical API).
-        var scroll: ScrollTransition?
-        var transforms: [String: TransformState] = [:]
-        var touchRouter = TouchRouter()
-        var capture: Capture?
-        var magnify: MagnifyCapture?
-        var richEditors: [RichTextPlacement] = []
-        var editingTextInputID: String?
-        var textInputs: [String: TextInputSpec] = [:]
-        var focusedID: String?
-        var onScrollChange: (@Sendable (Float) -> Void)?
-        var onScrollRegionChange: (@Sendable (String, Point2D) -> Void)?
-        var onTransformChange: (@Sendable (String, GroupTransform) -> Void)?
-        var onPresentMenu: (@Sendable (MenuRequest) -> Void)?
-        var onBeginTextEditing: (@Sendable (TextInputRegion) -> Void)?
-        var onEndTextEditing: (@Sendable (String) -> Void)?
-        var onScenePublished: (@Sendable (RenderScene) -> Void)?
-        /// Host-internal: scene, scroll offsets or transforms changed (repositions native overlays).
-        var onGeometryChange: (@Sendable () -> Void)?
-        var passCount = 0
-        /// Runtime cameras / 3D placements and their flights (mirrors the renderer for hit-testing).
-        var spatial = SpatialPresentation()
-        var spatialGenerations: [String: UInt64] = [:]
-
-        func offset(of region: ScrollRegionInfo, primary: UInt16?, at time: Double) -> Point2D {
-            var value = scrollOffsets[region.id] ?? .zero
-            if region.groupId == primary, let scroll { value.y = scroll.offset(at: time) }
-            return region.clamp(value)
-        }
-
-        func spaces(at time: Double = GPUMotionClock.now()) -> [SpaceTransform] {
-            guard let scene else { return [.identity] }
-            let primary = scene.primaryScrollRegion?.groupId
-            return spatial.spaces(for: scene, at: time, scrollOffset: { offset(of: $0, primary: primary, at: time) },
-                                  transform: { transforms[$0.id]?.current ?? $0.declared })
-        }
-
-        var currentOffset: Float {
-            guard let region = scene?.primaryScrollRegion else { return 0 }
-            return offset(of: region, primary: region.groupId, at: GPUMotionClock.now()).y
-        }
-    }
-
-    struct TransformState: Sendable {
+    private struct TransformState {
         var current: GroupTransform
         var declared: GroupTransform
     }
 
-    struct Capture: Sendable {
+    private struct Capture {
         let nodeID: UInt64
         let button: PointerButton
         let frame: Rect2D
         let space: UInt32
-        let handler: (@Sendable (PointerEvent) -> Void)?
+        let handler: (@MainActor @Sendable (PointerEvent) -> Void)?
         let panZoom: PanZoomSpec?
         let clickCount: Int
         var last: Point2D
     }
 
-    struct MagnifyCapture: Sendable {
+    private struct MagnifyCapture {
         let nodeID: UInt64
-        let handler: (@Sendable (MagnifyEvent) -> Void)?
+        let handler: (@MainActor @Sendable (MagnifyEvent) -> Void)?
         let panZoom: PanZoomSpec?
     }
 
-    private struct Subscription {
-        let source: any InvalidationSource
-        let token: UInt64
-    }
+    private struct UpdateArguments {
+        var viewport: Size2D?
+        var scale: Float?
+        var clearColor: ColorRGBA?
 
-    private struct PassOutput {
-        let scene: RenderScene
-        let handlers: [UInt64: InteractionHandlers]
-        let streams: [GPURingStream]
-        let numericStreams: [GPUNumericStream]
-        let richEditors: [RichTextPlacement]
-        let textInputs: [String: TextInputSpec]
-    }
-
-    /// Serial layout thread with a 4 MB stack so deeply nested Swiftal view trees
-    /// (including unoptimized Debug preview bundles) do not overflow GCD's 512 KB worker stack.
-    private final class LayoutWorker: @unchecked Sendable {
-        private let label: String
-        private let lock = NSCondition()
-        private var queue: [@Sendable () -> Void] = []
-        private var stopped = false
-        private var thread: Thread?
-        private let activeThreadID = OSAllocatedUnfairLock<UInt64>(initialState: 0)
-
-        init(label: String) {
-            self.label = label
-        }
-
-        private static func currentThreadID() -> UInt64 {
-            var tid: UInt64 = 0
-            pthread_threadid_np(nil, &tid)
-            return tid
-        }
-
-        var isCurrent: Bool {
-            let id = activeThreadID.withLock { $0 }
-            return id != 0 && id == Self.currentThreadID()
-        }
-
-        func async(_ work: @escaping @Sendable () -> Void) {
-            lock.lock()
-            guard !stopped else {
-                lock.unlock()
-                return
-            }
-            queue.append(work)
-            if thread == nil {
-                let workerThread = Thread { [weak self] in
-                    self?.runLoop()
-                }
-                workerThread.name = label
-                workerThread.qualityOfService = .userInteractive
-                workerThread.stackSize = 4 * 1024 * 1024
-                thread = workerThread
-                workerThread.start()
-            }
-            lock.signal()
-            lock.unlock()
-        }
-
-        func stop() {
-            lock.lock()
-            stopped = true
-            lock.broadcast()
-            lock.unlock()
-        }
-
-        private func runLoop() {
-            activeThreadID.withLock { $0 = Self.currentThreadID() }
-            defer { activeThreadID.withLock { $0 = 0 } }
-            while true {
-                lock.lock()
-                while queue.isEmpty && !stopped {
-                    lock.wait()
-                }
-                if queue.isEmpty && stopped {
-                    lock.unlock()
-                    return
-                }
-                let work = queue.removeFirst()
-                lock.unlock()
-                autoreleasepool {
-                    work()
-                }
-            }
+        func apply(to configuration: inout PassConfiguration) {
+            if let viewport { configuration.viewport = viewport }
+            if let scale { configuration.scale = scale }
+            if let clearColor { configuration.clearColor = clearColor }
         }
     }
 
-    private let worker: LayoutWorker
+    private struct UpdateRequest {
+        let arguments: UpdateArguments
+        let continuation: CheckedContinuation<PassOutput, Never>
+    }
+
+    private let domain = LayoutDomain()
     private let root: AnySwiftalView
     private let measurer: any TextMeasurer
-    private let shared: OSAllocatedUnfairLock<Shared>
+    private let tracker = SignalTracker()
 
-    // Confined to `worker`.
-    private var revision: UInt64 = 0
+    private var configuration: PassConfiguration
+    private var consumer: (any SwiftalSceneConsumer)?
     private var registeredStreamIDs: Set<UInt32> = []
     private var registeredNumericStreamIDs: Set<UInt32> = []
-    private var subscriptions: [ObjectIdentifier: Subscription] = [:]
+
+    /// Runs the passes one after another and ends when no pass is due.
+    private var loop: Task<Void, Never>?
+    /// Number of invalidations so far, and how many of them the published scene contains.
+    private var invalidations: UInt64 = 0
+    private var publishedInvalidations: UInt64 = 0
+    /// The published scene has another viewport, scale or clear color.
+    private var isConfigurationStale = false
+    private var batchDepth = 0
+    /// An update holds publication until its `apply` returns.
+    private var isUpdating = false
+    private var updateQueue: [CheckedContinuation<Void, Never>] = []
+    /// What `commit` still has to put into `configuration`.
+    private var uncommitted = UpdateArguments()
+    private var request: UpdateRequest?
+    private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private var published: PassOutput?
+    /// Revision of the result that the engine gave up last. The domain still owns it and has to release it.
+    private var retired: UInt64?
+    private var handlers: [UInt64: InteractionHandlers] { published?.handlers ?? [:] }
+    private var hovered: Hovered?
+    private var touchRouter = TouchRouter()
+    private var capture: Capture?
+    private var magnify: MagnifyCapture?
+    /// Persistent per-region offsets keyed by `ScrollRegionInfo.id`.
+    private var scrollOffsets: [String: Point2D] = [:]
+    /// GPU-interpolated transition of the primary region (legacy vertical API).
+    private var scroll: ScrollTransition?
+    private var transforms: [String: TransformState] = [:]
+    /// Runtime cameras / 3D placements and their flights (mirrors the renderer for hit-testing).
+    private var spatial = SpatialPresentation()
+    private var spatialGenerations: [String: UInt64] = [:]
 
     public init<Root: SwiftalView>(
         root: Root,
@@ -210,10 +112,10 @@ public final class SwiftalEngine: @unchecked Sendable {
     ) {
         self.root = AnySwiftalView(root)
         self.measurer = measurer
-        self.worker = LayoutWorker(label: Self.layoutQueueLabel)
-        self.shared = OSAllocatedUnfairLock(initialState: Shared(
-            viewport: viewport, scale: scale, clearColor: clearColor, consumer: consumer
-        ))
+        self.consumer = consumer
+        configuration = PassConfiguration(viewport: viewport, scale: scale, clearColor: clearColor)
+        requireMainActor()
+        tracker.start { [weak self] in self?.invalidate() }
     }
 
     /// Root built by a `@Sendable` closure that is re-run (off the main thread) on every pass.
@@ -229,56 +131,49 @@ public final class SwiftalEngine: @unchecked Sendable {
                   viewport: viewport, scale: scale, clearColor: clearColor)
     }
 
-    deinit {
-        for subscription in subscriptions.values {
-            subscription.source.removeInvalidationObserver(subscription.token)
-        }
-        worker.stop()
+    isolated deinit {
+        tracker.stop()
+    }
+
+    /// The compiler only warns about a synchronous call from a Dispatch closure. Each such method calls this, or reads
+    /// `latestScene`, before it changes anything.
+    private func requireMainActor() {
+        MainActor.preconditionIsolated("Use SwiftalEngine on the main actor")
     }
 
     // MARK: - Observable state
 
-    /// Most recently published scene (async or sync pass).
+    /// Most recently published scene.
     public var latestScene: RenderScene? {
-        shared.withLock { $0.scene }
+        requireMainActor()
+        return published?.scene
     }
 
-    /// Number of completed layout passes (async + sync).
-    public var layoutPassCount: Int {
-        shared.withLock { $0.passCount }
-    }
+    /// Number of completed layout passes. It includes passes whose result an update replaced or did not commit.
+    public private(set) var layoutPassCount = 0
 
-    public var viewport: Size2D {
-        shared.withLock { $0.viewport }
-    }
+    public var viewport: Size2D { configuration.viewport }
 
     /// Node currently receiving hover, if any.
-    public var hoveredNodeID: UInt64? {
-        shared.withLock { $0.hovered?.nodeID }
-    }
+    public var hoveredNodeID: UInt64? { hovered?.nodeID }
 
     // MARK: - Configuration
 
     /// Replaces the consumer; streams are re-registered with it on the next pass.
     public func attach(consumer: (any SwiftalSceneConsumer)?) {
-        shared.withLock { $0.consumer = consumer }
-        worker.async { [self] in
-            registeredStreamIDs.removeAll()
-            registeredNumericStreamIDs.removeAll()
-        }
+        requireMainActor()
+        self.consumer = consumer
+        registeredStreamIDs.removeAll()
+        registeredNumericStreamIDs.removeAll()
         invalidate()
     }
 
     /// Updates the viewport (and optionally scale) and schedules a background pass when changed.
     public func setViewport(_ size: Size2D, scale: Float? = nil) {
-        let changed = shared.withLock { state -> Bool in
-            let nextScale = scale ?? state.scale
-            guard state.viewport != size || state.scale != nextScale else { return false }
-            state.viewport = size
-            state.scale = nextScale
-            return true
-        }
-        if changed { invalidate() }
+        var next = configuration
+        next.viewport = size
+        if let scale { next.scale = scale }
+        configure(next)
     }
 
     public func setClearColor(_ color: ColorRGBA) {
@@ -286,319 +181,300 @@ public final class SwiftalEngine: @unchecked Sendable {
     }
 
     public func updateClearColor(_ color: ColorRGBA) {
-        let changed = shared.withLock { state -> Bool in
-            guard state.clearColor != color else { return false }
-            state.clearColor = color
-            return true
-        }
-        if changed { invalidate() }
+        var next = configuration
+        next.clearColor = color
+        configure(next)
+    }
+
+    private func configure(_ next: PassConfiguration) {
+        requireMainActor()
+        guard next != configuration else { return }
+        // A change that the client makes during an update is newer than the arguments of the update.
+        if !next.viewport.isSame(as: configuration.viewport) { uncommitted.viewport = nil }
+        if !next.scale.isSame(as: configuration.scale) { uncommitted.scale = nil }
+        if !next.clearColor.isSame(as: configuration.clearColor) { uncommitted.clearColor = nil }
+        configuration = next
+        isConfigurationStale = true
+        schedule()
     }
 
     // MARK: - Scheduling
 
     /// Coalesce related invalidations (e.g. viewport + signal changes). A pass already
-    /// in flight may still publish. The last concurrent or nested batch schedules the refresh.
+    /// in flight may still publish. The outermost batch schedules the refresh.
     public func withBatchedUpdates<Result>(_ updates: () throws -> Result) rethrows -> Result {
-        shared.withLock { $0.batchDepth += 1 }
+        requireMainActor()
+        batchDepth += 1
         defer {
-            let refresh = shared.withLock { state in
-                state.batchDepth -= 1
-                guard state.batchDepth == 0, state.deferredInvalidation else { return false }
-                state.deferredInvalidation = false
-                return true
-            }
-            if refresh { invalidate() }
+            batchDepth -= 1
+            schedule()
         }
         return try updates()
     }
 
-    /// Schedules a background pass. Thread-safe; never blocks; coalesces with any pending / running pass.
+    /// Schedules a background pass. Never blocks; coalesces with any pending / running pass.
     public func invalidate() {
-        let shouldDispatch = shared.withLock { state -> Bool in
-            if state.batchDepth > 0 {
-                state.deferredInvalidation = true
-                return false
-            }
-            switch state.phase {
-            case .idle:
-                state.phase = .scheduled
-                return true
-            case .running:
-                state.phase = .runningDirty
-                return false
-            case .scheduled, .runningDirty:
-                return false
-            }
-        }
-        if shouldDispatch {
-            worker.async { [self] in drain() }
-        }
+        requireMainActor()
+        invalidations &+= 1
+        schedule()
     }
 
-    /// Suspends until every pass scheduled so far (including coalesced follow-ups) has been published.
+    /// Suspends until every pass scheduled so far (including coalesced follow-ups) has been published and
+    /// every running `update` has returned from `apply`.
     public func waitUntilIdle() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            worker.async { continuation.resume() }
-        }
+        guard loop != nil || !isSettled else { return }
+        await withCheckedContinuation { idleWaiters.append($0) }
     }
 
-    /// Runs one pass synchronously and returns its scene (also published to the consumer).
+    /// Runs one pass and returns its scene, which is also published to the consumer.
     ///
-    /// The pass still executes on the layout queue — the caller blocks until it finishes — so `body`
-    /// never runs on the main thread, and sync passes serialise with background ones.
-    /// Non-`nil` arguments update the engine's configuration for subsequent passes.
-    public func buildSceneSync(viewport: Size2D? = nil, scale: Float? = nil, clearColor: ColorRGBA? = nil) -> RenderScene {
-        shared.withLock { state in
-            if let viewport { state.viewport = viewport }
-            if let scale { state.scale = scale }
-            if let clearColor { state.clearColor = clearColor }
-        }
-        if worker.isCurrent {
-            return passAndPublish()
-        }
-        let result = OSAllocatedUnfairLock<RenderScene?>(initialState: nil)
-        let done = DispatchSemaphore(value: 0)
-        worker.async { [self] in
-            let scene = passAndPublish()
-            result.withLock { $0 = scene }
-            done.signal()
-        }
-        done.wait()
-        return result.withLock { $0! }
+    /// Non-`nil` arguments update the engine's configuration for this pass and the ones after it.
+    @discardableResult
+    public func buildScene(viewport: Size2D? = nil, scale: Float? = nil,
+                           clearColor: ColorRGBA? = nil) async -> RenderScene {
+        var scene: RenderScene?
+        await update(viewport: viewport, scale: scale, clearColor: clearColor) { commit in scene = commit() }
+        return scene!
     }
 
-    private func drain() {
-        shared.withLock { $0.phase = .running }
-        while true {
-            _ = passAndPublish()
-            let again = shared.withLock { state -> Bool in
-                if state.phase == .runningDirty {
-                    state.phase = .running
-                    return true
-                }
-                state.phase = .idle
-                return false
-            }
-            if !again { return }
+    /// Changes state and shows the result together with the client's own window or layer changes.
+    ///
+    ///     await engine.update(viewport: size) {
+    ///         isExpanded.value = true
+    ///     } apply: { commit in
+    ///         window.setFrame(frame, display: false)
+    ///         _ = commit()
+    ///     }
+    ///
+    /// `changes` runs when all earlier updates are done. Then one pass runs with the new state, and `apply` receives
+    /// `commit`, which publishes the scene and returns it. The engine publishes nothing else between `changes` and the
+    /// end of `apply`. Input keeps working on the old scene until then.
+    ///
+    /// If `apply` does not call `commit`, the engine keeps its old scene, viewport, scale and clear color. Signals
+    /// that `changes` wrote keep their new values and refresh the scene as usual.
+    public func update(viewport: Size2D? = nil, scale: Float? = nil, clearColor: ColorRGBA? = nil,
+                       _ changes: @MainActor () -> Void = {}, apply: @MainActor (_ commit: () -> RenderScene) -> Void) async {
+        if isUpdating {
+            await withCheckedContinuation { updateQueue.append($0) }
+        } else {
+            isUpdating = true
+        }
+        changes()
+        await runUpdate(UpdateArguments(viewport: viewport, scale: scale, clearColor: clearColor), apply: apply)
+        if updateQueue.isEmpty {
+            isUpdating = false
+            schedule()
+        } else {
+            updateQueue.removeFirst().resume()
         }
     }
 
-    // MARK: - Pass (layout queue only)
-
-    private func passAndPublish() -> RenderScene {
-        precondition(worker.isCurrent, "SwiftalEngine pass must run on \(Self.layoutQueueLabel)")
-        let (viewport, scale, clearColor, editing) = shared.withLock {
-            ($0.viewport, $0.scale, $0.clearColor, $0.editingTextInputID)
+    private func runUpdate(_ arguments: UpdateArguments,
+                           apply: @MainActor (_ commit: () -> RenderScene) -> Void) async {
+        uncommitted = arguments
+        let output = await withCheckedContinuation { continuation in
+            request = UpdateRequest(arguments: arguments, continuation: continuation)
+            schedule()
         }
-        let output = runPass(viewport: viewport, scale: scale, clearColor: clearColor, editing: editing)
+        var committed: RenderScene?
+        apply {
+            if let committed { return committed }
+            // First, because a callback of `publish` can call `commit` again.
+            committed = output.scene
+            uncommitted.apply(to: &configuration)
+            uncommitted = UpdateArguments()
+            publish(output)
+            return output.scene
+        }
+        if committed == nil {
+            uncommitted = UpdateArguments()
+            drop(output)
+        }
+    }
+
+    private var isStale: Bool { invalidations != publishedInvalidations || isConfigurationStale }
+    private var isSettled: Bool { !isStale && !isUpdating }
+    private var isPassDue: Bool { request != nil || (isStale && !isUpdating && batchDepth == 0) }
+
+    private func schedule() {
+        guard loop == nil else { return }
+        if isPassDue {
+            loop = Task(priority: .interactive) { await runPasses() }
+            return
+        }
+        if let retired = takeRetired() {
+            Task.detached(priority: .interactive) { [domain] in await domain.release(retired) }
+        }
+        if isSettled {
+            let waiters = idleWaiters
+            idleWaiters = []
+            for waiter in waiters { waiter.resume() }
+        }
+    }
+
+    private func runPasses() async {
+        guard let task = loop else { return }
+        while isPassDue { await runPass(in: task) }
+        loop = nil
+        schedule()
+    }
+
+    private func runPass(in task: Task<Void, Never>) async {
+        let update = request
+        request = nil
+        let output = await domain.run(input(for: update), in: task)
+        layoutPassCount += 1
+        if let update {
+            update.continuation.resume(returning: output)
+        } else if isUpdating {
+            drop(output)
+        } else {
+            publish(output)
+        }
+    }
+
+    private func input(for update: UpdateRequest?) -> PassInput {
+        var configuration = configuration
+        update?.arguments.apply(to: &configuration)
+        return PassInput(root: root, measurer: measurer, configuration: configuration, invalidations: invalidations,
+                         editingTextInputID: editingTextInputID, signals: tracker.beginPass(), retired: takeRetired(),
+                         activate: { [weak self] nodeID in _ = self?.activate(nodeID: nodeID) })
+    }
+
+    // MARK: - Publishing
+
+    /// One synchronous step: no other code on the main actor sees a mix of two scenes.
+    private func publish(_ output: PassOutput) {
         let scene = output.scene
-        let publish = shared.withLock { state in
-            let oldOffset = state.currentOffset
-            state.scene = scene
-            for region in scene.effectiveScrollRegions {
-                if let value = state.scrollOffsets[region.id] { state.scrollOffsets[region.id] = region.clamp(value) }
-            }
-            state.scroll = state.scroll?.clamped(to: scene.scrollOverflow)
-            var transforms = [(String, GroupTransform)]()
-            for region in scene.transformRegions {
-                if let existing = state.transforms[region.id], existing.declared == region.declared {
-                    if existing.current != region.declared { transforms.append((region.id, existing.current)) }
-                } else {
-                    state.transforms[region.id] = TransformState(current: region.declared, declared: region.declared)
-                }
-            }
-            let now = GPUMotionClock.now()
-            var cameras = [(String, Camera3D)](), placements = [(String, Transform3D)]()
-            if scene.has3D || !state.spatial.isEmpty {
-                state.spatial.reconcile(with: scene, at: now)
-                // Re-send settled overrides so a newly attached consumer starts from the same 3D state.
-                for (id, o) in state.spatial.cameras where state.spatial.cameraTransitions[id] == nil {
-                    cameras.append((id, o.value))
-                }
-                for (id, o) in state.spatial.transforms where state.spatial.transforms3DTransitions[id] == nil {
-                    placements.append((id, o.value))
-                }
-            }
-            if let id = state.focusedID, !scene.accessibilityNodes.contains(where: { $0.focusID == id && $0.isEnabled }) {
-                state.focusedID = nil
-            }
-            if let id = state.editingTextInputID, !scene.textInputRegions.contains(where: { $0.id == id }) {
-                state.editingTextInputID = nil
-            }
-            state.touchRouter.detachMissing(from: output.handlers)
-            state.handlers = output.handlers
-            state.textInputs = output.textInputs
-            state.richEditors = output.richEditors
-            state.passCount += 1
-            let primary = scene.primaryScrollRegion
-            let offsets = scene.effectiveScrollRegions.compactMap { region -> (ScrollRegionInfo, Point2D)? in
-                guard region.groupId != primary?.groupId || state.scroll == nil,
-                      let value = state.scrollOffsets[region.id], value != .zero else { return nil }
-                return (region, value)
-            }
-            let newOffset = state.currentOffset
-            return (consumer: state.consumer, callback: oldOffset == newOffset ? nil : state.onScrollChange,
-                    offset: newOffset, offsets: offsets, transforms: transforms, transition: state.scroll,
-                    focus: state.focusedID, observer: state.onScenePublished, geometry: state.onGeometryChange,
-                    cameras: cameras, placements: placements)
+        publishedInvalidations = output.invalidations
+        isConfigurationStale = configuration != output.configuration
+        tracker.endPass(publishing: output.reads)
+
+        let now = GPUMotionClock.now()
+        let oldOffset = scrollOffsetY
+        retired = published?.scene.revision
+        published = output
+        for region in scene.effectiveScrollRegions {
+            if let value = scrollOffsets[region.id] { scrollOffsets[region.id] = region.clamp(value) }
         }
-        if let consumer = publish.consumer {
-            for stream in output.streams where registeredStreamIDs.insert(stream.id).inserted {
-                consumer.registerStream(stream)
+        scroll = scroll?.clamped(to: scene.scrollOverflow)
+        var movedTransforms = [(String, GroupTransform)]()
+        for region in scene.transformRegions {
+            if let existing = transforms[region.id], existing.declared == region.declared {
+                if existing.current != region.declared { movedTransforms.append((region.id, existing.current)) }
+            } else {
+                transforms[region.id] = TransformState(current: region.declared, declared: region.declared)
             }
-            for stream in output.numericStreams where registeredNumericStreamIDs.insert(stream.id).inserted {
-                consumer.registerNumericStream(stream)
-            }
+        }
+        if scene.has3D || !spatial.isEmpty { spatial.reconcile(with: scene, at: now) }
+        if let id = focusedID, !scene.accessibilityNodes.contains(where: { $0.focusID == id && $0.isEnabled }) {
+            focusedID = nil
+        }
+        if let id = editingTextInputID, !scene.textInputRegions.contains(where: { $0.id == id }) {
+            editingTextInputID = nil
+        }
+        touchRouter.detachMissing(from: output.handlers)
+
+        // A callback can replace the consumer. The next pass then registers every stream with the new one, so the
+        // lists of registered streams must not change after the first call.
+        let consumer = consumer
+        let streams = consumer == nil ? [] : output.streams.filter { registeredStreamIDs.insert($0.id).inserted }
+        let numericStreams = consumer == nil ? []
+            : output.numericStreams.filter { registeredNumericStreamIDs.insert($0.id).inserted }
+        consumer?.beginUpdate()
+        if let consumer {
+            for stream in streams { consumer.registerStream(stream) }
+            for stream in numericStreams { consumer.registerNumericStream(stream) }
             consumer.submit(scene: scene)
-            if let focus = publish.focus { consumer.setFocus(id: focus) }
-            if let transition = publish.transition { consumer.playScrollTransition(transition) }
-            for (region, value) in publish.offsets {
+            if let focusedID { consumer.setFocus(id: focusedID) }
+            if let scroll { consumer.playScrollTransition(scroll) }
+            let primary = scene.primaryScrollRegion
+            for region in scene.effectiveScrollRegions {
+                let isPrimary = region.groupId == primary?.groupId
+                guard !isPrimary || scroll == nil, let value = scrollOffsets[region.id], value != .zero else { continue }
                 consumer.setScrollOffset(value, forRegion: region.id)
-                if region.groupId == scene.primaryScrollRegion?.groupId { consumer.setScrollOffsetY(value.y) }
+                if isPrimary { consumer.setScrollOffsetY(value.y) }
             }
-            for (id, transform) in publish.transforms { consumer.setTransform(transform, forGroup: id) }
-            for (id, camera) in publish.cameras { consumer.setCamera3D(camera, forViewport: id) }
-            for (id, placement) in publish.placements { consumer.setSpatialTransform(placement, forLayer: id) }
-        }
-        publish.callback?(publish.offset)
-        publish.observer?(scene)
-        publish.geometry?()
-        return scene
-    }
-
-    private func runPass(viewport: Size2D, scale: Float, clearColor: ColorRGBA, editing: String?) -> PassOutput {
-        let signpost = SwiftalSignpost.begin("Layout")
-        defer { SwiftalSignpost.end("Layout", signpost) }
-        let start = SuspendingClock.now
-        let emitter = Emitter()
-        emitter.editingTextInputID = editing
-        let recorder = DependencyRecorder { [unowned self] source in subscribe(source) }
-
-        DependencyTracking.$recorder.withValue(recorder) {
-            var nodes: [LayoutNode] = []
-            resolveView(root, ResolveContext(measurer: measurer), into: &nodes)
-            let rootNode: LayoutNode? = switch nodes.count {
-            case 0: nil
-            case 1: nodes[0]
-            default: ZStackNode(id: Identity.mix(Identity.root, NodeTag.implicitGroup.rawValue), alignment: .topLeading, children: nodes)
+            for (id, transform) in movedTransforms { consumer.setTransform(transform, forGroup: id) }
+            // Re-send settled overrides so a newly attached consumer starts from the same 3D state.
+            for (id, override) in spatial.cameras where spatial.cameraTransitions[id] == nil {
+                consumer.setCamera3D(override.value, forViewport: id)
             }
-            guard let rootNode else { return }
-            var size = rootNode.measure(ProposedSize(viewport))
-            if !size.width.isFinite { size.width = viewport.width }
-            if !size.height.isFinite { size.height = viewport.height }
-            rootNode.place(in: Rect2D(origin: .zero, size: size))
-            rootNode.emit(emitter)
+            for (id, override) in spatial.transforms where spatial.transforms3DTransitions[id] == nil {
+                consumer.setSpatialTransform(override.value, forLayer: id)
+            }
         }
-        emitter.finalizeZOrder()
-        pruneSubscriptions(keeping: recorder.sources)
-        // Menus and text inputs need the host; route their AX press / Return activation through the engine.
-        var textInputs = [String: TextInputSpec]()
-        for handlers in emitter.handlers.values {
-            if let spec = handlers.textInput { textInputs[spec.id] = spec }
-        }
-        for index in emitter.accessibilityNodes.indices {
-            let nodeID = emitter.accessibilityNodes[index].id
-            guard let handlers = emitter.handlers[nodeID], handlers.menu != nil || handlers.textInput != nil else { continue }
-            emitter.accessibilityNodes[index].pressAction = { [weak self] in _ = self?.activate(nodeID: nodeID) }
-        }
-
-        revision &+= 1
-        let elapsedUs = start.duration(to: .now) / .microseconds(1)
-        var scene = RenderScene(
-            viewport: viewport,
-            scale: scale,
-            clearColor: clearColor,
-            primitives: emitter.primitives,
-            textRuns: emitter.textRuns,
-            hitRegions: emitter.hitRegions,
-            revision: revision,
-            layoutDurationUs: elapsedUs,
-            accessibilityNodes: emitter.accessibilityNodes,
-            scrollViewport: emitter.scrollViewport,
-            scrollContentHeight: emitter.scrollContentHeight,
-            scrollRegions: emitter.scrollRegions,
-            transformRegions: emitter.transformRegions,
-            textInputRegions: emitter.textInputRegions,
-            viewports3D: emitter.viewports3D,
-            spatialLayers: emitter.spatialLayers,
-            meshes3D: emitter.meshes3D,
-            particleAttraction: emitter.particleAttraction,
-            numericTextSlots: emitter.numericTextSlots
-        )
-        scene.particleMorphs = emitter.particleMorphs
-        return PassOutput(scene: scene, handlers: emitter.handlers, streams: emitter.streams,
-                          numericStreams: emitter.numericStreams,
-                          richEditors: emitter.richEditors, textInputs: textInputs)
+        let newOffset = scrollOffsetY
+        if newOffset != oldOffset { onScrollChange?(newOffset) }
+        onScenePublished?(scene)
+        onGeometryChange?()
+        consumer?.endUpdate()
     }
 
-    /// Subscribes on first read, so a write racing the rest of the pass still marks it dirty.
-    private func subscribe(_ source: any InvalidationSource) {
-        let key = ObjectIdentifier(source)
-        guard subscriptions[key] == nil else { return }
-        let token = source.addInvalidationObserver { [weak self] in self?.invalidate() }
-        subscriptions[key] = Subscription(source: source, token: token)
+    /// Ends a pass whose result is not needed.
+    private func drop(_ output: PassOutput) {
+        tracker.endPass(publishing: nil)
+        retired = output.scene.revision
     }
 
-    private func pruneSubscriptions(keeping live: [ObjectIdentifier: any InvalidationSource]) {
-        for (key, subscription) in subscriptions where live[key] == nil {
-            subscription.source.removeInvalidationObserver(subscription.token)
-            subscriptions[key] = nil
-        }
+    private func takeRetired() -> UInt64? {
+        defer { retired = nil }
+        return retired
     }
 
     // MARK: - Scrolling
     //
-    // Interaction entry points are thread-safe and invoke view callbacks synchronously on the calling
-    // thread. `SwiftalHostView` / `SwiftalMetalView` call them from AppKit event handlers, so every tap,
-    // pointer, drag, scroll, magnify, key, slider, toggle, picker and text callback runs on the main thread.
+    // Interaction entry points update the engine and the consumer at once and invoke view callbacks synchronously.
+    // Every tap, pointer, drag, scroll, magnify, key, slider, toggle, picker and text callback runs on the main actor.
 
     /// Primary-region vertical offset (legacy single-ScrollView API).
-    public var scrollOffsetY: Float { shared.withLock { $0.currentOffset } }
+    public var scrollOffsetY: Float {
+        guard let region = latestScene?.primaryScrollRegion else { return 0 }
+        return offset(of: region, primary: region.groupId, at: GPUMotionClock.now()).y
+    }
     public var scrollContentHeight: Float { latestScene?.scrollContentHeight ?? 0 }
     public var scrollViewportHeight: Float { latestScene?.scrollViewport.height ?? 0 }
     public var scrollOverflow: Float { latestScene?.scrollOverflow ?? 0 }
     /// Primary-region vertical offset changes (legacy).
-    public var onScrollChange: (@Sendable (Float) -> Void)? {
-        get { shared.withLock { $0.onScrollChange } }
-        set { shared.withLock { $0.onScrollChange = newValue } }
-    }
+    public var onScrollChange: (@MainActor @Sendable (Float) -> Void)?
     /// Any region's offset change `(region id, offset)`.
-    public var onScrollRegionChange: (@Sendable (String, Point2D) -> Void)? {
-        get { shared.withLock { $0.onScrollRegionChange } }
-        set { shared.withLock { $0.onScrollRegionChange = newValue } }
-    }
+    public var onScrollRegionChange: (@MainActor @Sendable (String, Point2D) -> Void)?
     /// Runtime transform changes `(group id, transform)` (pan / zoom, programmatic or interactive).
-    public var onTransformChange: (@Sendable (String, GroupTransform) -> Void)? {
-        get { shared.withLock { $0.onTransformChange } }
-        set { shared.withLock { $0.onTransformChange = newValue } }
-    }
-    package var richEditors: [RichTextPlacement] { shared.withLock { $0.richEditors } }
+    public var onTransformChange: (@MainActor @Sendable (String, GroupTransform) -> Void)?
+    package var richEditors: [RichTextPlacement] { published?.richEditors ?? [] }
 
-    /// Host-internal geometry observer (`SwiftalHostView` keeps its native text editor aligned).
-    package var onGeometryChange: (@Sendable () -> Void)? {
-        get { shared.withLock { $0.onGeometryChange } }
-        set { shared.withLock { $0.onGeometryChange = newValue } }
-    }
+    /// Host-internal: scene, scroll offsets or transforms changed (`SwiftalHostView` keeps its native text
+    /// editor aligned).
+    package var onGeometryChange: (@MainActor @Sendable () -> Void)?
 
-    /// Called on the layout queue after every published scene.
-    public var onScenePublished: (@Sendable (RenderScene) -> Void)? {
-        get { shared.withLock { $0.onScenePublished } }
-        set { shared.withLock { $0.onScenePublished = newValue } }
-    }
+    /// Called once for every published scene, in publish order. The consumer calls that it makes belong to the
+    /// same update as the scene.
+    public var onScenePublished: (@MainActor @Sendable (RenderScene) -> Void)?
 
     public var scrollRegions: [ScrollRegionInfo] { latestScene?.scrollRegions ?? [] }
 
     public func scrollOffset(forRegion id: String) -> Point2D {
-        shared.withLock { state in
-            guard let scene = state.scene, let region = scene.effectiveScrollRegions.first(where: { $0.id == id }) else {
-                return state.scrollOffsets[id] ?? .zero
-            }
-            return state.offset(of: region, primary: scene.primaryScrollRegion?.groupId, at: GPUMotionClock.now())
+        guard let scene = latestScene, let region = scene.effectiveScrollRegions.first(where: { $0.id == id }) else {
+            return scrollOffsets[id] ?? .zero
         }
+        return offset(of: region, primary: scene.primaryScrollRegion?.groupId, at: GPUMotionClock.now())
+    }
+
+    private func offset(of region: ScrollRegionInfo, primary: UInt16?, at time: Double) -> Point2D {
+        var value = scrollOffsets[region.id] ?? .zero
+        if region.groupId == primary, let scroll { value.y = scroll.offset(at: time) }
+        return region.clamp(value)
     }
 
     /// Current content → view mapping of every coordinate space (index = group id).
-    public func currentSpaces() -> [SpaceTransform] { shared.withLock { $0.spaces() } }
+    public func currentSpaces() -> [SpaceTransform] { spaces(at: GPUMotionClock.now()) }
+
+    private func spaces(at time: Double) -> [SpaceTransform] {
+        guard let scene = latestScene else { return [.identity] }
+        let primary = scene.primaryScrollRegion?.groupId
+        return spatial.spaces(for: scene, at: time, scrollOffset: { offset(of: $0, primary: primary, at: time) },
+                              transform: { transforms[$0.id]?.current ?? $0.declared })
+    }
 
     /// View-space rect of `frame` (content coordinates of `group`), clipped by its space.
     public func viewRect(for frame: Rect2D, group: UInt32) -> Rect2D {
@@ -607,12 +483,9 @@ public final class SwiftalEngine: @unchecked Sendable {
     }
 
     public func playScrollTransition(_ transition: ScrollTransition) {
-        let (consumer, bounded) = shared.withLock { state in
-            let bounded = transition.clamped(to: state.scene?.scrollOverflow ?? 0)
-            state.scroll = bounded
-            if let id = state.scene?.primaryScrollRegion?.id { state.scrollOffsets[id, default: .zero].y = bounded.to }
-            return (state.consumer, bounded)
-        }
+        let bounded = transition.clamped(to: scrollOverflow)
+        scroll = bounded
+        if let id = primaryRegionID { scrollOffsets[id, default: .zero].y = bounded.to }
         consumer?.playScrollTransition(bounded)
     }
 
@@ -633,87 +506,67 @@ public final class SwiftalEngine: @unchecked Sendable {
         updateScroll(id) { Point2D(x: $0.x + deltaX, y: $0.y + deltaY) }
     }
 
-    private var primaryRegionID: String? { shared.withLock { $0.scene?.primaryScrollRegion?.id } }
+    private var primaryRegionID: String? { latestScene?.primaryScrollRegion?.id }
 
-    @discardableResult
-    private func updateScroll(_ id: String, _ update: (Point2D) -> Point2D) -> Bool {
-        let result = shared.withLockUnchecked { state -> (consumer: (any SwiftalSceneConsumer)?, legacy: (@Sendable (Float) -> Void)?,
-                                                 region: (@Sendable (String, Point2D) -> Void)?, value: Point2D,
-                                                 primary: Bool, changed: Bool,
-                                                 geometry: (@Sendable () -> Void)?) in
-            let scene = state.scene
-            let primary = scene?.primaryScrollRegion
-            guard let region = scene?.effectiveScrollRegions.first(where: { $0.id == id }) else {
-                // Unknown (not yet laid out) region: remember the request; it is clamped on the next pass.
-                state.scrollOffsets[id] = update(state.scrollOffsets[id] ?? .zero)
-                return (nil, nil, nil, .zero, false, false, nil)
-            }
-            let current = state.offset(of: region, primary: primary?.groupId, at: GPUMotionClock.now())
-            let value = region.clamp(update(current))
-            let isPrimary = region.groupId == primary?.groupId
-            if isPrimary { state.scroll = nil }
-            state.scrollOffsets[id] = value
-            let changed = value != current
-            return (state.consumer, changed && isPrimary && value.y != current.y ? state.onScrollChange : nil,
-                    changed ? state.onScrollRegionChange : nil, value, isPrimary, changed,
-                    changed ? state.onGeometryChange : nil)
+    private func updateScroll(_ id: String, _ update: (Point2D) -> Point2D) {
+        let primary = latestScene?.primaryScrollRegion
+        guard let region = latestScene?.effectiveScrollRegions.first(where: { $0.id == id }) else {
+            // Unknown (not yet laid out) region: remember the request; it is clamped on the next pass.
+            scrollOffsets[id] = update(scrollOffsets[id] ?? .zero)
+            return
         }
-        result.consumer?.setScrollOffset(result.value, forRegion: id)
-        if result.primary { result.consumer?.setScrollOffsetY(result.value.y) }
-        result.legacy?(result.value.y)
-        result.region?(id, result.value)
-        result.geometry?()
-        return result.changed
+        let current = offset(of: region, primary: primary?.groupId, at: GPUMotionClock.now())
+        let value = region.clamp(update(current))
+        let isPrimary = region.groupId == primary?.groupId
+        if isPrimary { scroll = nil }
+        scrollOffsets[id] = value
+        consumer?.setScrollOffset(value, forRegion: id)
+        if isPrimary { consumer?.setScrollOffsetY(value.y) }
+        guard value != current else { return }
+        if isPrimary, value.y != current.y { onScrollChange?(value.y) }
+        onScrollRegionChange?(id, value)
+        onGeometryChange?()
     }
 
     // MARK: - Transforms
 
     public func transform(forGroup id: String) -> GroupTransform? {
-        shared.withLock { state in
-            state.transforms[id]?.current ?? state.scene?.transformRegions.first { $0.id == id }?.declared
-        }
+        requireMainActor()
+        return transforms[id]?.current ?? latestScene?.transformRegions.first { $0.id == id }?.declared
     }
 
     /// Pans / zooms a `TransformGroup` (or `PrimitiveEmitter.transformed` scope) on the GPU. Zero layout passes.
     public func setTransform(_ transform: GroupTransform, forGroup id: String) {
-        let (consumer, callback, changed) = shared.withLock { state in
-            let declared = state.transforms[id]?.declared
-                ?? state.scene?.transformRegions.first { $0.id == id }?.declared ?? .identity
-            let changed = state.transforms[id]?.current != transform
-            state.transforms[id] = TransformState(current: transform, declared: declared)
-            return (state.consumer, state.onTransformChange, changed ? state.onGeometryChange : nil)
-        }
+        requireMainActor()
+        let declared = transforms[id]?.declared
+            ?? latestScene?.transformRegions.first { $0.id == id }?.declared ?? .identity
+        let changed = transforms[id]?.current != transform
+        transforms[id] = TransformState(current: transform, declared: declared)
         consumer?.setTransform(transform, forGroup: id)
-        if let geometry = changed {
-            callback?(id, transform)
-            geometry()
-        }
+        guard changed, let onGeometryChange else { return }
+        onTransformChange?(id, transform)
+        onGeometryChange()
     }
 
     private func panZoom(_ spec: PanZoomSpec, pan delta: Point2D = .zero, zoom magnification: Float = 0,
                          around location: Point2D = .zero) {
-        let next: GroupTransform? = shared.withLock { state in
-            guard let scene = state.scene, let region = scene.transformRegions.first(where: { $0.id == spec.id }) else {
-                return nil
-            }
-            let spaces = state.spaces()
-            let parent = Int(region.parentGroup) < spaces.count ? spaces[Int(region.parentGroup)] : .identity
-            var t = state.transforms[spec.id]?.current ?? region.declared
-            t.offset.x += delta.x / parent.scale
-            t.offset.y += delta.y / parent.scale
-            if magnification != 0 {
-                let k = t.scale
-                let k2 = min(spec.maxScale, max(spec.minScale, k * (1 + magnification)))
-                let o = region.frame.origin
-                let p = parent.toContent(location)
-                let b = Point2D(x: o.x * (1 - k) + t.offset.x, y: o.y * (1 - k) + t.offset.y)
-                let c = Point2D(x: (p.x - b.x) / k, y: (p.y - b.y) / k)
-                t.scale = k2
-                t.offset = Point2D(x: p.x - c.x * k2 - o.x * (1 - k2), y: p.y - c.y * k2 - o.y * (1 - k2))
-            }
-            return t
+        guard let region = latestScene?.transformRegions.first(where: { $0.id == spec.id }) else { return }
+        let spaces = currentSpaces()
+        let parent = Int(region.parentGroup) < spaces.count ? spaces[Int(region.parentGroup)] : .identity
+        var t = transforms[spec.id]?.current ?? region.declared
+        t.offset.x += delta.x / parent.scale
+        t.offset.y += delta.y / parent.scale
+        if magnification != 0 {
+            let k = t.scale
+            let k2 = min(spec.maxScale, max(spec.minScale, k * (1 + magnification)))
+            let o = region.frame.origin
+            let p = parent.toContent(location)
+            let b = Point2D(x: o.x * (1 - k) + t.offset.x, y: o.y * (1 - k) + t.offset.y)
+            let c = Point2D(x: (p.x - b.x) / k, y: (p.y - b.y) / k)
+            t.scale = k2
+            t.offset = Point2D(x: p.x - c.x * k2 - o.x * (1 - k2), y: p.y - c.y * k2 - o.y * (1 - k2))
         }
-        if let next { setTransform(next, forGroup: spec.id) }
+        setTransform(t, forGroup: spec.id)
     }
 
     // MARK: - 3D cameras & surfaces
@@ -721,128 +574,100 @@ public final class SwiftalEngine: @unchecked Sendable {
     // Every call below updates the engine's hit-testing state and forwards to the consumer. None of them runs
     // a layout pass or submits a scene: the renderer re-projects the retained geometry on the GPU.
 
+    private func declaredCamera(_ id: String) -> Camera3D? {
+        latestScene?.viewports3D.first { $0.id == id }?.camera
+    }
+
     /// Current camera of `Viewport3D(id:)` (runtime override, running flight, or the declared camera).
     public func camera(forViewport id: String) -> Camera3D? {
-        let time = GPUMotionClock.now()
-        return shared.withLock { state in
-            if let vp = state.scene?.viewports3D.first(where: { $0.id == id }) {
-                return state.spatial.camera(id: id, declared: vp.camera, at: time)
-            }
-            return state.spatial.cameras[id]?.value
-        }
+        guard let declared = declaredCamera(id) else { return spatial.cameras[id]?.value }
+        return spatial.camera(id: id, declared: declared, at: GPUMotionClock.now())
     }
 
     /// Current placement of `Surface3D(id:)` / `Scene3D(id:)`.
     public func spatialTransform(forLayer id: String) -> Transform3D? {
-        let time = GPUMotionClock.now()
-        return shared.withLock { state in
-            guard let declared = state.scene?.declaredTransform3D(id: id) else { return state.spatial.transforms[id]?.value }
-            return state.spatial.transform(id: id, declared: declared, at: time)
-        }
+        guard let declared = latestScene?.declaredTransform3D(id: id) else { return spatial.transforms[id]?.value }
+        return spatial.transform(id: id, declared: declared, at: GPUMotionClock.now())
     }
 
     /// Replaces the camera of `Viewport3D(id:)`. Zero layout passes.
     public func setCamera3D(_ camera: Camera3D, forViewport id: String) {
-        let (consumer, geometry) = shared.withLock { state in
-            let declared = state.scene?.viewports3D.first { $0.id == id }?.camera
-            state.spatial.setCamera(camera, id: id, declared: declared)
-            state.spatialGenerations["camera:" + id, default: 0] &+= 1
-            return (state.consumer, state.onGeometryChange)
-        }
+        spatial.setCamera(camera, id: id, declared: declaredCamera(id))
+        spatialGenerations["camera:" + id, default: 0] &+= 1
         consumer?.setCamera3D(camera, forViewport: id)
-        geometry?()
+        onGeometryChange?()
     }
 
     /// Flies a viewport camera on the GPU timeline; `completion` runs on the main actor at the end unless a
     /// newer camera request for the same viewport supersedes it. Zero layout passes.
     public func playCameraTransition(_ transition: CameraTransition,
                                      completion: (@MainActor @Sendable () -> Void)? = nil) {
-        let key = "camera:" + transition.viewportID
-        let (consumer, geometry, generation) = shared.withLock { state in
-            let declared = state.scene?.viewports3D.first { $0.id == transition.viewportID }?.camera
-            state.spatial.play(transition, declared: declared)
-            state.spatialGenerations[key, default: 0] &+= 1
-            return (state.consumer, state.onGeometryChange, state.spatialGenerations[key] ?? 0)
-        }
+        spatial.play(transition, declared: declaredCamera(transition.viewportID))
+        let isCurrent = supersede("camera:" + transition.viewportID)
         consumer?.playCameraTransition(transition, completion: nil)
-        geometry?()
-        scheduleSpatialCompletion(completion, end: transition.timeline.end) { [weak self] in
-            self?.shared.withLock { $0.spatialGenerations[key] == generation } == true
-        }
+        onGeometryChange?()
+        scheduleSpatialCompletion(completion, end: transition.timeline.end, isCurrent: isCurrent)
     }
 
     /// Places `Surface3D(id:)` / `Scene3D(id:)`. Zero layout passes.
     public func setSpatialTransform(_ transform: Transform3D, forLayer id: String) {
-        let (consumer, geometry) = shared.withLock { state in
-            let declared = state.scene?.declaredTransform3D(id: id)
-            state.spatial.setTransform(transform, id: id, declared: declared)
-            state.spatialGenerations["layer:" + id, default: 0] &+= 1
-            return (state.consumer, state.onGeometryChange)
-        }
+        spatial.setTransform(transform, id: id, declared: latestScene?.declaredTransform3D(id: id))
+        spatialGenerations["layer:" + id, default: 0] &+= 1
         consumer?.setSpatialTransform(transform, forLayer: id)
-        geometry?()
+        onGeometryChange?()
     }
 
     /// Flies `Surface3D(id:)` / `Scene3D(id:)` on the GPU timeline. Zero layout passes.
     public func playSpatialTransition(_ transition: SpatialTransition,
                                       completion: (@MainActor @Sendable () -> Void)? = nil) {
-        let key = "layer:" + transition.id
-        let (consumer, geometry, generation) = shared.withLock { state in
-            let declared = state.scene?.declaredTransform3D(id: transition.id)
-            state.spatial.play(transition, declared: declared)
-            state.spatialGenerations[key, default: 0] &+= 1
-            return (state.consumer, state.onGeometryChange, state.spatialGenerations[key] ?? 0)
-        }
+        spatial.play(transition, declared: latestScene?.declaredTransform3D(id: transition.id))
+        let isCurrent = supersede("layer:" + transition.id)
         consumer?.playSpatialTransition(transition, completion: nil)
-        geometry?()
-        scheduleSpatialCompletion(completion, end: transition.timeline.end) { [weak self] in
-            self?.shared.withLock { $0.spatialGenerations[key] == generation } == true
-        }
+        onGeometryChange?()
+        scheduleSpatialCompletion(completion, end: transition.timeline.end, isCurrent: isCurrent)
+    }
+
+    /// Starts a new request for `key` and returns whether it is still the newest one.
+    private func supersede(_ key: String) -> @MainActor @Sendable () -> Bool {
+        let generation = spatialGenerations[key, default: 0] &+ 1
+        spatialGenerations[key] = generation
+        return { [weak self] in self?.spatialGenerations[key] == generation }
     }
 
     /// Shades the meshes of `Viewport3D(id:)` by depth (rendering only).
     public func setDebugDepthBuffer(_ enabled: Bool, forViewport id: String) {
-        let consumer = shared.withLock { state in
-            state.spatial.debugDepth[id] = enabled
-            return state.consumer
-        }
+        requireMainActor()
+        spatial.debugDepth[id] = enabled
         consumer?.setDebugDepthBuffer(enabled, forViewport: id)
     }
 
     /// World ray under a view point for `Viewport3D(id:)` (nil when the viewport is unknown).
     public func ray(at point: Point2D, inViewport id: String) -> Ray3D? {
+        guard let vp = latestScene?.viewports3D.first(where: { $0.id == id }) else { return nil }
         let time = GPUMotionClock.now()
-        return shared.withLock { state -> Ray3D? in
-            guard let scene = state.scene, let vp = scene.viewports3D.first(where: { $0.id == id }) else { return nil }
-            let spaces = state.spaces(at: time)
-            let base = Int(vp.parentGroup) < spaces.count ? spaces[Int(vp.parentGroup)] : .identity
-            let frame = base.toFlat(vp.frame)
-            let camera = state.spatial.camera(id: id, declared: vp.camera, at: time)
-            return camera.unprojectRay(screenPoint: Point2D(x: point.x - frame.x, y: point.y - frame.y),
-                                       viewport: frame.size)
-        }
+        let spaces = spaces(at: time)
+        let base = Int(vp.parentGroup) < spaces.count ? spaces[Int(vp.parentGroup)] : .identity
+        let frame = base.toFlat(vp.frame)
+        let camera = spatial.camera(id: id, declared: vp.camera, at: time)
+        return camera.unprojectRay(screenPoint: Point2D(x: point.x - frame.x, y: point.y - frame.y),
+                                   viewport: frame.size)
     }
 
     // MARK: - Focus
 
-    public var focusedID: String? { shared.withLock { $0.focusedID } }
+    public private(set) var focusedID: String?
 
-    private var focusedNode: AccessibilityNode? {
-        shared.withLock { state in
-            guard let id = state.focusedID else { return nil }
-            return state.scene?.accessibilityNodes.first { $0.focusID == id && $0.isEnabled }
-        }
+    private func focusableNode(_ id: String?) -> AccessibilityNode? {
+        guard let id else { return nil }
+        return latestScene?.accessibilityNodes.first { $0.focusID == id && $0.isEnabled }
     }
 
     public func setFocus(id: String?) {
-        let (consumer, scene) = shared.withLock { state in
-            state.focusedID = id.flatMap { key in
-                state.scene?.accessibilityNodes.contains { $0.focusID == key && $0.isEnabled } == true ? key : nil
-            }
-            return (state.consumer, state.scene)
-        }
-        if let node = focusedNode, node.scrollGroup > 0, let scene,
-           let region = scene.effectiveScrollRegions.first(where: { UInt32($0.groupId) == node.scrollGroup }) {
+        requireMainActor()
+        let node = focusableNode(id)
+        focusedID = node?.focusID
+        if let node, node.scrollGroup > 0,
+           let region = latestScene?.effectiveScrollRegions.first(where: { UInt32($0.groupId) == node.scrollGroup }) {
             // Scroll the innermost region just enough to reveal the node.
             let visible = region.viewport.intersected(with: region.clipRect)
             let current = scrollOffset(forRegion: region.id)
@@ -869,56 +694,47 @@ public final class SwiftalEngine: @unchecked Sendable {
     }
 
     public func activateFocus() -> Bool {
-        guard let press = focusedNode?.pressAction else { return false }
+        requireMainActor()
+        guard let press = focusableNode(focusedID)?.pressAction else { return false }
         press()
         return true
     }
 
     public func adjustFocus(_ delta: Int) -> Bool {
-        guard let adjust = focusedNode?.adjustAction else { return false }
+        requireMainActor()
+        guard let adjust = focusableNode(focusedID)?.adjustAction else { return false }
         adjust(delta)
         return true
     }
 
     // MARK: - Hit testing
 
-    private struct Snapshot {
-        let scene: RenderScene
-        let handlers: [UInt64: InteractionHandlers]
-        let spaces: [SpaceTransform]
-    }
-
-    private func snapshot() -> Snapshot? {
-        shared.withLock { state in
-            state.scene.map { Snapshot(scene: $0, handlers: state.handlers, spaces: state.spaces()) }
-        }
-    }
-
     /// Topmost hit region under `point` (view coordinates) with every scroll / transform group applied.
     public func hitRegion(at point: Point2D) -> HitRegion? {
-        guard let snap = snapshot() else { return nil }
-        return snap.scene.hitRegion(at: point, spaces: snap.spaces)
+        latestScene?.hitRegion(at: point, spaces: currentSpaces())
     }
 
     /// Routes a tap through the topmost hit region (zIndex, paint order, clip, scroll / transform groups)
     /// to its tap handler, `PickerButton` menu, or `TextField` editor. Returns `false` when nothing
-    /// actionable is hit. Thread-safe; handlers run synchronously on the calling thread.
+    /// actionable is hit. Handlers run synchronously.
     @discardableResult
     public func handleTap(at point: Point2D) -> Bool {
-        guard let snap = snapshot(), let region = snap.scene.hitRegion(at: point, spaces: snap.spaces) else { return false }
+        guard let region = hitRegion(at: point) else { return false }
         return activate(nodeID: region.nodeID)
     }
 
     /// Performs the primary action of `nodeID`: present its menu, begin text editing, or call its tap handler.
     @discardableResult
     public func activate(nodeID: UInt64) -> Bool {
-        guard let snap = snapshot(), let handlers = snap.handlers[nodeID] else { return false }
+        requireMainActor()
+        guard let handlers = handlers[nodeID] else { return false }
         if let menu = handlers.menu {
-            guard let present = shared.withLock({ $0.onPresentMenu }),
-                  let region = snap.scene.hitRegions.first(where: { $0.nodeID == nodeID }) else { return false }
-            let space = Int(region.scrollGroup) < snap.spaces.count ? snap.spaces[Int(region.scrollGroup)] : .identity
-            present(MenuRequest(nodeID: nodeID, frame: space.toView(region.frame), options: menu.options,
-                                selectedIndex: menu.selectedIndex, onSelect: menu.onSelect))
+            guard let onPresentMenu,
+                  let region = latestScene?.hitRegions.first(where: { $0.nodeID == nodeID }) else { return false }
+            let spaces = currentSpaces()
+            let space = Int(region.scrollGroup) < spaces.count ? spaces[Int(region.scrollGroup)] : .identity
+            onPresentMenu(MenuRequest(nodeID: nodeID, frame: space.toView(region.frame), options: menu.options,
+                                      selectedIndex: menu.selectedIndex, onSelect: menu.onSelect))
             return true
         }
         if let input = handlers.textInput { return beginTextEditing(id: input.id) }
@@ -928,23 +744,19 @@ public final class SwiftalEngine: @unchecked Sendable {
     }
 
     /// Updates hover state for a pointer position (`nil` = pointer left). Only the topmost hit region
-    /// is considered; enter / exit callbacks fire on the calling thread. Returns whether a hover target is active.
+    /// is considered; enter / exit callbacks fire synchronously. Returns whether a hover target is active.
     @discardableResult
     public func handleHover(at point: Point2D?) -> Bool {
-        let snap = snapshot()
-        let target: Hovered? = if let point, let snap, let region = snap.scene.hitRegion(at: point, spaces: snap.spaces),
-                                  let handler = snap.handlers[region.nodeID]?.hover {
+        requireMainActor()
+        let target: Hovered? = if let point, let region = hitRegion(at: point),
+                                  let handler = handlers[region.nodeID]?.hover {
             Hovered(nodeID: region.nodeID, handler: handler)
         } else {
             nil
         }
-        let previous = shared.withLock { state -> Hovered?? in
-            guard state.hovered?.nodeID != target?.nodeID else { return .none }
-            let previous = state.hovered
-            state.hovered = target
-            return .some(previous)
-        }
-        if case .some(let exited) = previous {
+        if hovered?.nodeID != target?.nodeID {
+            let exited = hovered
+            hovered = target
             exited?.handler(false)
             target?.handler(true)
         }
@@ -955,23 +767,22 @@ public final class SwiftalEngine: @unchecked Sendable {
 
     /// Routes one batch of changed contacts. Returns the IDs consumed by touch
     /// handlers so a host can send unclaimed input to its ordinary controls.
-    /// Handlers run synchronously on the calling thread, outside the engine lock.
+    /// Handlers run synchronously.
     @discardableResult
     public func handleTouches(_ events: [TouchEvent]) -> Set<UInt64> {
+        requireMainActor()
         guard !events.isEmpty else { return [] }
+        // Finish the old gesture before acquiring new contacts. A cancellation
+        // callback can itself change the scene or call cancelTouches().
         while true {
-            let (retired, batches) = shared.withLock { state -> (Bool, [UInt64: TouchRouter.Batch]) in
-                let cancelled = state.touchRouter.takeCancellations()
-                if !cancelled.isEmpty { return (true, cancelled) }
-                guard let scene = state.scene else { return (false, [:]) }
-                let spaces = state.spaces()
-                return (false, state.touchRouter.route(events, scene: scene, spaces: spaces, handlers: state.handlers))
-            }
-            // Finish the old gesture before acquiring new contacts. A cancellation
-            // callback can itself change the scene or call cancelTouches().
-            for batch in batches.values { batch.handler(batch.events) }
-            if !retired { return Set(batches.values.flatMap { $0.events.map(\.id) }) }
+            let cancelled = touchRouter.takeCancellations()
+            if cancelled.isEmpty { break }
+            for batch in cancelled.values { batch.handler(batch.events) }
         }
+        guard let scene = latestScene else { return [] }
+        let batches = touchRouter.route(events, scene: scene, spaces: currentSpaces(), handlers: handlers)
+        for batch in batches.values { batch.handler(batch.events) }
+        return Set(batches.values.flatMap { $0.events.map(\.id) })
     }
 
     /// End all active contacts, for example when a custom host leaves its window.
@@ -980,25 +791,21 @@ public final class SwiftalEngine: @unchecked Sendable {
     }
 
     package func cancelTouches(detachedOnly: Bool) {
-        let batches = shared.withLock { state in
-            if !detachedOnly { state.touchRouter.detachMissing(from: [:]) }
-            return state.touchRouter.takeCancellations()
-        }
-        for batch in batches.values { batch.handler(batch.events) }
+        requireMainActor()
+        if !detachedOnly { touchRouter.detachMissing(from: [:]) }
+        for batch in touchRouter.takeCancellations().values { batch.handler(batch.events) }
     }
 
     // MARK: - Pointer capture
 
     /// Node currently capturing the pointer (between `.began` and `.ended`), if any.
-    public var capturedNodeID: UInt64? { shared.withLock { $0.capture?.nodeID } }
+    public var capturedNodeID: UInt64? { capture?.nodeID }
 
     /// Cursor of the captured node (e.g. `.closedHand` while panning), if a press is captured.
     public var capturedCursor: PointerCursor? {
-        shared.withLock { state in
-            guard let capture = state.capture else { return nil }
-            if capture.panZoom != nil { return .closedHand }
-            return state.scene?.hitRegions.first { $0.nodeID == capture.nodeID }?.cursor
-        }
+        guard let capture else { return nil }
+        if capture.panZoom != nil { return .closedHand }
+        return latestScene?.hitRegions.first { $0.nodeID == capture.nodeID }?.cursor
     }
 
     /// Routes a raw pointer event (view coordinates). `.began` hit-tests the topmost pressable region and,
@@ -1006,57 +813,52 @@ public final class SwiftalEngine: @unchecked Sendable {
     /// phases go to the captured node wherever the pointer is. Returns whether a captured node handled it.
     @discardableResult
     public func handlePointer(_ event: PointerEvent) -> Bool {
+        let spaces = currentSpaces()
         if event.phase == .began {
-            guard let snap = snapshot() else { return false }
-            let region = snap.scene.hitRegion(at: event.location, spaces: snap.spaces) { region in
-                guard let h = snap.handlers[region.nodeID] else { return false }
+            guard let scene = latestScene else { return false }
+            let region = scene.hitRegion(at: event.location, spaces: spaces) { [handlers] region in
+                guard let h = handlers[region.nodeID] else { return false }
                 return event.button == .left ? h.takesPress : (h.pointer != nil || h.rightClick != nil)
             }
-            guard let region, let handlers = snap.handlers[region.nodeID],
+            guard let region, let handlers = handlers[region.nodeID],
                   handlers.pointer != nil || (handlers.panZoom != nil && event.button == .left) else {
-                shared.withLock { $0.capture = nil }
+                capture = nil
                 return false
             }
-            shared.withLock { state in
-                state.capture = Capture(nodeID: region.nodeID, button: event.button, frame: region.frame,
-                                        space: region.scrollGroup, handler: handlers.pointer,
-                                        panZoom: handlers.pointer == nil ? handlers.panZoom : nil,
-                                        clickCount: event.clickCount, last: event.location)
-            }
+            capture = Capture(nodeID: region.nodeID, button: event.button, frame: region.frame,
+                              space: region.scrollGroup, handler: handlers.pointer,
+                              panZoom: handlers.pointer == nil ? handlers.panZoom : nil,
+                              clickCount: event.clickCount, last: event.location)
         }
-        let routed = shared.withLock { state -> (Capture, Point2D, SpaceTransform)? in
-            guard var capture = state.capture, capture.button == event.button || event.phase == .cancelled else {
-                return nil
-            }
-            let delta = Point2D(x: event.location.x - capture.last.x, y: event.location.y - capture.last.y)
-            capture.last = event.location
-            state.capture = event.phase == .ended || event.phase == .cancelled ? nil : capture
-            let spaces = state.spaces()
-            let space = Int(capture.space) < spaces.count ? spaces[Int(capture.space)] : .identity
-            return (capture, delta, space)
+        guard let captured = capture, captured.button == event.button || event.phase == .cancelled else { return false }
+        let delta = Point2D(x: event.location.x - captured.last.x, y: event.location.y - captured.last.y)
+        if event.phase == .ended || event.phase == .cancelled {
+            capture = nil
+        } else {
+            capture?.last = event.location
         }
-        guard let (capture, delta, space) = routed else { return false }
-        if let spec = capture.panZoom {
+        if let spec = captured.panZoom {
             if event.phase == .changed { panZoom(spec, pan: delta) }
             return true
         }
+        let space = Int(captured.space) < spaces.count ? spaces[Int(captured.space)] : .identity
         let content = space.toContent(event.location)
         var routedEvent = event
-        routedEvent.localLocation = Point2D(x: content.x - capture.frame.x, y: content.y - capture.frame.y)
+        routedEvent.localLocation = Point2D(x: content.x - captured.frame.x, y: content.y - captured.frame.y)
         routedEvent.delta = event.phase == .began ? .zero : delta
-        routedEvent.nodeSize = capture.frame.size
-        routedEvent.clickCount = event.phase == .began ? event.clickCount : capture.clickCount
-        capture.handler?(routedEvent)
+        routedEvent.nodeSize = captured.frame.size
+        routedEvent.clickCount = event.phase == .began ? event.clickCount : captured.clickCount
+        captured.handler?(routedEvent)
         return true
     }
 
     /// Secondary click: the topmost pressable region's `.onRightClick` handler (view-space point).
     @discardableResult
     public func handleRightClick(at point: Point2D, modifiers: KeyModifiers = []) -> Bool {
-        guard let snap = snapshot(), let region = snap.scene.hitRegion(at: point, spaces: snap.spaces, where: { region in
-            guard let h = snap.handlers[region.nodeID] else { return false }
+        guard let region = latestScene?.hitRegion(at: point, spaces: currentSpaces(), where: { [handlers] region in
+            guard let h = handlers[region.nodeID] else { return false }
             return h.takesPress || h.rightClick != nil
-        }), let handler = snap.handlers[region.nodeID]?.rightClick else { return false }
+        }), let handler = handlers[region.nodeID]?.rightClick else { return false }
         handler(point, modifiers)
         return true
     }
@@ -1068,11 +870,12 @@ public final class SwiftalEngine: @unchecked Sendable {
     /// in the scroll direction (scroll chaining to enclosing regions). Returns whether it was consumed.
     @discardableResult
     public func handleScroll(_ event: ScrollEvent) -> Bool {
-        guard let snap = snapshot() else { return false }
+        guard let scene = latestScene else { return false }
+        let spaces = currentSpaces()
         let point = event.location
-        let containing = snap.scene.effectiveScrollRegions.filter { region in
+        let containing = scene.effectiveScrollRegions.filter { region in
             let id = Int(region.groupId)
-            return id < snap.spaces.count && snap.spaces[id].clip.contains(point)
+            return id < spaces.count && spaces[id].clip.contains(point)
                 && region.maxOffset != .zero
         }.sorted { ($0.zIndex, $0.groupId) > ($1.zIndex, $1.groupId) }
         let offsets = containing.map { scrollOffset(forRegion: $0.id) }
@@ -1091,12 +894,12 @@ public final class SwiftalEngine: @unchecked Sendable {
             }
         }
         let innermost = target ?? containing.first
-        let custom = snap.scene.hitRegion(at: point, spaces: snap.spaces) { region in
-            guard let h = snap.handlers[region.nodeID], h.scroll != nil || h.panZoom != nil else { return false }
+        let custom = scene.hitRegion(at: point, spaces: spaces) { [handlers] region in
+            guard let h = handlers[region.nodeID], h.scroll != nil || h.panZoom != nil else { return false }
             guard let innermost else { return true }
-            return snap.scene.spaceChain(region.scrollGroup).contains(innermost.groupId)
+            return scene.spaceChain(region.scrollGroup).contains(innermost.groupId)
         }
-        if let custom, let handlers = snap.handlers[custom.nodeID] {
+        if let custom, let handlers = handlers[custom.nodeID] {
             if let scroll = handlers.scroll {
                 scroll(event)
             } else if let spec = handlers.panZoom {
@@ -1116,16 +919,17 @@ public final class SwiftalEngine: @unchecked Sendable {
     /// Routes a pinch to the topmost `.onMagnify` / interactive `TransformGroup` (captured until `.ended`).
     @discardableResult
     public func handleMagnify(_ event: MagnifyEvent) -> Bool {
-        var target = shared.withLock { $0.magnify }
+        requireMainActor()
+        var target = magnify
         if event.phase == .began || target == nil {
-            guard let snap = snapshot(), let region = snap.scene.hitRegion(at: event.location, spaces: snap.spaces, where: {
-                snap.handlers[$0.nodeID]?.magnify != nil || snap.handlers[$0.nodeID]?.panZoom != nil
-            }), let handlers = snap.handlers[region.nodeID] else { return false }
+            guard let region = latestScene?.hitRegion(at: event.location, spaces: currentSpaces(), where: { [handlers] in
+                handlers[$0.nodeID]?.magnify != nil || handlers[$0.nodeID]?.panZoom != nil
+            }), let handlers = handlers[region.nodeID] else { return false }
             target = MagnifyCapture(nodeID: region.nodeID, handler: handlers.magnify,
                                     panZoom: handlers.magnify == nil ? handlers.panZoom : nil)
         }
         guard let target else { return false }
-        shared.withLock { $0.magnify = event.phase == .ended || event.phase == .cancelled ? nil : target }
+        magnify = event.phase == .ended || event.phase == .cancelled ? nil : target
         if let handler = target.handler {
             handler(event)
         } else if let spec = target.panZoom {
@@ -1136,28 +940,19 @@ public final class SwiftalEngine: @unchecked Sendable {
 
     // MARK: - Menus
 
-    /// Presents `PickerButton` menus (host installs an `NSMenu` presenter). Called on the tapping thread.
-    public var onPresentMenu: (@Sendable (MenuRequest) -> Void)? {
-        get { shared.withLock { $0.onPresentMenu } }
-        set { shared.withLock { $0.onPresentMenu = newValue } }
-    }
+    /// Presents `PickerButton` menus (host installs an `NSMenu` presenter).
+    public var onPresentMenu: (@MainActor @Sendable (MenuRequest) -> Void)?
 
     // MARK: - Text input portal
 
     /// `TextField` / `TextArea` currently edited through the host's native field editor.
-    public var editingTextInputID: String? { shared.withLock { $0.editingTextInputID } }
+    public private(set) var editingTextInputID: String?
 
-    /// Host hook: show a native editor for the region (main thread when driven by the host).
-    public var onBeginTextEditing: (@Sendable (TextInputRegion) -> Void)? {
-        get { shared.withLock { $0.onBeginTextEditing } }
-        set { shared.withLock { $0.onBeginTextEditing = newValue } }
-    }
+    /// Host hook: show a native editor for the region.
+    public var onBeginTextEditing: (@MainActor @Sendable (TextInputRegion) -> Void)?
 
     /// Host hook: tear down the native editor for the region id.
-    public var onEndTextEditing: (@Sendable (String) -> Void)? {
-        get { shared.withLock { $0.onEndTextEditing } }
-        set { shared.withLock { $0.onEndTextEditing = newValue } }
-    }
+    public var onEndTextEditing: (@MainActor @Sendable (String) -> Void)?
 
     public func textInputRegion(id: String) -> TextInputRegion? {
         latestScene?.textInputRegions.first { $0.id == id }
@@ -1167,35 +962,32 @@ public final class SwiftalEngine: @unchecked Sendable {
     @discardableResult
     public func beginTextEditing(id: String) -> Bool {
         guard let region = textInputRegion(id: id) else { return false }
-        let (previous, begin, end) = shared.withLock { state in
-            let previous = state.editingTextInputID
-            state.editingTextInputID = id
-            return (previous, state.onBeginTextEditing, state.onEndTextEditing)
-        }
-        if let previous, previous != id { end?(previous) }
+        let previous = editingTextInputID
+        editingTextInputID = id
+        if let previous, previous != id { onEndTextEditing?(previous) }
         if previous != id { invalidate() }
-        begin?(region)
+        onBeginTextEditing?(region)
         return true
     }
 
     /// Forwards an edit from the native editor to the field's `onChange`.
     public func updateTextInput(id: String, text: String) {
-        shared.withLock { $0.textInputs[id]?.onChange }?(text)
+        requireMainActor()
+        published?.textInputs[id]?.onChange?(text)
     }
 
     /// Forwards Return from the native editor to the field's `onCommit`.
     public func commitTextInput(id: String, text: String) {
-        shared.withLock { $0.textInputs[id]?.onCommit }?(text)
+        requireMainActor()
+        published?.textInputs[id]?.onCommit?(text)
     }
 
     /// Ends editing (blur, Escape, click outside); the GPU text reappears on the next pass.
     public func endTextEditing() {
-        let (ended, callback) = shared.withLock { state in
-            defer { state.editingTextInputID = nil }
-            return (state.editingTextInputID, state.onEndTextEditing)
-        }
-        guard let ended else { return }
+        requireMainActor()
+        guard let ended = editingTextInputID else { return }
+        editingTextInputID = nil
         invalidate()
-        callback?(ended)
+        onEndTextEditing?(ended)
     }
 }

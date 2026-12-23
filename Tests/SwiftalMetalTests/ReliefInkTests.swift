@@ -10,7 +10,7 @@ import Testing
 struct ReliefInkTests {
     private let material = ReliefInk(pattern: .descending, center: [64, 64], unit: 8, amount: 1, animated: true)
 
-    private func scene(_ ink: ReliefInk? = nil, weight: Float = 1) -> RenderScene {
+    private func scene(_ ink: ReliefInk? = nil, weight: Float = 1) async -> RenderScene {
         let view = Viewport3D(id: "stage", depthBuffer: .enabled) {
             Scene3D(id: "plate") { _ in
                 var mesh = Mesh3D.box(center: [64, 64, 0], size: [104, 104, 4],
@@ -20,15 +20,15 @@ struct ReliefInkTests {
                 return mesh
             }
         }
-        return SwiftalEngine(root: view, viewport: .init(width: 128, height: 128), scale: 1).buildSceneSync()
+        return await SwiftalEngine(root: view, viewport: .init(width: 128, height: 128), scale: 1).buildScene()
     }
 
     private func renderer() throws -> MetalBackgroundRenderer {
         try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
     }
 
-    @Test func materialReachesMeshUniforms() throws {
-        let original = scene()
+    @Test func materialReachesMeshUniforms() async throws {
+        let original = await scene()
         #expect(original.meshes3D.first?.mesh.reliefInk == nil)
         func uniforms(_ scene: RenderScene, reduced: Bool = false) throws -> MeshUniforms {
             let spaces = scene.resolveSpaces(scrollOffset: { _ in .zero }, transform: { $0.declared })
@@ -40,21 +40,21 @@ struct ReliefInkTests {
         for (index, pattern) in ReliefInk.Pattern.allCases.enumerated() {
             var ink = material
             ink.pattern = pattern
-            let values = try uniforms(scene(ink))
+            let values = try await uniforms(scene(ink))
             #expect(values.ink == [64, 64, 8, 1])
             #expect(values.inkMode == [Float(index + 1), 1, 0, 0])
-            #expect(try uniforms(scene(ink), reduced: true).inkMode.y == 0)
+            #expect(try await uniforms(scene(ink), reduced: true).inkMode.y == 0)
         }
         var invalid = material
         invalid.unit = .nan
-        #expect(try uniforms(scene(invalid)).inkMode == .zero)
+        #expect(try await uniforms(scene(invalid)).inkMode == .zero)
     }
 
-    @Test func particlesOnlyLeavesHolesAndRevealsObjectsBehindThePlate() throws {
+    @Test func particlesOnlyLeavesHolesAndRevealsObjectsBehindThePlate() async throws {
         let renderer = try renderer()
         var ink = material
         ink.particlesOnly = true
-        let cutout = scene(ink)
+        let cutout = await scene(ink)
         let plateIndex = try #require(cutout.meshes3D.firstIndex { $0.id == "plate" })
         var back = cutout.meshes3D[plateIndex]
         back.id = "back"
@@ -89,12 +89,12 @@ struct ReliefInkTests {
         #expect(empty.elementsEqual(background))
     }
 
-    @Test func glyphOverlayUsesOnlyTheNearestSurfaceAndPreservesUnmarkedPixels() throws {
+    @Test func glyphOverlayUsesOnlyTheNearestSurfaceAndPreservesUnmarkedPixels() async throws {
         let renderer = try renderer()
         var ink = material
         ink.glyphOverlay = true
         ink.pattern = .counterflow
-        var plate = scene(ink)
+        var plate = await scene(ink)
         plate.clearColor = ColorRGBA(hex: 0x334455)
         for i in plate.meshes3D[0].mesh.vertices.indices {
             let front = plate.meshes3D[0].mesh.vertices[i].normal.z > 0
@@ -130,21 +130,21 @@ struct ReliefInkTests {
         #expect(try draw(plate, 0) == background)
     }
 
-    @Test func requestsFramesOnlyForAnimatedVisibleInk() throws {
+    @Test func requestsFramesOnlyForAnimatedVisibleInk() async throws {
         let renderer = try renderer()
-        renderer.submit(scene: scene())
+        await renderer.submit(scene: scene())
         #expect(!renderer.isAnimating)
-        renderer.submit(scene: scene(material, weight: 0))
+        await renderer.submit(scene: scene(material, weight: 0))
         #expect(!renderer.isAnimating)
         var ink = material
         ink.amount = 0
-        renderer.submit(scene: scene(ink))
+        await renderer.submit(scene: scene(ink))
         #expect(!renderer.isAnimating)
         ink.amount = 1
         ink.animated = false
-        renderer.submit(scene: scene(ink))
+        await renderer.submit(scene: scene(ink))
         #expect(!renderer.isAnimating)
-        renderer.submit(scene: scene(material))
+        await renderer.submit(scene: scene(material))
         #expect(renderer.isAnimating)
         renderer.setDebugDepthBuffer(true, forViewport: "stage")
         #expect(!renderer.isAnimating)
@@ -156,11 +156,11 @@ struct ReliefInkTests {
         #expect(!renderer.isAnimating)
         renderer.setScreenEffect(.off)
         #expect(renderer.isAnimating)
-        renderer.submit(scene: scene())
+        await renderer.submit(scene: scene())
         #expect(!renderer.isAnimating)
     }
 
-    @Test func patternsAnimateWithoutAffectingDepthOrZeroWeight() throws {
+    @Test func patternsAnimateWithoutAffectingDepthOrZeroWeight() async throws {
         let renderer = try renderer()
         func pixels(_ scene: RenderScene, _ time: Double, depth: Bool = false, reduced: Bool = false) throws -> Data {
             var fx = CRTScreenEffect.off
@@ -169,14 +169,14 @@ struct ReliefInkTests {
                                                      debugDepthViewports: depth ? ["stage"] : [])
             return image.dataProvider!.data! as Data
         }
-        let base = try pixels(scene(), 0)
-        #expect(try pixels(scene(material, weight: 0), 3) == base)
-        #expect(try pixels(scene(material), 3, depth: true) == pixels(scene(), 0, depth: true))
+        let base = try await pixels(scene(), 0)
+        #expect(try await pixels(scene(material, weight: 0), 3) == base)
+        #expect(try await pixels(scene(material), 3, depth: true) == pixels(scene(), 0, depth: true))
         var seen = Set<Data>()
         for pattern in ReliefInk.Pattern.allCases {
             var ink = material
             ink.pattern = pattern
-            let target = scene(ink)
+            let target = await scene(ink)
             let first = try pixels(target, 0)
             #expect(first != base)
             #expect(seen.insert(first).inserted)
@@ -184,7 +184,7 @@ struct ReliefInkTests {
             #expect(try pixels(target, 256) == first)
             #expect(try pixels(target, 0.75, reduced: true) == first)
             ink.animated = false
-            #expect(try pixels(scene(ink), 0.75) == first)
+            #expect(try await pixels(scene(ink), 0.75) == first)
         }
     }
 }
@@ -192,7 +192,7 @@ struct ReliefInkTests {
 extension ReliefInkTests {
     /// The front face is parallel to the viewport. Exclude its silhouette so
     /// that static edges cannot dominate the motion estimate. Y grows down.
-    @Test(arguments: [false, true]) func inkMovesInTheDeclaredVerticalDirection(particlesOnly: Bool) throws {
+    @Test(arguments: [false, true]) func inkMovesInTheDeclaredVerticalDirection(particlesOnly: Bool) async throws {
         let renderer = try renderer()
         func intensity(_ scene: RenderScene, at time: Double) throws -> [Double] {
             let image = try renderer.renderOffscreen(scene: scene, animationClock: time)
@@ -210,7 +210,7 @@ extension ReliefInkTests {
             ink.pattern = pattern
             ink.unit = 2
             ink.particlesOnly = particlesOnly
-            let plate = scene(ink)
+            let plate = await scene(ink)
             let first = try intensity(plate, at: 0)
             let next = try intensity(plate, at: 0.25)
             // Each strip can move at a different speed. Compare normalized

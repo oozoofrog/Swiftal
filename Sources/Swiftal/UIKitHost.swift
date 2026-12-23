@@ -41,21 +41,17 @@ public final class SwiftalHostView: UIView {
             engine?.setViewport(size, scale: scale)
         }
         engine.onBeginTextEditing = { [weak self] region in
-            Task { @MainActor in
-                guard let self else { return }
-                self.editor.begin(region, in: self)
-                self.updateElements()
-            }
+            guard let self else { return }
+            editor.begin(region, in: self)
+            updateElements()
         }
         engine.onEndTextEditing = { [weak self] id in
-            Task { @MainActor in
-                guard let self, self.editor.id == id, self.engine.editingTextInputID != id else { return }
-                self.editor.remove()
-                self.updateElements()
-            }
+            guard let self, editor.id == id, engine.editingTextInputID != id else { return }
+            editor.remove()
+            updateElements()
         }
         engine.onGeometryChange = { [weak self] in
-            Task { @MainActor in self?.updateElements() }
+            self?.updateElements()
         }
     }
 
@@ -254,7 +250,7 @@ private final class SceneElement: UIAccessibilityElement {
 #if os(tvOS) || os(visionOS)
 @MainActor
 private final class FocusTarget: UIButton {
-    var action: (@Sendable () -> Void)?
+    var action: (@MainActor @Sendable () -> Void)?
     var focus: ((Bool) -> Void)?
     @objc func press() { action?() }
 

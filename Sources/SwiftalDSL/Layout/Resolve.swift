@@ -1,12 +1,9 @@
 import SwiftalCore
 
-/// Built-in views lower themselves straight into layout nodes instead of evaluating `body`.
-protocol ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode])
-}
+typealias ResolveContext = _ResolveContext
 
 /// Inherited, per-subtree state while lowering a view tree (structural identity + text environment).
-struct ResolveContext {
+public struct _ResolveContext {
     var identity: UInt64
     var foreground: ColorRGBA = .text
     var font: FontSpec = .body
@@ -14,11 +11,11 @@ struct ResolveContext {
     var lineLimit: Int??
     var truncationMode: TextTruncationMode?
     var textAlignment: TextAlignment = .leading
-    let measurer: any TextMeasurer
+    let sizer: TextSizer
 
-    init(identity: UInt64 = Identity.root, measurer: any TextMeasurer) {
+    init(identity: UInt64 = Identity.root, sizer: TextSizer) {
         self.identity = identity
-        self.measurer = measurer
+        self.sizer = sizer
     }
 
     /// Context for the `index`-th structural child.
@@ -43,22 +40,19 @@ struct ResolveContext {
 }
 
 /// Lowers any view: built-ins resolve directly, composite views recurse into `body`.
-func resolveView<V: SwiftalView>(_ view: V, _ context: ResolveContext, into nodes: inout [LayoutNode]) {
-    if let builtin = view as? any ResolvableView {
-        builtin.resolve(context, into: &nodes)
-        return
+@inline(__always)
+func resolveView<V: SwiftalView>(_ view: V, _ context: ResolveContext, into nodes: inout [LayoutNode]) async {
+    if let leaf = view._leaf(context) {
+        nodes.append(leaf)
+    } else {
+        await view._resolve(context, into: &nodes)
     }
-    guard V.Body.self != Never.self else {
-        assertionFailure("\(V.self) declares Body == Never but is not a built-in SwiftalView")
-        return
-    }
-    resolveView(view.body, context, into: &nodes)
 }
 
 /// Resolves a view that must occupy a single layout slot (wrapping siblings in a `ZStack`).
-func resolveSingle<V: SwiftalView>(_ view: V, _ context: ResolveContext, alignment: Alignment = .center) -> LayoutNode? {
+func resolveSingle<V: SwiftalView>(_ view: V, _ context: ResolveContext, alignment: Alignment = .center) async -> LayoutNode? {
     var nodes: [LayoutNode] = []
-    resolveView(view, context, into: &nodes)
+    await resolveView(view, context, into: &nodes)
     switch nodes.count {
     case 0: return nil
     case 1: return nodes[0]

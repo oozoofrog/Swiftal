@@ -76,7 +76,7 @@ struct StratumCard: SwiftalView {
     let index: Int
     let layer: Strata.Layer
     let stream: GPURingStream
-    let onFocus: @Sendable () -> Void
+    let onFocus: @MainActor @Sendable () -> Void
 
     var body: some SwiftalView {
         let accent = layer.accent
@@ -120,8 +120,8 @@ struct StratumCard: SwiftalView {
 
 struct StrataScene: SwiftalView {
     let model: Demo3DModel
-    let onFocus: @Sendable (Int) -> Void
-    let onOrbit: @Sendable (PointerEvent) -> Void
+    let onFocus: @MainActor @Sendable (Int) -> Void
+    let onOrbit: @MainActor @Sendable (PointerEvent) -> Void
 
     var body: some SwiftalView {
         Viewport3D(id: "strata") {
@@ -231,7 +231,7 @@ struct MeshScene: SwiftalView {
 
 // MARK: - Headless snapshots
 
-func render3DSnapshots(to directory: String) throws {
+@MainActor func render3DSnapshots(to directory: String) async throws {
     let model = Demo3DModel()
     let viewport = Strata.snapshotViewport
     let strata = StrataScene(model: model, onFocus: { _ in }, onOrbit: { _ in })
@@ -242,7 +242,7 @@ func render3DSnapshots(to directory: String) throws {
          ["mesh": Camera3D.standard2D(viewport: viewport).orbited(yaw: 0.32, pitch: -0.16)]),
     ]
     for (name, view, cameras) in shots {
-        let result = try renderSnapshot(view, viewport: viewport, cameras: cameras, streams: model.streams)
+        let result = try await renderSnapshot(view, viewport: viewport, cameras: cameras, streams: model.streams)
         let path = URL(fileURLWithPath: directory).appendingPathComponent(name).path
         try savePNG(result.image, to: path)
         print(String(format: "%@: %dx%d px | viewports %d | surfaces %d | meshes %d (%d tris, %d segs) | draw calls %d | GPU %.3f ms",
@@ -255,19 +255,19 @@ func render3DSnapshots(to directory: String) throws {
 }
 
 private func renderSnapshot(_ view: any SwiftalView, viewport: Size2D, cameras: [String: Camera3D],
-                            streams: [GPURingStream]) throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
-    func open<V: SwiftalView>(_ root: V) throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
-        try SwiftalSnapshot.render(root: root, viewport: viewport, scale: 2, clearColor: .ground, streams: streams,
+                            streams: [GPURingStream]) async throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
+    func open<V: SwiftalView>(_ root: V) async throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
+        try await SwiftalSnapshot.render(root: root, viewport: viewport, scale: 2, clearColor: .ground, streams: streams,
                                    cameras: cameras)
     }
-    return try open(view)
+    return try await open(view)
 }
 
 /// Renders a 12-second (360-frame @ 30 fps) 2× Retina 1920×1120 Metal demonstration sequence:
 ///   0..119:   Multi-Strata 3D orbit (front → right 3D side → left 3D side → center) with live GPU sparklines & arcs
 ///   120..239: Z-depth focus flights through STRATUM 01 → STRATUM 02 → STRATUM 03 → 3D overview
 ///   240..359: 2-Pass Opaque 3D Mesh + Depth-Tested Glass & VFX (360° chassis spin + orbit + Depth Buffer X-ray pass)
-func render3DVideoFrames(to directory: String) throws {
+@MainActor func render3DVideoFrames(to directory: String) async throws {
     let model = Demo3DModel()
     let viewport = Strata.snapshotViewport
     let strata = StrataScene(model: model, onFocus: { _ in }, onOrbit: { _ in })
@@ -284,81 +284,79 @@ func render3DVideoFrames(to directory: String) throws {
 
     let totalFrames = 360
     for i in 0..<totalFrames {
-        try autoreleasepool {
-            let clock = Double(i) / 30.0
-            let phase = Float(i) * 0.14
-            for (k, stream) in model.streams.enumerated() {
-                let t = phase + Float(k) * 1.7
-                stream.push(48 + sin(t) * 22 + cos(t * 2.6) * 9)
-            }
-
-            let img: CGImage
-            if i < 120 {
-                // Act 1: Smooth 3D orbit around the 3 Z-strata
-                let u = Float(i) / 120.0
-                let yaw: Float
-                let pitch: Float
-                if u < 0.35 {
-                    let e = ease(u / 0.35)
-                    yaw = 0.68 * e
-                    pitch = -0.22 * e
-                } else if u < 0.72 {
-                    let e = ease((u - 0.35) / 0.37)
-                    yaw = 0.68 - 1.18 * e
-                    pitch = -0.22 + 0.34 * e
-                } else {
-                    let e = ease((u - 0.72) / 0.28)
-                    yaw = -0.50 * (1 - e)
-                    pitch = 0.12 * (1 - e)
-                }
-                let cam = base.orbited(yaw: yaw, pitch: pitch)
-                img = try SwiftalSnapshot.render(
-                    root: strata, viewport: viewport, scale: 2, clearColor: .ground,
-                    streams: model.streams, animationClock: clock, cameras: ["strata": cam]
-                ).image
-            } else if i < 240 {
-                // Act 2: Smooth Z-depth focus flights through all 3 strata
-                let s = i - 120
-                let cam: Camera3D
-                switch s {
-                case 0..<26:
-                    cam = base.interpolated(to: fFront, t: ease(Float(s) / 25.0))
-                case 26..<36:
-                    cam = fFront
-                case 36..<62:
-                    cam = fFront.interpolated(to: fMid, t: ease(Float(s - 36) / 25.0))
-                case 62..<72:
-                    cam = fMid
-                case 72..<96:
-                    cam = fMid.interpolated(to: fBack, t: ease(Float(s - 72) / 23.0))
-                default:
-                    let overview = Strata.sideCamera(viewport: viewport)
-                    cam = fBack.interpolated(to: overview, t: ease(Float(s - 96) / 23.0))
-                }
-                img = try SwiftalSnapshot.render(
-                    root: strata, viewport: viewport, scale: 2, clearColor: .ground,
-                    streams: model.streams, animationClock: clock, cameras: ["strata": cam]
-                ).image
-            } else {
-                // Act 3: 2-Pass Metal Opaque 3D Mesh + Depth-Tested Glass & Additive VFX + Depth Buffer X-ray
-                let s = i - 240
-                let u = Float(s) / 120.0
-                let yaw = 0.24 + sin(u * .pi * 2) * 0.42
-                let pitch = -0.18 + cos(u * .pi * 2) * 0.12
-                let cam = base.orbited(yaw: yaw, pitch: pitch)
-                let spin = Transform3D(rotationEuler: SIMD3(0, u * .pi * 2, 0))
-                let debugDepth: Set<String> = (s >= 56 && s < 90) ? ["mesh"] : []
-                img = try SwiftalSnapshot.render(
-                    root: mesh, viewport: viewport, scale: 2, clearColor: .ground,
-                    animationClock: clock, cameras: ["mesh": cam],
-                    spatialTransforms: ["chassis": spin],
-                    debugDepthViewports: debugDepth
-                ).image
-            }
-            let file = String(format: "frame_%04d.png", i)
-            let path = URL(fileURLWithPath: directory).appendingPathComponent(file).path
-            try savePNG(img, to: path)
+        let clock = Double(i) / 30.0
+        let phase = Float(i) * 0.14
+        for (k, stream) in model.streams.enumerated() {
+            let t = phase + Float(k) * 1.7
+            stream.push(48 + sin(t) * 22 + cos(t * 2.6) * 9)
         }
+
+        let img: CGImage
+        if i < 120 {
+            // Act 1: Smooth 3D orbit around the 3 Z-strata
+            let u = Float(i) / 120.0
+            let yaw: Float
+            let pitch: Float
+            if u < 0.35 {
+                let e = ease(u / 0.35)
+                yaw = 0.68 * e
+                pitch = -0.22 * e
+            } else if u < 0.72 {
+                let e = ease((u - 0.35) / 0.37)
+                yaw = 0.68 - 1.18 * e
+                pitch = -0.22 + 0.34 * e
+            } else {
+                let e = ease((u - 0.72) / 0.28)
+                yaw = -0.50 * (1 - e)
+                pitch = 0.12 * (1 - e)
+            }
+            let cam = base.orbited(yaw: yaw, pitch: pitch)
+            img = try await SwiftalSnapshot.render(
+                root: strata, viewport: viewport, scale: 2, clearColor: .ground,
+                streams: model.streams, animationClock: clock, cameras: ["strata": cam]
+            ).image
+        } else if i < 240 {
+            // Act 2: Smooth Z-depth focus flights through all 3 strata
+            let s = i - 120
+            let cam: Camera3D
+            switch s {
+            case 0..<26:
+                cam = base.interpolated(to: fFront, t: ease(Float(s) / 25.0))
+            case 26..<36:
+                cam = fFront
+            case 36..<62:
+                cam = fFront.interpolated(to: fMid, t: ease(Float(s - 36) / 25.0))
+            case 62..<72:
+                cam = fMid
+            case 72..<96:
+                cam = fMid.interpolated(to: fBack, t: ease(Float(s - 72) / 23.0))
+            default:
+                let overview = Strata.sideCamera(viewport: viewport)
+                cam = fBack.interpolated(to: overview, t: ease(Float(s - 96) / 23.0))
+            }
+            img = try await SwiftalSnapshot.render(
+                root: strata, viewport: viewport, scale: 2, clearColor: .ground,
+                streams: model.streams, animationClock: clock, cameras: ["strata": cam]
+            ).image
+        } else {
+            // Act 3: 2-Pass Metal Opaque 3D Mesh + Depth-Tested Glass & Additive VFX + Depth Buffer X-ray
+            let s = i - 240
+            let u = Float(s) / 120.0
+            let yaw = 0.24 + sin(u * .pi * 2) * 0.42
+            let pitch = -0.18 + cos(u * .pi * 2) * 0.12
+            let cam = base.orbited(yaw: yaw, pitch: pitch)
+            let spin = Transform3D(rotationEuler: SIMD3(0, u * .pi * 2, 0))
+            let debugDepth: Set<String> = (s >= 56 && s < 90) ? ["mesh"] : []
+            img = try await SwiftalSnapshot.render(
+                root: mesh, viewport: viewport, scale: 2, clearColor: .ground,
+                animationClock: clock, cameras: ["mesh": cam],
+                spatialTransforms: ["chassis": spin],
+                debugDepthViewports: debugDepth
+            ).image
+        }
+        let file = String(format: "frame_%04d.png", i)
+        let path = URL(fileURLWithPath: directory).appendingPathComponent(file).path
+        try savePNG(img, to: path)
     }
     print("Rendered \(totalFrames) 2x Retina 3D Metal frames to \(directory)")
 }
@@ -437,8 +435,8 @@ final class Demo3DController {
 
 struct Demo3DRoot: SwiftalView {
     let model: Demo3DModel
-    let onFocus: @Sendable (Int) -> Void
-    let onOrbit: @Sendable (PointerEvent) -> Void
+    let onFocus: @MainActor @Sendable (Int) -> Void
+    let onOrbit: @MainActor @Sendable (PointerEvent) -> Void
 
     var body: some SwiftalView {
         VStack(alignment: .leading, spacing: 0) {
@@ -468,8 +466,8 @@ struct Demo3DRoot: SwiftalView {
 func make3DHost(model: Demo3DModel, controller: Demo3DController) throws -> SwiftalHostView {
     let host = try SwiftalHostView(root: Demo3DRoot(
         model: model,
-        onFocus: { index in MainActor.assumeIsolated { controller.focus(index) } },
-        onOrbit: { event in MainActor.assumeIsolated { controller.orbit(event) } }))
+        onFocus: { index in controller.focus(index) },
+        onOrbit: { event in controller.orbit(event) }))
     controller.host = host
     host.onKeyDown = { event in
         switch event.charactersIgnoringModifiers?.lowercased() {
@@ -906,13 +904,13 @@ struct TopViewCutawayScene: SwiftalView {
 
 /// Renders the 10 s top-view sequence (300 PNG frames @ 30 fps, 840 × 1360 px) from ONE layout pass: every
 /// frame only changes the camera's off-axis head shift and the strata transforms.
-func renderTopViewVideo(to directory: String) throws {
+@MainActor func renderTopViewVideo(to directory: String) async throws {
     let model = TopViewModel()
     let renderer = try MetalBackgroundRenderer()
     for stream in model.streams { renderer.registerStream(stream) }
     let engine = SwiftalEngine(root: TopViewCutawayScene(model: model), consumer: renderer,
                                viewport: TopView.viewport, scale: 2, clearColor: .ground)
-    let scene = engine.buildSceneSync()
+    let scene = await engine.buildScene()
     let camera = TopView.camera
     var gpu = [Double]()
     for f in 0..<300 {

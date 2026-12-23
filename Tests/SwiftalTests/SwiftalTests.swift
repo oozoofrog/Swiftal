@@ -37,7 +37,7 @@ private struct EndToEndHUD: SwiftalView {
     }
 }
 
-@Test func endToEndDSLToMetalOffscreenAndZeroLayoutStreamUpdate() throws {
+@Test @MainActor func endToEndDSLToMetalOffscreenAndZeroLayoutStreamUpdate() async throws {
     guard MTLCreateSystemDefaultDevice() != nil else { return }
     let active = Signal(false)
     let stream = GPURingStream(capacity: 32, minValue: 0, maxValue: 100)
@@ -53,7 +53,7 @@ private struct EndToEndHUD: SwiftalView {
         clearColor: .ground
     )
 
-    let scene1 = engine.buildSceneSync(viewport: viewport, scale: 2, clearColor: .ground)
+    let scene1 = await engine.buildScene(viewport: viewport, scale: 2, clearColor: .ground)
     #expect(!scene1.primitives.isEmpty)
     #expect(!scene1.textRuns.isEmpty)
     #expect(!scene1.hitRegions.isEmpty)
@@ -74,7 +74,7 @@ private struct EndToEndHUD: SwiftalView {
     #expect(tapped)
     #expect(active.peek() == true)
 
-    let scene2 = engine.buildSceneSync(viewport: viewport, scale: 2, clearColor: .ground)
+    let scene2 = await engine.buildScene(viewport: viewport, scale: 2, clearColor: .ground)
     #expect(scene2.textRuns.contains(where: { $0.text == "OVERDRIVE" }))
 }
 
@@ -88,7 +88,7 @@ func overlayHostUpdates() async throws {
     #expect(host.mouseDownCanMoveWindow && host.metalView.mouseDownCanMoveWindow)
     #expect(host.acceptsFirstMouse(for: nil) && host.metalView.acceptsFirstMouse(for: nil))
 
-    let scene = host.engine.buildSceneSync()
+    let scene = await host.engine.buildScene()
     let tap = try #require(host.metalView.onPointerTap)
     #expect(tap(Point2D(x: 16, y: 10)))
     #expect(locked.peek())
@@ -110,7 +110,7 @@ func overlayHostUpdates() async throws {
 }
 
 @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
-func snapshotEnvelopeHidesAllPipelines() throws {
+func snapshotEnvelopeHidesAllPipelines() async throws {
     let stream = GPURingStream()
     stream.push(contentsOf: [0, 1, 0])
     let root = ZStack {
@@ -118,19 +118,19 @@ func snapshotEnvelopeHidesAllPipelines() throws {
         Sparkline(stream: stream)
         Text("CPU").font(.headline).tracking(0.7)
     }
-    let snapshot = try SwiftalSnapshot.render(root: root, viewport: .init(width: 100, height: 50),
+    let snapshot = try await SwiftalSnapshot.render(root: root, viewport: .init(width: 100, height: 50),
                                                clearColor: .clear, crtEnvelope: .init(alpha: 0, flash: 1))
     #expect(snapshot.metrics.drawCallCount == 3)
     let bytes = try #require(snapshot.image.dataProvider?.data)
     #expect((bytes as Data).allSatisfy { $0 == 0 })
 }
 
-@Test func collapsedCRTEmitsLightWithoutContentOrLayout() throws {
+@Test @MainActor func collapsedCRTEmitsLightWithoutContentOrLayout() async throws {
     guard MTLCreateSystemDefaultDevice() != nil else { return }
     let renderer = try MetalBackgroundRenderer()
     let engine = SwiftalEngine(root: Canvas { _, _ in }, consumer: renderer,
                                viewport: Size2D(width: 64, height: 32), scale: 1, clearColor: .clear)
-    let scene = engine.buildSceneSync()
+    let scene = await engine.buildScene()
     let envelope = CRTEnvelope(scaleY: 0.01, alpha: 0,
                                phosphor: CRTPhosphor(beamWidthFraction: 0.5, beamOpacity: 0.5, dotOpacity: 1))
     let image = try renderer.renderOffscreen(scene: scene, crtEnvelope: envelope)
@@ -149,10 +149,10 @@ func snapshotEnvelopeHidesAllPipelines() throws {
     #expect(engine.layoutPassCount == passes)
 }
 
-@Test func resizeAndSignalBatchPublishesOneLayout() async throws {
+@Test @MainActor func resizeAndSignalBatchPublishesOneLayout() async throws {
     let title = Signal("before")
     let engine = SwiftalEngine { Text(title.value) }
-    _ = engine.buildSceneSync()
+    _ = await engine.buildScene()
     let before = engine.layoutPassCount
     let viewport = Size2D(width: 300, height: 48)
     engine.withBatchedUpdates {
@@ -167,12 +167,12 @@ func snapshotEnvelopeHidesAllPipelines() throws {
 }
 
 @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
-func reservedSparklineSlotsTrackReplacedHistoryWithoutLayout() throws {
+@MainActor func reservedSparklineSlotsTrackReplacedHistoryWithoutLayout() async throws {
     let stream = GPURingStream(capacity: 5)
     let renderer = try MetalBackgroundRenderer()
     let size = Size2D(width: 100, height: 30)
     let engine = SwiftalEngine(root: Sparkline(stream: stream, reservesCapacity: true), consumer: renderer)
-    let scene = engine.buildSceneSync(viewport: size, scale: 1, clearColor: .clear)
+    let scene = await engine.buildScene(viewport: size, scale: 1, clearColor: .clear)
     let passes = engine.layoutPassCount
     func lit(_ x: Int) throws -> Bool {
         let image = try renderer.renderOffscreen(scene: scene, streams: [stream])

@@ -2,10 +2,10 @@ import SwiftalCore
 
 /// Tappable label: registers a `HitRegion` over the label and routes `SwiftalEngine.handleTap(at:)` to `action`.
 public struct Button<Label: SwiftalView>: SwiftalView {
-    public let action: @Sendable () -> Void
+    public let action: @MainActor @Sendable () -> Void
     public let label: Label
 
-    public init(action: @escaping @Sendable () -> Void, @ViewBuilder label: () -> Label) {
+    public init(action: @escaping @MainActor @Sendable () -> Void, @ViewBuilder label: () -> Label) {
         self.action = action
         self.label = label()
     }
@@ -16,7 +16,7 @@ public struct Button<Label: SwiftalView>: SwiftalView {
 }
 
 extension Button where Label == ButtonTitleLabel {
-    public init(_ title: String, action: @escaping @Sendable () -> Void) {
+    public init(_ title: String, action: @escaping @MainActor @Sendable () -> Void) {
         self.init(action: action) { ButtonTitleLabel(title: title) }
     }
 }

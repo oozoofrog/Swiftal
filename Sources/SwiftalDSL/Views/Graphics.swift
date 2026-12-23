@@ -28,11 +28,11 @@ public struct TransformGroup<Content: SwiftalView>: SwiftalView {
     }
 }
 
-extension TransformGroup: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension TransformGroup {
+    public func _resolve(_ context: _ResolveContext, into nodes: inout [_LayoutNode]) async {
         let nodeID = context.nodeID(.transform)
         var children = [LayoutNode]()
-        resolveView(content, context.scoped(nodeID), into: &children)
+        await resolveView(content, context.scoped(nodeID), into: &children)
         let body = ZStackNode(id: Identity.mix(nodeID, NodeTag.implicitGroup.rawValue), alignment: .topLeading,
                               children: children)
         let panZoom = interactive ? PanZoomSpec(id: id, minScale: scaleRange.lowerBound, maxScale: scaleRange.upperBound) : nil
@@ -41,33 +41,24 @@ extension TransformGroup: ResolvableView {
     }
 }
 
-final class TransformNode: LayoutNode {
-    let child: LayoutNode
+final class TransformNode: WrapperNode {
     let groupID: String
     let declared: GroupTransform
     let panZoom: PanZoomSpec?
 
     init(id: UInt64, groupID: String, declared: GroupTransform, panZoom: PanZoomSpec?, child: LayoutNode) {
-        self.child = child
         self.groupID = groupID
         self.declared = declared
         self.panZoom = panZoom
-        super.init(id: id)
+        super.init(id: id, flexible: .both, child: child)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { true }
-
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
-        let ideal = child.measure(proposal)
+    override func sizeThatFits(_ proposal: ProposedSize) async -> Size2D {
+        let ideal = await child.measure(proposal)
         return Size2D(width: proposal.width ?? ideal.width, height: proposal.height ?? ideal.height)
     }
 
-    override func place(in rect: Rect2D) {
-        frame = rect
-        child.place(in: rect)
-    }
-
-    override func emit(_ emitter: Emitter) {
+    override func emitChildren(_ emitter: Emitter) async {
         if let panZoom {
             // Background region in the parent space: children (topmost) win, empty canvas pans / zooms.
             var handlers = InteractionHandlers()
@@ -79,7 +70,9 @@ final class TransformNode: LayoutNode {
             id: groupID, groupId: groupId, frame: frame, declared: declared,
             parentGroup: UInt16(truncatingIfNeeded: emitter.space), clipRect: emitter.clip, clips: true,
             zIndex: emitter.zIndex))
-        emitter.within(space: groupId) { child.emit(emitter) }
+        let outer = emitter.enter(space: groupId)
+        await child.emit(emitter)
+        emitter.leave(to: outer)
     }
 }
 
@@ -106,47 +99,38 @@ public struct ImageView: SwiftalView {
 /// Alias matching the `SwiftalImage` naming used by host integrations.
 public typealias SwiftalImage = ImageView
 
-extension ImageView: ResolvableView {
-    func resolve(_ context: ResolveContext, into nodes: inout [LayoutNode]) {
+extension ImageView {
+    public func _leaf(_ context: _ResolveContext) -> _LayoutNode? {
         var template = RenderPrimitive(frame: .zero, kind: .image, fill: tint, cornerRadius: cornerRadius,
                                        param0: uvRect.x, param1: uvRect.y, param2: uvRect.width,
                                        param3: uvRect.height).with(texture: textureKey)
         template.contentMode = contentMode
-        nodes.append(ShapeNode(
+        return ShapeNode(
             id: context.nodeID(.image),
             template: template,
             sizing: .fill(ideal: Size2D(width: 100, height: 100))
-        ))
+        )
     }
 }
 
 // MARK: - Shadow / gradient modifier nodes
 
 /// `.shadow(...)`: casts a soft shadow from the view's own full-frame background shape (or its frame).
-final class ShadowNode: LayoutNode {
+final class ShadowNode: WrapperNode {
     let color: ColorRGBA
     let radius: Float
     let offset: Point2D
-    let child: LayoutNode
 
     init(id: UInt64, color: ColorRGBA, radius: Float, offset: Point2D, child: LayoutNode) {
         self.color = color
         self.radius = radius
         self.offset = offset
-        self.child = child
-        super.init(id: id)
+        super.init(id: id, child: child)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { child.isFlexible(axis) }
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D { child.measure(proposal) }
-    override func place(in rect: Rect2D) {
-        frame = rect
-        child.place(in: rect)
-    }
-
-    override func emit(_ emitter: Emitter) {
+    override func emitChildren(_ emitter: Emitter) async {
         let start = emitter.primitives.count
-        child.emit(emitter)
+        await child.emit(emitter)
         let caster = emitter.primitives[start...].first {
             $0.frame == frame && ($0.kind == .roundedRect || $0.kind == .chamferRect || $0.kind == .circle
                                   || $0.kind == .glassPanel || $0.kind == .image)
@@ -169,26 +153,17 @@ final class ShadowNode: LayoutNode {
 }
 
 /// `.linearGradient(...)`: applies a gradient to the view's own full-frame fills, or paints one behind it.
-final class GradientNode: LayoutNode {
+final class GradientNode: WrapperNode {
     let gradient: LinearGradient
-    let child: LayoutNode
 
     init(id: UInt64, gradient: LinearGradient, child: LayoutNode) {
         self.gradient = gradient
-        self.child = child
-        super.init(id: id)
+        super.init(id: id, child: child)
     }
 
-    override func computeFlexible(_ axis: Axis) -> Bool { child.isFlexible(axis) }
-    override func sizeThatFits(_ proposal: ProposedSize) -> Size2D { child.measure(proposal) }
-    override func place(in rect: Rect2D) {
-        frame = rect
-        child.place(in: rect)
-    }
-
-    override func emit(_ emitter: Emitter) {
+    override func emitChildren(_ emitter: Emitter) async {
         let start = emitter.primitives.count
-        child.emit(emitter)
+        await child.emit(emitter)
         var applied = false
         for index in start..<emitter.primitives.count {
             let kind = emitter.primitives[index].kind

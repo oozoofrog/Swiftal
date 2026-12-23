@@ -1,7 +1,6 @@
 import CoreGraphics
 import CoreText
 import Foundation
-import os
 #if canImport(AppKit)
 import AppKit
 #endif
@@ -25,20 +24,10 @@ extension TextMeasurer {
     }
 }
 
-/// Thread-safe CoreText measurer usable off the main thread during background layout.
-public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
+/// CoreText measurer without state of its own. Calls from `body` and the layout pass use the caches of the
+/// engine's layout domain. Any other call shapes the text again, so keep the result.
+public final class CoreTextMeasurer: TextMeasurer {
     public static let shared = CoreTextMeasurer()
-
-    private struct CacheKey: Hashable {
-        let text: String
-        let font: FontSpec
-        let width: Float?
-        let limit: Int?
-        let mode: TextTruncationMode
-    }
-
-    private let cache = OSAllocatedUnfairLock(initialState: [CacheKey: Size2D]())
-    private let maxEntries = 4096
 
     public init() {}
 
@@ -48,16 +37,67 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
 
     public func measure(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
                         truncationMode: TextTruncationMode = .tail) -> Size2D {
-        let key = CacheKey(text: text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
-        if let hit = cache.withLock({ $0[key] }) { return hit }
-        let layout = Self.layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
-        let measured = layout.size
-        guard layout.cacheable else { return measured }
-        cache.withLock { store in
-            if store.count >= maxEntries { store.removeAll(keepingCapacity: true) }
-            store[key] = measured
+        Self.withCaches {
+            $0.measure(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode)
         }
-        return measured
+    }
+
+    public struct FixedCellMetrics: Equatable, Sendable {
+        public let advance: Float
+        public let lineHeight: Float
+        public let baselineFromMidY: Float
+
+        public init(advance: Float, lineHeight: Float, baselineFromMidY: Float) {
+            self.advance = advance
+            self.lineHeight = lineHeight
+            self.baselineFromMidY = baselineFromMidY
+        }
+    }
+
+    /// Fixed tabular digit cell advance and single-line vertical metrics for `spec`.
+    public static func fixedCellMetrics(for spec: FontSpec) -> FixedCellMetrics {
+        withCaches { $0.fixedCellMetrics(for: spec) }
+    }
+
+    public static func makeCTFont(_ spec: FontSpec) -> CTFont {
+        withCaches { SharedFont(font: $0.resolveFont(spec).font) }.font
+    }
+
+    /// A `CTFont` never changes.
+    private struct SharedFont: @unchecked Sendable {
+        let font: CTFont
+    }
+
+    private static func withCaches<Result: Sendable>(_ body: @Sendable (TextCaches) -> Result) -> Result {
+        if let domain = LayoutDomain.current { return domain.assumeIsolated { body($0.text) } }
+        return body(TextCaches())
+    }
+}
+
+/// Font, size and cell-metric caches. Each isolation domain that lays out text owns one instance.
+package final class TextCaches {
+    private struct CacheKey: Hashable {
+        let text: String
+        let font: FontSpec
+        let width: Float?
+        let limit: Int?
+        let mode: TextTruncationMode
+    }
+
+    private var sizes = [CacheKey: Size2D]()
+    private static let maxEntries = 4096
+
+    package init() {}
+
+    package func measure(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
+                                  truncationMode: TextTruncationMode) -> Size2D {
+        let key = CacheKey(text: text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
+        if let hit = sizes[key] { return hit }
+        let layout = layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
+        guard layout.cacheable else { return layout.size }
+        if sizes.count >= Self.maxEntries { sizes.removeAll(keepingCapacity: true) }
+        sizes[key] = layout.size
+        return layout.size
     }
 
     package struct Row {
@@ -65,8 +105,8 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
         package let width, baseline: CGFloat
     }
 
-    package static func layout(_ text: String, font: FontSpec, width: Float?, limit: Int?,
-                               mode: TextTruncationMode, spans: [Markdown.Span] = []) -> (rows: [Row], size: Size2D, cacheable: Bool) {
+    package func layout(_ text: String, font: FontSpec, width: Float?, limit: Int?,
+                                 mode: TextTruncationMode, spans: [Markdown.Span] = []) -> (rows: [Row], size: Size2D, cacheable: Bool) {
         let maxWidth = width.flatMap { $0.isFinite ? Double(max(0, $0)) : nil } ?? 1e9
         var (string, cacheable) = attributedStringWithCacheability(text, font: font)
         if !spans.isEmpty {
@@ -130,11 +170,11 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
         return (rows, Size2D(width: Float(measured), height: Float(height)), cacheable)
     }
 
-    package static func attributedString(_ text: String, font: FontSpec) -> CFAttributedString {
+    package func attributedString(_ text: String, font: FontSpec) -> CFAttributedString {
         attributedStringWithCacheability(text, font: font).string
     }
 
-    package static func attributedStringWithCacheability(_ text: String, font: FontSpec) -> (string: CFAttributedString, cacheable: Bool) {
+    package func attributedStringWithCacheability(_ text: String, font: FontSpec) -> (string: CFAttributedString, cacheable: Bool) {
         let resolved = resolveFont(font)
         var attributes: [CFString: Any] = [kCTFontAttributeName: resolved.font]
         if font.tracking != 0 {
@@ -153,30 +193,13 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
         let italic: Bool
     }
 
-    private struct CachedFont: @unchecked Sendable {
-        let font: CTFont
-    }
-
-    private static let fontCache = OSAllocatedUnfairLock(initialState: [FontCacheKey: CachedFont]())
+    private var fonts = [FontCacheKey: CTFont]()
     private static let maxFontEntries = 512
 
-    public struct FixedCellMetrics: Equatable, Sendable {
-        public let advance: Float
-        public let lineHeight: Float
-        public let baselineFromMidY: Float
+    private var cellMetrics = [FontSpec: CoreTextMeasurer.FixedCellMetrics]()
 
-        public init(advance: Float, lineHeight: Float, baselineFromMidY: Float) {
-            self.advance = advance
-            self.lineHeight = lineHeight
-            self.baselineFromMidY = baselineFromMidY
-        }
-    }
-
-    private static let cellMetricsCache = OSAllocatedUnfairLock(initialState: [FontSpec: FixedCellMetrics]())
-
-    /// Cached fixed tabular digit cell advance and single-line vertical metrics for `spec`.
-    public static func fixedCellMetrics(for spec: FontSpec) -> FixedCellMetrics {
-        if let hit = cellMetricsCache.withLock({ $0[spec] }) { return hit }
+    package func fixedCellMetrics(for spec: FontSpec) -> CoreTextMeasurer.FixedCellMetrics {
+        if let hit = cellMetrics[spec] { return hit }
         let resolved = resolveFont(spec)
         let font = resolved.font
         let digits: [UniChar] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39]
@@ -192,22 +215,16 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
         let leading = CTFontGetLeading(font)
         let lineHeight = Float(ceil(max(ascent + descent + leading, CGFloat(max(6, spec.size) * 1.2))))
         let baselineFromMidY = Float((ascent - descent) * 0.5)
-        let metrics = FixedCellMetrics(advance: max(1, cellAdvance), lineHeight: lineHeight,
-                                       baselineFromMidY: baselineFromMidY)
+        let metrics = CoreTextMeasurer.FixedCellMetrics(advance: max(1, cellAdvance), lineHeight: lineHeight,
+                                                        baselineFromMidY: baselineFromMidY)
         if resolved.cacheable {
-            cellMetricsCache.withLock { store in
-                if store.count >= maxFontEntries { store.removeAll(keepingCapacity: true) }
-                store[spec] = metrics
-            }
+            if cellMetrics.count >= Self.maxFontEntries { cellMetrics.removeAll(keepingCapacity: true) }
+            cellMetrics[spec] = metrics
         }
         return metrics
     }
 
-    public static func makeCTFont(_ spec: FontSpec) -> CTFont {
-        resolveFont(spec).font
-    }
-
-    package static func resolveFont(_ spec: FontSpec) -> (font: CTFont, cacheable: Bool) {
+    package func resolveFont(_ spec: FontSpec) -> (font: CTFont, cacheable: Bool) {
         let normalizedSize: Float = spec.size.isFinite && spec.size > 0 ? spec.size : 6
         let key = FontCacheKey(
             family: spec.family,
@@ -218,9 +235,7 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
             design: spec.design,
             italic: spec.italic
         )
-        if let hit = fontCache.withLock({ $0[key] }) {
-            return (hit.font, true)
-        }
+        if let hit = fonts[key] { return (hit, true) }
         let size = CGFloat(normalizedSize)
         let base: CTFont
         var descAttrs: [CFString: Any] = [:]
@@ -261,7 +276,7 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
             resolved = CTFontCreateCopyWithAttributes(base, size, nil, descriptor)
         }
         if spec.family?.isEmpty ?? true, spec.design != .default {
-            resolved = applyDesign(spec.design, to: resolved, size: size)
+            resolved = Self.applyDesign(spec.design, to: resolved, size: size)
         }
         if spec.italic {
             if let italic = CTFontCreateCopyWithSymbolicTraits(resolved, size, nil, .traitItalic, .traitItalic),
@@ -284,11 +299,8 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
             shouldCache = true
         }
         if shouldCache {
-            let box = CachedFont(font: resolved)
-            fontCache.withLock { store in
-                if store.count >= maxFontEntries { store.removeAll(keepingCapacity: true) }
-                store[key] = box
-            }
+            if fonts.count >= Self.maxFontEntries { fonts.removeAll(keepingCapacity: true) }
+            fonts[key] = resolved
         }
         return (resolved, shouldCache)
     }

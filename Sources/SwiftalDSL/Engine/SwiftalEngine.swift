@@ -60,6 +60,12 @@ public final class SwiftalEngine {
     }
 
     private let domain = LayoutDomain()
+    /// Text sizes that one engine measured, for all others. Clients often build an engine for a view that another one shows.
+    private static var knownSizes = TextSizes()
+    /// Number of text sizes that all engines hold, and that this one holds. All engines share `TextCaches.capacity`, so
+    /// more engines do not keep more sizes than they show.
+    package private(set) static var textSizeCount = 0
+    private var textSizeCount = 0
     private let root: AnySwiftalView
     private let measurer: any TextMeasurer
     private let tracker = SignalTracker()
@@ -133,6 +139,7 @@ public final class SwiftalEngine {
 
     isolated deinit {
         tracker.stop()
+        Self.textSizeCount -= textSizeCount
     }
 
     /// The compiler only warns about a synchronous call from a Dispatch closure. Each such method calls this, or reads
@@ -324,6 +331,12 @@ public final class SwiftalEngine {
         request = nil
         let output = await domain.run(input(for: update), in: task)
         layoutPassCount += 1
+        Self.textSizeCount += output.textSizeCount - textSizeCount
+        textSizeCount = output.textSizeCount
+        // A small engine, such as a tooltip, does not replace the sizes of a panel.
+        if let sizes = output.sizes, sizes.count >= 256 || 2 * sizes.textBytes >= Self.knownSizes.textBytes {
+            Self.knownSizes = sizes
+        }
         if let update {
             update.continuation.resume(returning: output)
         } else if isUpdating {
@@ -337,7 +350,9 @@ public final class SwiftalEngine {
         var configuration = configuration
         update?.arguments.apply(to: &configuration)
         return PassInput(root: root, measurer: measurer, configuration: configuration, invalidations: invalidations,
-                         editingTextInputID: editingTextInputID, signals: tracker.beginPass(), retired: takeRetired(),
+                         editingTextInputID: editingTextInputID, signals: tracker.beginPass(),
+                         knownSizes: Self.knownSizes,
+                         textRoom: TextCaches.capacity - (Self.textSizeCount - textSizeCount), retired: takeRetired(),
                          activate: { [weak self] nodeID in _ = self?.activate(nodeID: nodeID) })
     }
 

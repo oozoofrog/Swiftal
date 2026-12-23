@@ -74,29 +74,123 @@ public final class CoreTextMeasurer: TextMeasurer {
     }
 }
 
-/// Font, size and cell-metric caches. Each isolation domain that lays out text owns one instance.
-package final class TextCaches {
-    private struct CacheKey: Hashable {
-        let text: String
+/// Known text sizes. A view has many texts in few styles, so a size refers to its style by number. That takes 32 bytes
+/// per size instead of 80.
+package struct TextSizes: Sendable {
+    package struct Style: Hashable, Sendable {
         let font: FontSpec
-        let width: Float?
         let limit: Int?
         let mode: TextTruncationMode
     }
 
-    private var sizes = [CacheKey: Size2D]()
-    private static let maxEntries = 4096
+    private struct Key: Hashable {
+        let text: String
+        /// Bits of the width, or all bits set for no width.
+        let width: UInt32
+        let style: UInt32
+
+        init(_ text: String, _ width: Float?, _ style: UInt32) {
+            self.text = text
+            self.width = width?.bitPattern ?? .max
+            self.style = style
+        }
+    }
+
+    private var sizes = [Key: Size2D]()
+    private var styles = [Style: UInt32]()
+    private var last: (style: Style, number: UInt32)?
+
+    /// UTF-8 length of all texts together.
+    package private(set) var textBytes = 0
 
     package init() {}
 
+    package var count: Int { sizes.count }
+
+    package mutating func size(of text: String, width: Float?, style: Style) -> Size2D? {
+        guard let number = number(of: style) else { return nil }
+        return sizes[Key(text, width, number)]
+    }
+
+    /// Call it only for a size that is not in the table.
+    package mutating func insert(_ size: Size2D, of text: String, width: Float?, style: Style) {
+        textBytes += text.utf8.count
+        if let number = number(of: style) {
+            sizes[Key(text, width, number)] = size
+            return
+        }
+        let number = UInt32(styles.count)
+        styles[style] = number
+        sizes[Key(text, width, number)] = size
+    }
+
+    private mutating func number(of style: Style) -> UInt32? {
+        if let last, last.style == style { return last.number }
+        guard let number = styles[style] else { return nil }
+        last = (style, number)
+        return number
+    }
+}
+
+/// Font, size and cell-metric caches. Each isolation domain that lays out text owns one instance.
+package final class TextCaches {
+    package private(set) var sizes = TextSizes()
+    /// More sizes to look at before the running pass shapes a text: those of this engine before the last sweep, and those
+    /// that another engine shared.
+    private var older = TextSizes(), known = TextSizes()
+    /// Number of sizes that this pass and the one before it asked for.
+    private var requests = 0, lastRequests = 0
+    /// Number of sizes that all engines keep together, beyond what they show.
+    package static let capacity = 4096
+    private static let minEntries = 256
+    /// Long texts that are not on screen may take this many bytes per engine.
+    private static let maxBytes = 4 << 20
+    /// Number of texts shaped to learn their size, and the number at which the sizes are shared again.
+    package private(set) var shapeCount = 0
+    private var nextShare = 1
+
+    package init() {}
+
+    /// Call before a pass. `room` is the part of `capacity` that the other engines leave. When the cache holds more than
+    /// that, and more than twice the sizes that one of the last two passes asked for, only the sizes that this pass asks
+    /// for stay. `known` comes from another engine.
+    package func beginPass(known: TextSizes = TextSizes(), room: Int = capacity) {
+        self.known = known
+        let limit = sizes.textBytes > Self.maxBytes ? 0 : max(Self.minEntries, room)
+        if sizes.count > max(limit, 2 * max(requests, lastRequests)) {
+            older = sizes
+            sizes = TextSizes()
+        }
+        lastRequests = requests
+        requests = 0
+    }
+
+    package func endPass() {
+        older = TextSizes()
+        known = TextSizes()
+    }
+
+    /// The sizes for other engines, each time this engine has shaped twice as many texts as before. The next change
+    /// copies a shared table, so that must stay rare. A large table is not shared: it would stay when the view is gone.
+    package func share() -> TextSizes? {
+        guard shapeCount >= nextShare, sizes.count <= Self.capacity, sizes.textBytes <= 1 << 20 else { return nil }
+        nextShare = 2 * shapeCount
+        return sizes
+    }
+
     package func measure(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
                                   truncationMode: TextTruncationMode) -> Size2D {
-        let key = CacheKey(text: text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
-        if let hit = sizes[key] { return hit }
+        requests += 1
+        let style = TextSizes.Style(font: font, limit: lineLimit, mode: truncationMode)
+        if let hit = sizes.size(of: text, width: maxWidth, style: style) { return hit }
+        if let hit = older.size(of: text, width: maxWidth, style: style) ?? known.size(of: text, width: maxWidth, style: style) {
+            sizes.insert(hit, of: text, width: maxWidth, style: style)
+            return hit
+        }
         let layout = layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
-        guard layout.cacheable else { return layout.size }
-        if sizes.count >= Self.maxEntries { sizes.removeAll(keepingCapacity: true) }
-        sizes[key] = layout.size
+        shapeCount += 1
+        // A font with a NaN does not equal itself, so no lookup would find the size.
+        if layout.cacheable, style == style { sizes.insert(layout.size, of: text, width: maxWidth, style: style) }
         return layout.size
     }
 

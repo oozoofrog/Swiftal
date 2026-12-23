@@ -35,6 +35,10 @@ struct PassInput: Sendable {
     let invalidations: UInt64
     let editingTextInputID: String?
     let signals: [SignalKey: any SignalCell]
+    /// Text sizes of another engine.
+    let knownSizes: TextSizes
+    /// Number of text sizes that this engine may keep.
+    let textRoom: Int
     /// Revision of a result to release before the pass.
     let retired: UInt64?
     /// Menus and text inputs need the host, so their accessibility press goes through the engine.
@@ -51,9 +55,13 @@ final class PassOutput: Sendable {
     let numericStreams: [GPUNumericStream]
     let richEditors: [RichTextPlacement]
     let textInputs: [String: TextInputSpec]
+    /// Text sizes for other engines.
+    let sizes: TextSizes?
+    /// Number of text sizes that the engine holds after the pass.
+    let textSizeCount: Int
 
     fileprivate init(_ input: PassInput, reads: Set<SignalKey>, scene: RenderScene, textInputs: [String: TextInputSpec],
-                     emitter: Emitter) {
+                     emitter: Emitter, text: TextCaches) {
         configuration = input.configuration
         invalidations = input.invalidations
         self.reads = reads
@@ -63,6 +71,8 @@ final class PassOutput: Sendable {
         streams = emitter.streams
         numericStreams = emitter.numericStreams
         richEditors = emitter.richEditors
+        sizes = text.share()
+        textSizeCount = text.sizes.count
     }
 }
 
@@ -73,10 +83,12 @@ extension LayoutDomain {
         isRunning = true
         if let retired = input.retired { release(retired) }
         signals = input.signals
+        text.beginPass(known: input.knownSizes, room: input.textRoom)
         reads.reserveCapacity(lastCounts.reads)
         defer {
             signals = [:]
             reads = []
+            text.endPass()
             isRunning = false
         }
         let output = await withPass(in: task) { await output(for: input) }
@@ -137,7 +149,7 @@ extension LayoutDomain {
             numericTextSlots: emitter.numericTextSlots
         )
         scene.particleMorphs = emitter.particleMorphs
-        return PassOutput(input, reads: reads, scene: scene, textInputs: textInputs, emitter: emitter)
+        return PassOutput(input, reads: reads, scene: scene, textInputs: textInputs, emitter: emitter, text: text)
     }
 
     /// Lays the root view out into `emitter`. Returns the nodes that the caller has to release one by one from the end.

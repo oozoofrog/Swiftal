@@ -32,6 +32,9 @@ public final class SwiftalMetalContext: @unchecked Sendable {
     public let textures: SwiftalTextureRegistry
 
     public init(device: MTLDevice) throws {
+        // The first text of a process waits some milliseconds for the system font. Get the font while this thread creates
+        // the pipelines, so that the first layout pass has it.
+        Task.detached(priority: .interactive) { _ = CoreTextMeasurer.shared.measure("0", font: FontSpec(size: 12)) }
         guard let queue = device.makeCommandQueue() else { throw MetalRenderError.allocation }
         self.device = device
         commands = queue

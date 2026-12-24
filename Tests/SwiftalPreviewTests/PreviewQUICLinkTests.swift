@@ -11,16 +11,19 @@ struct PreviewQUICLinkTests {
         let key: String
     }
 
+    /// The deadlines run while other tests keep the main actor busy, for more than 7 seconds in one run. The invitation
+    /// waits for the main actor, so they are long. `ended` runs when the host ends, also without a connection.
     private func listening(
         _ server: PreviewQUICLink,
-        waiting: Duration = .seconds(5),
-        lifetime: Duration = .seconds(10),
+        waiting: Duration = .seconds(60),
+        lifetime: Duration = .seconds(60),
         connected: @escaping PreviewQUICLink.Connected = {},
+        ended: @escaping @Sendable () -> Void = {},
         onEvent: @escaping PreviewQUICLink.Message = { _ in }
     ) async throws -> (Task<Void, any Error>, Invitation) {
         let (stream, writer) = AsyncStream<Invitation>.makeStream()
         let task = Task {
-            defer { writer.finish() }
+            defer { writer.finish(); ended() }
             try await server.listen(
                 waiting: waiting,
                 lifetime: lifetime,
@@ -50,6 +53,7 @@ struct PreviewQUICLinkTests {
         let (serverTask, invite) = try await listening(
             server,
             connected: { hostReadyWriter.yield(()); hostReadyWriter.finish() },
+            ended: { hostReadyWriter.finish() },
             onEvent: { data in
                 let count = receivedEvents.withLock { list -> Int in
                     list.append(data)
@@ -81,15 +85,23 @@ struct PreviewQUICLinkTests {
         defer { clientTask.cancel() }
 
         var hostReadyIter = hostReadyStream.makeAsyncIterator()
-        _ = await hostReadyIter.next()
+        guard await hostReadyIter.next() != nil else {
+            try await serverTask.value
+            Issue.record("The host ended without a connection")
+            return
+        }
         var clientReadyIter = clientReadyStream.makeAsyncIterator()
-        _ = await clientReadyIter.next()
+        guard await clientReadyIter.next() != nil else {
+            try await clientTask.value
+            Issue.record("The viewer ended without a connection")
+            return
+        }
 
         var ackIter = frameAckStream.makeAsyncIterator()
         for i in 0..<totalFrames {
             let payload = Data(repeating: UInt8(i & 0xFF), count: i == 0 ? 512 * 1024 : 4096)
             server.send(payload)
-            let got = await ackIter.next()
+            let got = try #require(await ackIter.next())
             #expect(got == payload.count)
         }
 

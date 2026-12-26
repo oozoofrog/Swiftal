@@ -78,7 +78,6 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
     nonisolated public let context: SwiftalMetalContext
     nonisolated let core: RenderCore
     private let inputs: AsyncStream<SentInput>.Continuation
-    private let wakes: AsyncStream<Void>.Continuation
     private var input = RenderInput()
     private var updates = 0, changed = false
     private var tracksGlass = false
@@ -86,8 +85,6 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
     private var generation: UInt64 = 0
     /// Bumped per camera / layer id so a newer request cancels an older flight's completion.
     private var spatialGenerations = [String: UInt64]()
-    private var subscriptions = [UInt32: UUID]()
-    private var numericSubscriptions = [UInt32: UUID]()
     private let textureToken: UUID
 
     /// Statistics of the frames that the GPU finished.
@@ -112,21 +109,16 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
         self.core = core
         // Each value replaces an older one that the render thread did not read yet.
         let (inputs, inputSink) = AsyncStream<SentInput>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let (wakes, wakeSink) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.inputs = inputSink
-        self.wakes = wakeSink
-        textureToken = context.textures.addObserver { wakeSink.yield() }
+        textureToken = context.textures.addObserver { [bell = core.bell] in bell.ring() }
         // Detached: a plain task would start on the main actor and wait for it.
         Task.detached(executorPreference: core.taskExecutor, priority: .high) { await core.follow(inputs) }
-        Task.detached(executorPreference: core.taskExecutor, priority: .high) { await core.follow(wakes) }
+        Task.detached(executorPreference: core.taskExecutor, priority: .high) { await core.followBell() }
     }
 
     deinit {
-        for (id, token) in subscriptions { input.streams[id]?.removeObserver(token) }
-        for (id, token) in numericSubscriptions { input.numericStreams[id]?.removeObserver(token) }
         context.textures.removeObserver(textureToken)
         inputs.finish()
-        wakes.finish()
     }
 
     // MARK: Changes
@@ -454,32 +446,30 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
     nonisolated public var textures: SwiftalTextureRegistry { context.textures }
 
     public func registerStream(_ stream: GPURingStream) {
-        change { [wakes] state in
-            guard subscriptions[stream.id] == nil else { return }
+        change { state in
+            guard state.streams[stream.id] == nil else { return }
             state.streams[stream.id] = stream
-            subscriptions[stream.id] = stream.addObserver { _, _ in wakes.yield() }
+            state.streamRevision &+= 1
         }
     }
 
     public func unregisterStream(_ stream: GPURingStream) {
         change { state in
-            guard let token = subscriptions.removeValue(forKey: stream.id) else { return }
-            state.streams.removeValue(forKey: stream.id)?.removeObserver(token)
+            if state.streams.removeValue(forKey: stream.id) != nil { state.streamRevision &+= 1 }
         }
     }
 
     public func registerNumericStream(_ stream: GPUNumericStream) {
-        change { [wakes] state in
-            guard numericSubscriptions[stream.id] == nil else { return }
+        change { state in
+            guard state.numericStreams[stream.id] == nil else { return }
             state.numericStreams[stream.id] = stream
-            numericSubscriptions[stream.id] = stream.addObserver { _, _ in wakes.yield() }
+            state.streamRevision &+= 1
         }
     }
 
     public func unregisterNumericStream(_ stream: GPUNumericStream) {
         change { state in
-            guard let token = numericSubscriptions.removeValue(forKey: stream.id) else { return }
-            state.numericStreams.removeValue(forKey: stream.id)?.removeObserver(token)
+            if state.numericStreams.removeValue(forKey: stream.id) != nil { state.streamRevision &+= 1 }
         }
     }
 
@@ -491,7 +481,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
     public func setPreviewFrameHandler(_ handler: (@Sendable (CGImage) -> Void)?) {
         let old = input.preview
         guard handler != nil || old != nil else { return }
-        change { [wakes] in $0.preview = handler.map { PreviewFrameTap(handler: $0) { wakes.yield() } } }
+        change { [bell = core.bell] in $0.preview = handler.map { PreviewFrameTap(handler: $0) { bell.ring() } } }
         old?.cancel()
     }
 
@@ -501,9 +491,9 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
                                               _ handler: (@Sendable (SendablePixelBuffer) -> Void)?) {
         let old = input.surfacePreview
         guard handler != nil || old != nil else { return }
-        change { [wakes] in
+        change { [bell = core.bell] in
             $0.surfacePreview = handler.map {
-                PreviewSurfaceTap(maxFPS: maxFPS, inFlightLimit: inFlightLimit, handler: $0) { wakes.yield() }
+                PreviewSurfaceTap(maxFPS: maxFPS, inFlightLimit: inFlightLimit, handler: $0) { bell.ring() }
             }
         }
         old?.cancel()

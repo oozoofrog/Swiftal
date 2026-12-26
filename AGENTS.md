@@ -12,3 +12,4 @@ Use the [API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) for current behavi
   and [release order](README.md#release-order).
 - Use Swift Concurrency only: no locks, no Dispatch, no `Thread` or run loops. Confine state to an
   actor or the main actor. `LockLintTests` fails on a new use and only lets the existing counts fall.
+  Two files are exceptions: `RenderThread.swift` (one thread for each view) and `GPUDataStream.swift` (atomics).

@@ -1,7 +1,6 @@
 import CoreGraphics
 import Foundation
 import Metal
-import os
 import Testing
 @testable import Swiftal
 
@@ -37,31 +36,24 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     return (minX, maxX, count)
 }
 
-@Test func numericStreamTruncationDeduplicationAndObservers() {
+@Test func numericStreamTruncationAndDeduplication() {
     let stream = GPUNumericStream(initial: "12.3%", maxSlots: 5)
     #expect(stream.currentText == "12.3%")
     #expect(stream.generation == 0)
 
-    let calls = OSAllocatedUnfairLock(initialState: 0)
-    let token = stream.addObserver { _, _ in calls.withLock { $0 += 1 } }
-    defer { stream.removeObserver(token) }
-
     // Same text and color should be a no-op (no GPU wake).
     stream.set("12.3%")
     #expect(stream.generation == 0)
-    #expect(calls.withLock { $0 } == 0)
 
     // Overflow truncates safely to maxSlots.
     stream.set("123456789")
     #expect(stream.currentText == "12345")
     #expect(stream.generation == 1)
-    #expect(calls.withLock { $0 } == 1)
 
-    // Color-only override wakes once.
+    // A color-only override is a change.
     stream.set("12345", color: .danger)
     #expect(stream.colorOverride == .danger)
     #expect(stream.generation == 2)
-    #expect(calls.withLock { $0 } == 2)
 }
 
 @Test @MainActor func numericTextZeroLayoutZeroShapingZeroRasterSteadyState() async throws {
@@ -269,18 +261,6 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     let textLayoutsBefore = textEngine.layoutPassCount
     let textBaseline = await textRenderer.metrics
 
-    let textStart = CFAbsoluteTimeGetCurrent()
-    for i in 0..<iterations {
-        textValues.value = (0..<fieldCount).map { idx in
-            String(format: "%4.1f%%", Double((i * 13 + idx * 7) % 1000) / 10.0)
-        }
-        await textEngine.waitUntilIdle()
-        _ = try await textRenderer.measureSubmittedFrame()
-    }
-    let textElapsedMS = (CFAbsoluteTimeGetCurrent() - textStart) * 1000
-    let textLayoutsDelta = textEngine.layoutPassCount - textLayoutsBefore
-    let textShapeMissDelta = await textRenderer.metrics.shapedLineMisses - textBaseline.shapedLineMisses
-
     // Path B: GPUNumericStream + NumericText (0 layout, 0 CoreText shaping, in-place quad swap).
     let streams = (0..<fieldCount).map { GPUNumericStream(initial: String(format: "%4.1f%%", Double($0)), maxSlots: 6) }
     let streamRenderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: device))
@@ -302,14 +282,25 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     let streamBaseline = await streamRenderer.metrics
     let streamLayoutsBefore = streamEngine.layoutPassCount
 
-    let streamStart = CFAbsoluteTimeGetCurrent()
+    // Frame by frame in turn, so the load of other tests slows both paths.
+    var textElapsedMS = 0.0, streamElapsedMS = 0.0
     for i in 0..<iterations {
+        let start = CFAbsoluteTimeGetCurrent()
+        textValues.value = (0..<fieldCount).map { idx in
+            String(format: "%4.1f%%", Double((i * 13 + idx * 7) % 1000) / 10.0)
+        }
+        await textEngine.waitUntilIdle()
+        _ = try await textRenderer.measureSubmittedFrame()
+        let middle = CFAbsoluteTimeGetCurrent()
         for idx in 0..<fieldCount {
             streams[idx].set(String(format: "%4.1f%%", Double((i * 13 + idx * 7) % 1000) / 10.0))
         }
         _ = try await streamRenderer.measureSubmittedFrame()
+        textElapsedMS += (middle - start) * 1000
+        streamElapsedMS += (CFAbsoluteTimeGetCurrent() - middle) * 1000
     }
-    let streamElapsedMS = (CFAbsoluteTimeGetCurrent() - streamStart) * 1000
+    let textLayoutsDelta = textEngine.layoutPassCount - textLayoutsBefore
+    let textShapeMissDelta = await textRenderer.metrics.shapedLineMisses - textBaseline.shapedLineMisses
     let streamAfter = await streamRenderer.metrics
 
     #expect(textLayoutsDelta == iterations)

@@ -1112,34 +1112,22 @@ extension SwiftalMetalTests {
         #expect(snapshot.activeRendererCount >= 3)
     }
 
-    @Test func streamSubscriptionsAndGenerationReuse() async throws {
+    @Test func viewsShareAStreamAndReuseItsUploads() async throws {
         let stream = GPURingStream(capacity: 3)
         let a = try MetalBackgroundRenderer()
         let b = try MetalBackgroundRenderer()
-        /// Waits until the render thread saw a write to a stream.
-        func woken(_ renderer: MetalBackgroundRenderer, after old: UInt64) async throws -> Bool {
-            for _ in 0..<200 {
-                if await renderer.core.streamWakes > old { return true }
-                try await Task.sleep(for: .milliseconds(5))
-            }
-            return false
-        }
         a.registerStream(stream)
         b.registerStream(stream)
         stream.push(contentsOf: [0, 1, 0])
-        #expect(try await woken(a, after: 0))
-        #expect(try await woken(b, after: 0))
-        b.unregisterStream(stream)
-        let before = (await a.core.streamWakes, await b.core.streamWakes)
-        stream.push(1)
-        #expect(try await woken(a, after: before.0))
-        #expect(await b.core.streamWakes == before.1)
         var scene = motionScene
         scene.primitives.append(.init(frame: .init(width: 100, height: 60), kind: .sparklineSlot,
                                       fill: .white, param0: 2, streamID: stream.id))
-        a.submit(scene: scene)
-        _ = try await a.measureSubmittedFrame()
-        #expect(await a.frameTimingSnapshot().streamUploadBytes > 0)
+        for renderer in [a, b] {
+            renderer.submit(scene: scene)
+            _ = try await renderer.measureSubmittedFrame()
+            #expect(await renderer.frameTimingSnapshot().streamUploadBytes > 0)
+        }
+        b.unregisterStream(stream)
         for i in 1...10 {
             let stats = try await a.measureSubmittedFrame(animationClock: Double(i) / 60)
             let timing = await a.frameTimingSnapshot()
@@ -1398,6 +1386,86 @@ extension SwiftalMetalTests {
 }
 
 extension SwiftalMetalTests {
+    @Test @MainActor func closedRenderersGiveTheirBellBack() async throws {
+        var bells = Set<ObjectIdentifier>()
+        for _ in 0..<40 {
+            var renderer: MetalBackgroundRenderer? = try MetalBackgroundRenderer()
+            bells.insert(ObjectIdentifier(renderer!.core.bell))
+            renderer = nil
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        // The process keeps each bell, so the same few come back.
+        #expect(bells.count < 20)
+    }
+
+    /// The main thread never suspends while the window is open, as in `displayDriverSurvivesMainActorStall`.
+    @MainActor @Test func streamsDrawWithoutTheMainThreadAndOnlyWhenTheyChange() async throws {
+        _ = NSApplication.shared
+        let stream = GPURingStream(capacity: 8), number = GPUNumericStream(initial: "0", maxSlots: 4)
+        stream.push(contentsOf: [0, 1])
+        let renderer = try MetalBackgroundRenderer()
+        let core = renderer.core, executor = renderer.core.taskExecutor
+        let rect = NSRect(x: 220, y: 100, width: 100, height: 60)
+        let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        let view = SwiftalMetalView(frame: rect, renderer: renderer)
+        window.contentView = view
+        window.orderFrontRegardless()
+        renderer.registerStream(stream)
+        renderer.registerNumericStream(number)
+        let box = Rect2D(width: 100, height: 60)
+        view.submit(scene: RenderScene(viewport: box.size, scale: 2, primitives: [
+            .init(frame: box, kind: .sparklineSlot, fill: .white, param0: 2, streamID: stream.id)
+        ]))
+        CATransaction.flush()
+        for _ in 0..<200 where renderer.resourceSnapshot().streamBufferBytes == 0 {
+            _ = NSApp.nextEvent(matching: [], until: .distantPast, inMode: .default, dequeue: false)
+            runMainLoop(for: 0.01)
+        }
+        let drawn = renderer.resourceSnapshot().streamBufferBytes > 0
+        /// Calls `write` on the shared pool and counts the frames from its start until all is quiet again.
+        func frames(_ write: @escaping @Sendable () async throws -> Void) -> Task<UInt64, any Error> {
+            Task.detached(executorPreference: executor) {
+                try await Task.sleep(for: .milliseconds(150))
+                let before = await core.currentMetrics().frameCounter
+                try await Task.detached { try await write() }.value
+                try await Task.sleep(for: .milliseconds(150))
+                return await core.currentMetrics().frameCounter - before
+            }
+        }
+        let idle = frames { try await Task.sleep(for: .milliseconds(100)) }
+        usleep(450_000)
+        let single = frames { stream.push(0.5) }
+        usleep(400_000)
+        let text = frames { number.set("1") }
+        usleep(400_000)
+        let sameText = frames { number.set("1") }
+        usleep(400_000)
+        let many = frames {
+            for i in 0..<200 {
+                stream.push(Float(i % 10) / 10)
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        }
+        usleep(800_000)
+        renderer.unregisterStream(stream)
+        usleep(100_000)
+        let unregistered = frames { stream.push(0.5) }
+        usleep(400_000)
+        window.orderOut(nil)
+        window.contentView = nil
+        runMainLoop(for: 0.05)
+
+        try #require(drawn)
+        #expect(try await idle.value == 0)
+        #expect(try await single.value == 1)
+        #expect(try await text.value == 1)
+        #expect(try await sameText.value == 0)
+        let count = try await many.value
+        print("[SwiftalMetalTests] 200 writes while the main thread sleeps: \(count) frames")
+        #expect(count >= 8)
+        #expect(try await unregistered.value == 0)
+    }
+
     @Test func scrollingSlotsShareImmutableGeometryUntilWrite() throws {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
         let renderer = try MetalBackgroundRenderer(context: context)

@@ -92,6 +92,8 @@ struct RenderInput: Sendable {
     var animatedPrimitiveCount = 0
     var streams = [UInt32: GPURingStream]()
     var numericStreams = [UInt32: GPUNumericStream]()
+    /// Increases when a stream comes or goes.
+    var streamRevision: UInt64 = 0
     var preview: PreviewFrameTap?
     var surfacePreview: PreviewSurfaceTap?
     var surface: RenderSurface?

@@ -14,12 +14,11 @@ struct LockLintTests {
 
     private static let locks = Rule(
         name: "lock",
-        pattern: #"\b(?:OSAllocatedUnfairLock|os_unfair_lock\w*|OSSpinLock\w*|OSAtomic\w*|NSLock|NSRecursiveLock|NSConditionLock|NSDistributedLock|NSCondition|NSLocking|pthread_(?:mutex|rwlock|cond|spin)\w*|objc_sync_(?:enter|exit)|os_sync_w\w+|sem_(?:init|open|wait|trywait|post)|semaphore_(?:create|wait|signal|timedwait)\w*|Mutex|Atomic|AtomicLazyReference)\b|\bimport[ \t]+(?:\w+[ \t]+)?Synchronization\b"#,
+        pattern: #"\b(?:OSAllocatedUnfairLock|os_unfair_lock\w*|OSSpinLock\w*|OSAtomic\w*|NSLock|NSRecursiveLock|NSConditionLock|NSDistributedLock|NSCondition|NSLocking|pthread_(?:mutex|rwlock|cond|spin)\w*|objc_sync_(?:enter|exit)|os_sync_w\w+|sem_(?:init|open|wait|trywait|post)|semaphore_(?:create|wait|signal|timedwait)\w*|Mutex)\b"#,
         coversTests: true,
         existing: [
             "Sources/SwiftalBench/PreviewBench.swift": 1,
             "Sources/SwiftalBench/VideoBench.swift": 8,
-            "Sources/SwiftalCore/GPUDataStream.swift": 4,
             "Sources/SwiftalMetal/PreviewFrameTap.swift": 2,
             "Sources/SwiftalMetal/PreviewSurfaceTap.swift": 2,
             "Sources/SwiftalMetal/SwiftalMetalContext.swift": 2,
@@ -31,8 +30,16 @@ struct LockLintTests {
             "Sources/SwiftalPreview/PreviewXPC.swift": 1,
             "Tests/SwiftalPreviewTests/LiveSessionTests.swift": 2,
             "Tests/SwiftalPreviewTests/LiveVideoCodecTests.swift": 5,
-            "Tests/SwiftalPreviewTests/PreviewQUICLinkTests.swift": 2,
-            "Tests/SwiftalTests/NumericStreamTests.swift": 1
+            "Tests/SwiftalPreviewTests/PreviewQUICLinkTests.swift": 2
+        ])
+
+    private static let atomics = Rule(
+        name: "atomic",
+        pattern: #"\b(?:Atomic|AtomicLazyReference)\b|\bimport[ \t]+(?:\w+[ \t]+)?Synchronization\b"#,
+        coversTests: true,
+        existing: [
+            // The one exception: any thread writes a stream without a wait, and an `AsyncStream` costs too much for each write.
+            "Sources/SwiftalCore/GPUDataStream.swift": 15
         ])
 
     /// A call can pass a queue without naming its type (`targetQueue: .main`), so the labels `queue:` and
@@ -73,7 +80,7 @@ struct LockLintTests {
         pattern: #"\b(?:class|extension)\b[^{}]*@unchecked\s+(?:@\w+\s+)?Sendable|\bnonisolated\s*\(\s*unsafe\s*\)"#,
         coversTests: false,
         existing: [
-            "Sources/SwiftalCore/GPUDataStream.swift": 2,
+            "Sources/SwiftalCore/GPUDataStream.swift": 1,
             "Sources/SwiftalMetal/GlyphAtlas.swift": 2,
             "Sources/SwiftalMetal/PreviewFrameTap.swift": 2,
             "Sources/SwiftalMetal/PreviewSurfaceTap.swift": 2,
@@ -85,7 +92,7 @@ struct LockLintTests {
             "Sources/SwiftalPreview/PreviewXPC.swift": 1
         ])
 
-    private static let rules = [locks, dispatch, threads, unchecked]
+    private static let rules = [locks, atomics, dispatch, threads, unchecked]
 
     /// Drops comments and string text. Keeps line breaks, so a reported line stays correct, and keeps
     /// interpolated code, because it runs.
@@ -194,10 +201,15 @@ struct LockLintTests {
     @Test(arguments: ["let a = NSLock()", "let a = OSAllocatedUnfairLock(initialState: 0)", "let a = Mutex(0)",
                       "let a: Mutex<Int>", "var a = os_unfair_lock_s()", "let a = NSRecursiveLock()",
                       "let a = NSCondition()", "pthread_mutex_lock(&a)", "objc_sync_enter(a)", "objc_sync_exit(a)",
-                      "let a = Atomic<Int>(0)", "import Synchronization", "sem_wait(a)",
+                      "sem_wait(a)",
                       "os_sync_wait_on_address(a, 0, 4, 0)"])
     func rejectsLocks(_ source: String) throws {
         #expect(try lint("import os\n" + source, Self.locks) == [2])
+    }
+
+    @Test(arguments: ["let a = Atomic<Int>(0)", "import Synchronization", "let a = AtomicLazyReference<A>()"])
+    func rejectsAtomics(_ source: String) throws {
+        #expect(try lint("import os\n" + source, Self.atomics) == [2])
     }
 
     @Test(arguments: ["import Dispatch", "import class Dispatch.DispatchQueue", "DispatchQueue.main.async { }",

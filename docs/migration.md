@@ -201,9 +201,25 @@ let image = try await renderer.renderOffscreen(scene: scene)
 let before = await hostView.performanceSnapshot()
 ```
 
-`GPURingStream` and `GPUNumericStream` still take samples from any thread.
-
 **Runtime:** Outside `beginUpdate()` and `endUpdate()`, each renderer call may appear in a frame of its own.
+
+### Streams have no observers
+
+`GPURingStream` and `GPUNumericStream` lose `setObserver(_:)`, `addObserver(_:)` and `removeObserver(_:)`. All other members stay
+synchronous, and any thread can still call them. Views do not need the observers. If your own code must know about a change, tell it
+where you write the sample, or compare `generation`.
+
+```swift
+// Before
+stream.addObserver { _, _ in updateLabel() }
+stream.push(value)
+
+// After
+stream.push(value)
+updateLabel()
+```
+
+**Runtime:** A read during a `replace` on another thread returns the history before it.
 
 ### Do not occupy the main actor
 

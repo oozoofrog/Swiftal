@@ -43,8 +43,16 @@ actor RenderCore {
     private var lastPresentedClock = 0.0
 
     private var input = RenderInput()
-    /// Bursts count once.
-    private(set) var streamWakes: UInt64 = 0
+    /// Rings when something changes on another thread: a stream while this view rests, a texture, a preview.
+    nonisolated let bell = ViewBell.take()
+    private var isClosed = false
+    /// The streams of `input`. While they change, each tick looks at them and no write wakes this thread.
+    private var live = [any LiveStream]()
+    /// All changes of `live` that a frame shows or will show.
+    private var seenChanges: UInt64 = 0
+    /// Ticks without a change of a stream.
+    private var quietTicks = 0
+    private var isResting = false
     /// Something changed that no frame shows yet.
     private var dirty = false
     /// Draw the settled end of an animation once before the link pauses.
@@ -75,22 +83,29 @@ actor RenderCore {
         close()
     }
 
-    /// Changes that come from other threads: samples of GPU streams, textures, a preview that wants a frame.
-    func follow(_ wakes: AsyncStream<Void>) async {
-        for await _ in wakes { wake() }
+    func followBell() async {
+        for await _ in bell.rings {
+            if isClosed { break }
+            wake()
+        }
+        bell.giveBack()
     }
 
     @inline(never) private func receive(_ next: SentInput) { receive(next.value) }
 
     @inline(never) private func wake() {
-        streamWakes &+= 1
-        dirty = true
+        rise()
+        // A ring can also come late, or for another view that shares its place in a stream.
+        if bell.takeFrameRequest() || changesOfStreams() != seenChanges { dirty = true }
         reconcile()
     }
 
     @inline(never) private func close() {
         input.surface?.link.invalidate()
         input = RenderInput()
+        followStreams()
+        isClosed = true
+        bell.ring()
         context.clearScale(owner)
         context.update(owner, resources: nil)
     }
@@ -108,14 +123,45 @@ actor RenderCore {
         }
         if old.effectEnds != next.effectEnds { dropIntermediates() }
         if let preview = old.preview, preview !== next.preview { publishResources() }
+        if old.streamRevision != next.streamRevision { followStreams() }
+        if old.visible != next.visible { rise() }
         reconcile()
+    }
+
+    // MARK: Streams
+
+    private func followStreams() {
+        rise()
+        let next: [any LiveStream] = Array(input.streams.values) + Array(input.numericStreams.values)
+        for stream in live where !next.contains(where: { $0 === stream }) { stream.removeViewer(bell) }
+        live = next
+    }
+
+    /// Each stream only counts up, so the sum changes with every change.
+    private func changesOfStreams() -> UInt64 { live.reduce(0) { $0 &+ $1.generation } }
+
+    private func rise() {
+        bell.rise()
+        isResting = false
+        quietTicks = 0
+    }
+
+    /// Stops the looks at each tick. The next write wakes this thread.
+    private func rest() {
+        isResting = true
+        bell.rest()
+        for stream in live { stream.addViewer(bell) }
+        // A write that came before the bell was ready did not ring it.
+        if changesOfStreams() != seenChanges { wake() }
     }
 
     // MARK: Clock
 
     private func reconcile() {
         guard let link = input.surface?.link else { return }
-        let fps = dirty ? 120 : (wasAnimating || input.isAnimating(at: GPUMotionClock.now()) ? input.fps : 0)
+        let animates = wasAnimating || input.isAnimating(at: GPUMotionClock.now())
+        let looks = !live.isEmpty && !isResting
+        let fps = dirty ? 120 : (animates && input.fps > 0 ? input.fps : (looks ? 120 : 0))
         let active = input.visible && fps > 0
         if active && currentFPS != fps {
             currentFPS = fps
@@ -131,6 +177,14 @@ actor RenderCore {
             metrics.skippedTicks &+= 1
             return
         }
+        let changes = changesOfStreams()
+        if changes != seenChanges {
+            seenChanges = changes
+            dirty = true
+            quietTicks = 0
+        } else {
+            quietTicks += 1
+        }
         let continuous = input.isAnimating(at: GPUMotionClock.now())
         let finalFrame = wasAnimating && !continuous
         wasAnimating = continuous
@@ -140,6 +194,8 @@ actor RenderCore {
             dirty = !render(to: surface.layer, at: GPUMotionClock.displayTime(target))
             pacer.drew(due: due, target: target, start: start, end: CACurrentMediaTime())
         }
+        // An animation with a frame limit ticks less often than its streams can change, so there each write counts.
+        if !live.isEmpty, !isResting, input.visible, quietTicks > 2 || (continuous && input.fps > 0 && input.fps < 120) { rest() }
         reconcile()
     }
 

@@ -247,6 +247,7 @@ Swiftal uses no locks and no dispatch queue for layout and state. The compiler c
 | `body`, `ViewBuilder` content and `Canvas` closures | On the engine's layout actor, never on the main thread. Do not use AppKit or UIKit there. |
 | View handlers, signal subscriptions, engine and host callbacks | On the main actor |
 | `SwiftalEngine` and `SwiftalHostView` methods | On the main actor. Input, focus, scroll, camera and hit-test methods return at once. |
+| `GPURingStream` and `GPUNumericStream` methods | On any thread. A write does not wait and causes no layout. |
 
 - A layout pass works on one snapshot of all signals. A write during a pass causes another pass.
   Many writes in one main-actor turn cost one pass.

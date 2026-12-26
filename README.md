@@ -480,9 +480,9 @@ For the receiving scene, set `playback = .burst` and use the same release time a
 Swiftal exposes built-in observability so you can verify zero-layout GPU rendering, text/glyph cache hit rates, and real process CPU/instruction cost without external profilers:
 
 ```swift
-let before = hostView.performanceSnapshot()
+let before = await hostView.performanceSnapshot()
 // ... run workload ...
-let after = hostView.performanceSnapshot()
+let after = await hostView.performanceSnapshot()
 let report = SwiftalPerformanceDelta.between(before, after)
 
 print(report.summary)
@@ -504,7 +504,7 @@ SwiftalView DSL (@Signal, @ViewBuilder, VStack/HStack/ZStack, ForEach, Shapes)
         │  [layout actor — off the main thread, single-flight coalescing]
         ▼
   RenderScene IR  (SwiftalCore: Sendable value types — primitives, text runs, hit regions)
-        │  [swiftal.metal.render — background queue, 3-frame triple buffering]
+        │  [swiftal.render — one thread per view, 3-frame triple buffering]
         ▼
   MetalBackgroundRenderer (SwiftalMetal)
    ├─ Pass 1: Opaque 3D Meshes (lit triangles, memoryless Apple GPU depth buffer when 3D is active)

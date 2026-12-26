@@ -6,7 +6,7 @@ import SwiftalMetal
 import Testing
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires Metal"))
-struct DepthCrossingRenderTests {
+@MainActor struct DepthCrossingRenderTests {
     private let crossing = SIMD4<Float>(0.60, 0.94, -12, 12)
 
     // Keep lazy 3D pipelines out of the shared 2D context.
@@ -49,13 +49,13 @@ struct DepthCrossingRenderTests {
     }
 
     private func pixels(_ renderer: MetalBackgroundRenderer, _ scene: RenderScene, at time: Double,
-                        window: SIMD4<Float>?, wake: Bool = false, reduced: Bool = false) throws -> Data {
+                        window: SIMD4<Float>?, wake: Bool = false, reduced: Bool = false) async throws -> Data {
         var sample = scene
         sample.particleAttraction?.prismTransition?.depthCrossing = window
         sample.particleAttraction?.prismTransition?.contactWake = wake
         var screen = CRTScreenEffect.off
         screen.reduceMotion = reduced
-        let image = try renderer.renderOffscreen(scene: sample, screenEffect: screen, animationClock: time)
+        let image = try await renderer.renderOffscreen(scene: sample, screenEffect: screen, animationClock: time)
         try #require(image.bytesPerRow == image.width * 4)
         return try #require(image.dataProvider?.data) as Data
     }
@@ -76,9 +76,9 @@ struct DepthCrossingRenderTests {
         let renderer = try makeRenderer()
         var stage = await scene()
         stage.particleAttraction?.playback = .orbit(commit: 11, release: 13)
-        let assembled = try pixels(renderer, stage, at: 11, window: crossing)
+        let assembled = try await pixels(renderer, stage, at: 11, window: crossing)
         #expect(marks(assembled, left: false) > 50)
-        let withdrawing = try pixels(renderer, stage, at: 12.225, window: crossing)
+        let withdrawing = try await pixels(renderer, stage, at: 12.225, window: crossing)
         #expect(marks(withdrawing, left: true) > 50)
         #expect(marks(withdrawing, left: false) == 0)
     }
@@ -88,8 +88,8 @@ struct DepthCrossingRenderTests {
         var stage = await scene()
         stage.particleAttraction?.playback = .burst
         stage.particleAttraction?.foregroundMeshID = nil
-        let original = try pixels(renderer, stage, at: 1.3, window: nil)
-        #expect(try original == pixels(renderer, stage, at: 1.3, window: crossing))
+        let original = try await pixels(renderer, stage, at: 1.3, window: nil)
+        #expect(try await original == pixels(renderer, stage, at: 1.3, window: crossing))
     }
 
     @Test(arguments: [Float(1), 2])
@@ -97,9 +97,9 @@ struct DepthCrossingRenderTests {
         let renderer = try makeRenderer()
         for leftZ: Float in [9, -9] {
             let stage = await scene(leftZ: leftZ, scale: scale)
-            let mid = try pixels(renderer, stage, at: 7.7, window: crossing)
-            let end = try pixels(renderer, stage, at: 10, window: crossing)
-            #expect(try end == pixels(renderer, stage, at: 10, window: nil))
+            let mid = try await pixels(renderer, stage, at: 7.7, window: crossing)
+            let end = try await pixels(renderer, stage, at: 10, window: crossing)
+            #expect(try await end == pixels(renderer, stage, at: 10, window: nil))
 
             let front = leftZ > 0
             #expect(marks(mid, left: front, scale: scale) > 50)
@@ -111,12 +111,12 @@ struct DepthCrossingRenderTests {
     @Test func crossingOverridesWakeOnlyWhenValidAndRespectsReducedMotion() async throws {
         let renderer = try makeRenderer()
         let stage = await scene()
-        let wake = try pixels(renderer, stage, at: 5, window: nil, wake: true)
-        #expect(try wake != pixels(renderer, stage, at: 5, window: nil))
-        #expect(try wake == pixels(renderer, stage, at: 5, window: [0.3, 0.8, 4, 4], wake: true))
-        let active = try pixels(renderer, stage, at: 5, window: crossing)
-        #expect(try active == pixels(renderer, stage, at: 5, window: crossing, wake: true))
-        let reduced = try pixels(renderer, stage, at: 7.7, window: nil, reduced: true)
-        #expect(try reduced == pixels(renderer, stage, at: 7.7, window: crossing, reduced: true))
+        let wake = try await pixels(renderer, stage, at: 5, window: nil, wake: true)
+        #expect(try await wake != pixels(renderer, stage, at: 5, window: nil))
+        #expect(try await wake == pixels(renderer, stage, at: 5, window: [0.3, 0.8, 4, 4], wake: true))
+        let active = try await pixels(renderer, stage, at: 5, window: crossing)
+        #expect(try await active == pixels(renderer, stage, at: 5, window: crossing, wake: true))
+        let reduced = try await pixels(renderer, stage, at: 7.7, window: nil, reduced: true)
+        #expect(try await reduced == pixels(renderer, stage, at: 7.7, window: crossing, reduced: true))
     }
 }

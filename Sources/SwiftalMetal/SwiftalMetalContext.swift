@@ -111,7 +111,24 @@ public final class SwiftalMetalContext: @unchecked Sendable {
     }
 
     func record(_ timing: FrameTimingSnapshot) {
-        registry.withLock { $0.timing = timing }
+        registry.withLock { registry in
+            // A frame ends after the next one began, so the GPU time comes on its own.
+            let gpuUS = registry.timing.gpuUS
+            registry.timing = timing
+            registry.timing.gpuUS = gpuUS
+        }
+    }
+
+    func record(gpuUS: Double) {
+        registry.withLock { $0.timing.gpuUS = gpuUS }
+    }
+
+    /// Creates the pipelines of another device on the thread of the caller. Views of the default device share one context.
+    package static func shared(for device: MTLDevice?) throws -> SwiftalMetalContext {
+        if let device, device.registryID != MTLCreateSystemDefaultDevice()?.registryID {
+            return try SwiftalMetalContext(device: device)
+        }
+        return try shared()
     }
 
     /// Most recent sample from any renderer using this context.

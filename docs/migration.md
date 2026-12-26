@@ -180,7 +180,30 @@ let image = try SwiftalSnapshot.render(root: Panel(), viewport: size).image
 let image = try await SwiftalSnapshot.render(root: Panel(), viewport: size).image
 ```
 
-`MetalBackgroundRenderer.renderOffscreen` is still synchronous.
+### The renderer lives on the main actor
+
+`MetalBackgroundRenderer` and all methods of `SwiftalMetalView` are main-actor isolated. Before, any thread could call them.
+Each view draws on its own thread, so a busy main thread does not stop running animations or streams.
+
+These members wait for that thread and are now `async`. Add `await`:
+
+- `SwiftalHostView`: `performanceSnapshot()`, `frameTimingSnapshot()`
+- `MetalBackgroundRenderer`: `metrics`, `lastPresentedClock`, `frameTimingSnapshot()`, `render(to:at:)`, `renderOffscreen(…)`,
+  `measureSubmittedFrame(…)`, `benchmarkOffscreen(…)`
+
+```swift
+// Before
+let image = try renderer.renderOffscreen(scene: scene)
+let before = hostView.performanceSnapshot()
+
+// After
+let image = try await renderer.renderOffscreen(scene: scene)
+let before = await hostView.performanceSnapshot()
+```
+
+`GPURingStream` and `GPUNumericStream` still take samples from any thread.
+
+**Runtime:** Outside `beginUpdate()` and `endUpdate()`, each renderer call may appear in a frame of its own.
 
 ### Do not occupy the main actor
 

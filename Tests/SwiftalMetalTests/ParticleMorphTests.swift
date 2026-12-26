@@ -6,7 +6,7 @@ import SwiftalDSL
 @testable import SwiftalMetal
 import Testing
 
-struct ParticleMorphTests {
+@MainActor struct ParticleMorphTests {
     private let a = ParticleCloud(points: [[-1, 0], [1, 0]])
     private let b = ParticleCloud(points: [[0, -1], [0, 0], [0, 1]])
 
@@ -47,7 +47,7 @@ struct ParticleMorphTests {
 }
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
-struct ParticleMorphRenderTests {
+@MainActor struct ParticleMorphRenderTests {
     private func privateRenderer() throws -> MetalBackgroundRenderer {
         try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
     }
@@ -71,23 +71,23 @@ struct ParticleMorphRenderTests {
                     let style = ParticleMorph.Style(split: split, motion: motion, gather: gather)
                     let effect = ParticleMorph(from: from, to: to, style: style, startTime: epoch)
                     let source = await scene(effect)
-                    func frame(_ seconds: Double) throws -> Data {
-                        let image = try renderer.renderOffscreen(scene: source, animationClock: epoch + seconds)
+                    func frame(_ seconds: Double) async throws -> Data {
+                        let image = try await renderer.renderOffscreen(scene: source, animationClock: epoch + seconds)
                         return try #require(image.dataProvider?.data) as Data
                     }
-                    let first = try frame(0)
-                    let last = try frame(6)
+                    let first = try await frame(0)
+                    let last = try await frame(6)
                     #expect(first != last)
-                    #expect(try frame(12) == first)
+                    #expect(try await frame(12) == first)
                     for boundary in [1.25, 2.5, 4.75, 6, 8.5, 10.75, 12] {
-                        let left = try frame(boundary - 0.00001)
-                        let right = try frame(boundary + 0.00001)
+                        let left = try await frame(boundary - 0.00001)
+                        let right = try await frame(boundary + 0.00001)
                         let delta = zip(left, right).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
                         #expect(delta < 5000, "Jump at \(boundary) for \(style)")
                     }
-                    if motion == .orbit && gather == .strokes { splits.insert(try frame(1.94)) }
-                    if split == .strokes && gather == .strokes { motions.insert(try frame(3.31)) }
-                    if split == .strokes && motion == .orbit { arrivals.insert(try frame(5.19)) }
+                    if motion == .orbit && gather == .strokes { splits.insert(try await frame(1.94)) }
+                    if split == .strokes && gather == .strokes { motions.insert(try await frame(3.31)) }
+                    if split == .strokes && motion == .orbit { arrivals.insert(try await frame(5.19)) }
                 }
             }
         }
@@ -115,7 +115,7 @@ struct ParticleMorphRenderTests {
         }
         let scene = await SwiftalEngine(root: root, viewport: .init(width: 110, height: 50),
                                         scale: 1, clearColor: .clear).buildScene()
-        let image = try privateRenderer().renderOffscreen(scene: scene, animationClock: 0)
+        let image = try await privateRenderer().renderOffscreen(scene: scene, animationClock: 0)
         let data = try #require(image.dataProvider?.data)
         let bytes = try #require(CFDataGetBytePtr(data))
         withExtendedLifetime(data) {
@@ -135,19 +135,19 @@ struct ParticleMorphRenderTests {
         renderer.submit(scene: source)
         #expect(renderer.isAnimating)
         for i in 1...4 {
-            let metrics = try renderer.measureSubmittedFrame(animationClock: Double(i))
+            let metrics = try await renderer.measureSubmittedFrame(animationClock: Double(i))
             #expect(metrics.drawCallCount == 1)
             #expect(metrics.animatedPrimitiveCount == 1)
         }
         #expect(renderer.context.resourceSnapshot().pipelineCount == 6)
-        let builds = renderer.metrics.slotRebuilds
-        _ = try renderer.measureSubmittedFrame(animationClock: 5)
-        #expect(renderer.metrics.slotRebuilds == builds)
+        let builds = await renderer.metrics.slotRebuilds
+        _ = try await renderer.measureSubmittedFrame(animationClock: 5)
+        #expect(await renderer.metrics.slotRebuilds == builds)
         let reduced = CRTScreenEffect(enabled: false, reduceMotion: true)
         renderer.setScreenEffect(reduced)
         #expect(!renderer.isAnimating)
-        let a = try renderer.renderOffscreen(scene: source, screenEffect: reduced, animationClock: 3)
-        let b = try renderer.renderOffscreen(scene: source, screenEffect: reduced, animationClock: 7)
+        let a = try await renderer.renderOffscreen(scene: source, screenEffect: reduced, animationClock: 3)
+        let b = try await renderer.renderOffscreen(scene: source, screenEffect: reduced, animationClock: 7)
         #expect(CFEqual(a.dataProvider!.data, b.dataProvider!.data))
         renderer.setScreenEffect(.init(enabled: false))
         effect.setSpeed(0, at: 3)

@@ -6,7 +6,7 @@ import SwiftalDSL
 import Testing
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires Metal"))
-struct PrismTransitionTests {
+@MainActor struct PrismTransitionTests {
     @Test func foldedBandsKeepTheirOrderAndReturnToTheLiveRaster() async throws {
         let renderer = try MetalBackgroundRenderer()
         let size = Size2D(width: 240, height: 120)
@@ -22,16 +22,16 @@ struct PrismTransitionTests {
         flow.prismTransition = .init(extent: 210, contacts: [-16,12,16,12])
         flow.orbitLight = .init(ambient: .init(hex: 0xfe134a), emission: .init(hex: 0x00caff))
         flow.orbitLight?.prism = .init(side: 12, axis: [1,2,3], orientation: [0,0,0,1], rate: 0.2, focalDistance: 54)
-        func pixels(_ field: ParticleAttraction?, _ offset: Double) throws -> Data {
+        func pixels(_ field: ParticleAttraction?, _ offset: Double) async throws -> Data {
             var scene = base
             scene.particleAttraction = field
-            let frame = try renderer.renderOffscreen(scene: scene, animationClock: 20+offset)
+            let frame = try await renderer.renderOffscreen(scene: scene, animationClock: 20+offset)
             return try #require(frame.dataProvider?.data) as Data
         }
-        let before = try pixels(flow, -3)
+        let before = try await pixels(flow, -3)
         #expect(before.allSatisfy { $0 == 0 })
-        let folded = try pixels(flow, 2.10)
-        #expect(try folded != pixels(nil, 2.10))
+        let folded = try await pixels(flow, 2.10)
+        #expect(try await folded != pixels(nil, 2.10))
         for row in [51, 64, 77] {
             let centers = try [2, 1, 0].map { channel in
                 let xs = (0..<240).filter { x in
@@ -42,11 +42,11 @@ struct PrismTransitionTests {
             }
             #expect(centers[0] < centers[1] && centers[1] < centers[2])
         }
-        #expect(try pixels(flow, 3.2) == pixels(nil, 3.2))
+        #expect(try await pixels(flow, 3.2) == pixels(nil, 3.2))
         var invalid = flow
         invalid.orbitLight?.prism?.axis = .zero
         flow.prismTransition = nil
-        #expect(try pixels(invalid, 0.51) == pixels(flow, 0.51))
+        #expect(try await pixels(invalid, 0.51) == pixels(flow, 0.51))
     }
 
     @Test func pensWriteOnlyRegisteredPixelsAndExtinguishInsideThePrism() async throws {
@@ -68,10 +68,10 @@ struct PrismTransitionTests {
         flow.orbitLight = .init(ambient: .init(hex: 0xfe134a), emission: .init(hex: 0x00caff))
         flow.orbitLight?.prism = .init(side: 12, axis: [1,2,3], orientation: [0,0,0,1], rate: 0.2, focalDistance: 54)
 
-        func pixels(_ source: RenderScene, _ t: Double, plain: Bool = false) throws -> Data {
+        func pixels(_ source: RenderScene, _ t: Double, plain: Bool = false) async throws -> Data {
             var scene = source
             if !plain { scene.particleAttraction = flow }
-            let frame = try renderer.renderOffscreen(scene: scene, animationClock: 20+t)
+            let frame = try await renderer.renderOffscreen(scene: scene, animationClock: 20+t)
             return try #require(frame.dataProvider?.data) as Data
         }
         func countRegistered(_ data: Data, channel: Int) -> Int {
@@ -85,29 +85,29 @@ struct PrismTransitionTests {
             #expect(misplaced == 0)
             return count
         }
-        let lead = try pixels(base, -0.08)
-        let live = try pixels(base, 3.2, plain: true)
+        let lead = try await pixels(base, -0.08)
+        let live = try await pixels(base, 3.2, plain: true)
         var tracks = Set<Data>()
         for pen in [ParticleAttraction.PrismTransition.Drawing.scan, .refraction, .resonance] {
             flow.prismTransition?.drawing = pen
-            #expect(try pixels(base, -0.08) == lead)
-            let early = try pixels(base, 0.41), mid = try pixels(base, 1.37)
+            #expect(try await pixels(base, -0.08) == lead)
+            let early = try await pixels(base, 0.41), mid = try await pixels(base, 1.37)
             tracks.insert(mid)
             let first = countRegistered(early, channel: 2)
             let second = countRegistered(mid, channel: 2)
             #expect(first > 0 && first < second && second < countRegistered(live, channel: 2))
-            let green = try pixels(changed, 1.37)
+            let green = try await pixels(changed, 1.37)
             #expect(countRegistered(green, channel: 1) > 2000)
             #expect(countRegistered(green, channel: 2) == 0)
-            #expect(try pixels(base, 1.37) == mid)
-            #expect(try pixels(base, 3.19) == live)
-            #expect(try pixels(base, 3.20) == live)
+            #expect(try await pixels(base, 1.37) == mid)
+            #expect(try await pixels(base, 3.19) == live)
+            #expect(try await pixels(base, 3.20) == live)
         }
         #expect(tracks.count == 3)
         // Measure the changed pixels only. The background includes both
         // opaque stripes and holes so it cannot pass with a black backing.
-        func span(_ t: Double) throws -> SIMD2<Int> {
-            let image = try pixels(base, t)
+        func span(_ t: Double) async throws -> SIMD2<Int> {
+            let image = try await pixels(base, t)
             var result = SIMD2<Int>.zero
             for i in 0..<image.count where image[i] != live[i] {
                 result.x = max(result.x, abs(i/4%240-120))
@@ -115,7 +115,7 @@ struct PrismTransitionTests {
             }
             return result
         }
-        let small = try span(2.63), line = try span(2.78), point = try span(3.01)
+        let small = try await span(2.63), line = try await span(2.78), point = try await span(3.01)
         #expect(small.x < 16 && small.y < 16)
         #expect(line.x >= 12 && line.x > 2*line.y)
         #expect(point.x > 0 && point.x < line.x && point.y <= 9)

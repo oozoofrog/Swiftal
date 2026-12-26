@@ -2,13 +2,12 @@
 import UIKit
 import SwiftalCore
 
-/// A drawable backed by the same off-main-thread driver as the AppKit view.
+/// Draws on the thread of its renderer, like the AppKit view.
 @MainActor
 public final class SwiftalMetalView: UIView {
     public override class var layerClass: AnyClass { CAMetalLayer.self }
     private var surface: CAMetalLayer { layer as! CAMetalLayer }
     public nonisolated let renderer: MetalBackgroundRenderer
-    private var driver: MetalFrameDriver?
     private var viewport = Size2D(width: 0, height: 0)
     private var scale: CGFloat = 0
     public var onViewportChange: ((Size2D, Float) -> Void)?
@@ -29,30 +28,41 @@ public final class SwiftalMetalView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
-    deinit { driver?.stop() }
+    private var shown: RenderSurface?
+
+    isolated deinit { hide() }
+
+    private func hide() {
+        if let shown { renderer.detach(shown) }
+        shown = nil
+    }
 
     public override func didMoveToWindow() {
         super.didMoveToWindow()
-        driver?.stop()
-        driver = nil
+        hide()
         let center = NotificationCenter.default
         center.removeObserver(self, name: UIScene.didActivateNotification, object: nil)
         center.removeObserver(self, name: UIScene.willDeactivateNotification, object: nil)
         guard let scene = window?.windowScene else { return }
         center.addObserver(self, selector: #selector(activate), name: UIScene.didActivateNotification, object: scene)
         center.addObserver(self, selector: #selector(deactivate), name: UIScene.willDeactivateNotification, object: scene)
-        driver = MetalFrameDriver(view: self, renderer: renderer, layer: surface)
+        let shown = RenderSurface(view: self, layer: surface, core: renderer.core)
+        self.shown = shown
+        renderer.attach(shown)
         setNeedsLayout()
         updatePolicy()
     }
 
     @objc private func activate() { updatePolicy() }
-    @objc private func deactivate() { driver?.wake(.init(visible: false, fps: 0)) }
+    @objc private func deactivate() {
+        if let shown { renderer.setPolicy(visible: false, fps: 0, for: shown) }
+    }
 
     private func updatePolicy() {
+        guard let shown else { return }
         let active = window?.windowScene?.activationState == .foregroundActive
         let fps = frameRatePolicy.effectiveFPS(lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
-        driver?.wake(.init(visible: active && !isHidden && !bounds.isEmpty, fps: animationSuspended ? 0 : fps))
+        renderer.setPolicy(visible: active && !isHidden && !bounds.isEmpty, fps: animationSuspended ? 0 : fps, for: shown)
     }
 
     public override func layoutSubviews() {

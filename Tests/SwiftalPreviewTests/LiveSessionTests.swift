@@ -50,7 +50,7 @@ import os
         // An un-ordered XCTest window has no display link. Drive the actual
         // drawable as the display link does, without capturing a desktop.
         for i in 0..<100 where (remote?.received ?? 0) == 0 {
-            if remote != nil && i % 10 == 0 { _ = renderer.render(to: layer) }
+            if remote != nil && i % 10 == 0 { _ = await renderer.render(to: layer) }
             try await Task.sleep(for: .milliseconds(30))
         }
         let screen = try #require(remote)
@@ -64,7 +64,7 @@ import os
         screen.send(.down, location: point)
         screen.send(.up, location: point)
         for i in 0..<100 {
-            if i % 10 == 0 { _ = renderer.render(to: layer) }
+            if i % 10 == 0 { _ = await renderer.render(to: layer) }
             if flag.peek(), let img = screen.layer?.contents as! CGImage?,
                let after = img.dataProvider?.data, !CFEqual(data, after) { break }
             try await Task.sleep(for: .milliseconds(30))
@@ -116,7 +116,7 @@ import os
         defer { client.cancel() }
 
         for i in 0..<100 where (remote?.received ?? 0) == 0 {
-            if remote != nil && i % 5 == 0 { _ = renderer.render(to: layer) }
+            if remote != nil && i % 5 == 0 { _ = await renderer.render(to: layer) }
             try await Task.sleep(for: .milliseconds(25))
         }
         let screen = try #require(remote)
@@ -129,7 +129,7 @@ import os
         screen.send(.up, location: point)
         let countAfterTap = screen.received
         for i in 0..<100 {
-            if i % 5 == 0 { _ = renderer.render(to: layer) }
+            if i % 5 == 0 { _ = await renderer.render(to: layer) }
             if flag.peek(), screen.received > countAfterTap { break }
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -221,7 +221,7 @@ import os
         }
         defer { client.cancel() }
         for i in 0..<80 where receivedCount == 0 {
-            if i % 5 == 0 { _ = renderer.render(to: layer) }
+            if i % 5 == 0 { _ = await renderer.render(to: layer) }
             try await Task.sleep(for: .milliseconds(25))
         }
         try await server.value
@@ -416,7 +416,7 @@ import os
         defer { client.cancel() }
 
         for i in 0..<120 where (remote?.received ?? 0) == 0 || viewer.activeTransport != .tcpVideo {
-            if remote != nil && i % 5 == 0 { _ = renderer.render(to: layer) }
+            if remote != nil && i % 5 == 0 { _ = await renderer.render(to: layer) }
             try await Task.sleep(for: .milliseconds(25))
         }
         let screen = try #require(remote)
@@ -429,7 +429,7 @@ import os
         screen.send(.up, location: point)
         let countAfterTap = screen.received
         for i in 0..<100 {
-            if i % 5 == 0 { _ = renderer.render(to: layer) }
+            if i % 5 == 0 { _ = await renderer.render(to: layer) }
             if flag.peek(), screen.received > countAfterTap { break }
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -480,7 +480,7 @@ import os
         defer { client.cancel() }
 
         for i in 0..<100 where (remote?.received ?? 0) == 0 {
-            if remote != nil && i % 5 == 0 { _ = renderer.render(to: layer) }
+            if remote != nil && i % 5 == 0 { _ = await renderer.render(to: layer) }
             try await Task.sleep(for: .milliseconds(25))
         }
         let screen = try #require(remote)
@@ -501,7 +501,7 @@ import os
         host.layoutSubtreeIfNeeded()
         _ = await host.engine.buildScene()
         for i in 0..<12 {
-            _ = renderer.render(to: layer)
+            _ = await renderer.render(to: layer)
             if i < 3 { try await Task.sleep(for: .milliseconds(20)) }
         }
         for _ in 0..<80 where screen.settled == settleBefore {

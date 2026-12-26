@@ -256,10 +256,10 @@ private func captureTappedFrames(
 ) async throws -> (renderOnly: BenchStats, tapDelivery: BenchStats, lastImage: CGImage) {
     // 1. Baseline render submission without preview tap
     var renderOnly: [Double] = []
-    for _ in 0..<3 { _ = renderer.render(to: layer) }
+    for _ in 0..<3 { _ = await renderer.render(to: layer) }
     for _ in 0..<12 {
         let t0 = CACurrentMediaTime()
-        _ = renderer.render(to: layer)
+        _ = await renderer.render(to: layer)
         renderOnly.append((CACurrentMediaTime() - t0) * 1000)
         try await Task.sleep(for: .milliseconds(8))
     }
@@ -281,7 +281,7 @@ private func captureTappedFrames(
     for i in 0..<(samples + 2) {
         try await Task.sleep(for: .milliseconds(72))
         let t0 = CACurrentMediaTime()
-        _ = renderer.render(to: layer)
+        _ = await renderer.render(to: layer)
         guard let (img, deliveredAt) = await iterator.next() else {
             throw NSError(domain: "PreviewBench", code: 1, userInfo: [NSLocalizedDescriptionKey: "Preview tap timed out"])
         }
@@ -497,7 +497,7 @@ private func measureSessionMotionToPhoton(rounds: Int) async throws -> (inputMS:
 
     // Wait for first frame
     for _ in 0..<60 where (remote?.received ?? 0) == 0 {
-        if remote != nil { _ = renderer.render(to: layer) }
+        if remote != nil { _ = await renderer.render(to: layer) }
         try await Task.sleep(for: .milliseconds(25))
     }
     guard let surface = remote else {
@@ -524,7 +524,7 @@ private func measureSessionMotionToPhoton(rounds: Int) async throws -> (inputMS:
         }
         let tHost = hostInputAt.withLock { $0 }
         await host.engine.buildScene()
-        _ = renderer.render(to: layer)
+        _ = await renderer.render(to: layer)
 
         // Wait until viewer decodes and commits the updated frame to CALayer.contents
         while surface.received == prevReceived {

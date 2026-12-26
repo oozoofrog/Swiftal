@@ -7,7 +7,7 @@ import SwiftalDSL
 import Testing
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
-struct ReliefInkTests {
+@MainActor struct ReliefInkTests {
     private let material = ReliefInk(pattern: .descending, center: [64, 64], unit: 8, amount: 1, animated: true)
 
     private func scene(_ ink: ReliefInk? = nil, weight: Float = 1) async -> RenderScene {
@@ -67,8 +67,8 @@ struct ReliefInkTests {
         layered.meshes3D.append(back)
         var bare = cutout
         bare.meshes3D = [back]
-        func pixels(_ scene: RenderScene) throws -> [UInt32] {
-            let image = try renderer.renderOffscreen(scene: scene, animationClock: 1)
+        func pixels(_ scene: RenderScene) async throws -> [UInt32] {
+            let image = try await renderer.renderOffscreen(scene: scene, animationClock: 1)
             let data = try #require(image.dataProvider?.data)
             let bytes = try #require(CFDataGetBytePtr(data))
             return withExtendedLifetime(data) {
@@ -78,14 +78,14 @@ struct ReliefInkTests {
                 }
             }
         }
-        let drawn = try pixels(layered)
-        let background = try pixels(bare)
+        let drawn = try await pixels(layered)
+        let background = try await pixels(bare)
         let holes = zip(drawn, background).filter { $0 == $1 }.count
         #expect(holes > 0 && holes < drawn.count)
         for i in layered.meshes3D[plateIndex].mesh.vertices.indices {
             layered.meshes3D[plateIndex].mesh.vertices[i].color.w = 0
         }
-        let empty = try pixels(layered)
+        let empty = try await pixels(layered)
         #expect(empty.elementsEqual(background))
     }
 
@@ -101,9 +101,9 @@ struct ReliefInkTests {
             plate.meshes3D[0].mesh.vertices[i].color = front ? [1, 0, 0, 1] : [0, 1, 0, 1]
             plate.meshes3D[0].mesh.vertices[i].emissive = front ? 0.5 : 1
         }
-        func draw(_ source: RenderScene, _ time: Double, reduced: Bool = false) throws -> [UInt32] {
+        func draw(_ source: RenderScene, _ time: Double, reduced: Bool = false) async throws -> [UInt32] {
             let fx = CRTScreenEffect(enabled: false, reduceMotion: reduced)
-            let image = try renderer.renderOffscreen(scene: source, screenEffect: fx, animationClock: time)
+            let image = try await renderer.renderOffscreen(scene: source, screenEffect: fx, animationClock: time)
             let data = try #require(image.dataProvider?.data)
             let bytes = try #require(CFDataGetBytePtr(data))
             return withExtendedLifetime(data) {
@@ -115,19 +115,19 @@ struct ReliefInkTests {
         }
         var bare = plate
         bare.meshes3D.removeAll()
-        let background = try draw(bare, 0)
-        let marks = try draw(plate, 0)
+        let background = try await draw(bare, 0)
+        let marks = try await draw(plate, 0)
         #expect(marks.contains(0xffff0000) && marks.contains(background[0]))
         #expect(marks.allSatisfy { $0 == background[0] || $0 == 0xffff0000 })
-        #expect(try draw(plate, 0.25) != marks)
-        #expect(try draw(plate, 256) == marks)
-        #expect(try draw(plate, 0.25, reduced: true) == marks)
+        #expect(try await draw(plate, 0.25) != marks)
+        #expect(try await draw(plate, 256) == marks)
+        #expect(try await draw(plate, 0.25, reduced: true) == marks)
         for i in plate.meshes3D[0].mesh.vertices.indices where plate.meshes3D[0].mesh.vertices[i].normal.z > 0 {
             plate.meshes3D[0].mesh.vertices[i].color.w = 0
         }
-        #expect(try draw(plate, 0) == background)
+        #expect(try await draw(plate, 0) == background)
         plate.meshes3D[0].mesh.indices.reverse()
-        #expect(try draw(plate, 0) == background)
+        #expect(try await draw(plate, 0) == background)
     }
 
     @Test func requestsFramesOnlyForAnimatedVisibleInk() async throws {
@@ -162,10 +162,10 @@ struct ReliefInkTests {
 
     @Test func patternsAnimateWithoutAffectingDepthOrZeroWeight() async throws {
         let renderer = try renderer()
-        func pixels(_ scene: RenderScene, _ time: Double, depth: Bool = false, reduced: Bool = false) throws -> Data {
+        func pixels(_ scene: RenderScene, _ time: Double, depth: Bool = false, reduced: Bool = false) async throws -> Data {
             var fx = CRTScreenEffect.off
             fx.reduceMotion = reduced
-            let image = try renderer.renderOffscreen(scene: scene, screenEffect: fx, animationClock: time,
+            let image = try await renderer.renderOffscreen(scene: scene, screenEffect: fx, animationClock: time,
                                                      debugDepthViewports: depth ? ["stage"] : [])
             return image.dataProvider!.data! as Data
         }
@@ -177,12 +177,12 @@ struct ReliefInkTests {
             var ink = material
             ink.pattern = pattern
             let target = await scene(ink)
-            let first = try pixels(target, 0)
+            let first = try await pixels(target, 0)
             #expect(first != base)
             #expect(seen.insert(first).inserted)
-            #expect(try pixels(target, 0.75) != first)
-            #expect(try pixels(target, 256) == first)
-            #expect(try pixels(target, 0.75, reduced: true) == first)
+            #expect(try await pixels(target, 0.75) != first)
+            #expect(try await pixels(target, 256) == first)
+            #expect(try await pixels(target, 0.75, reduced: true) == first)
             ink.animated = false
             #expect(try await pixels(scene(ink), 0.75) == first)
         }
@@ -194,8 +194,8 @@ extension ReliefInkTests {
     /// that static edges cannot dominate the motion estimate. Y grows down.
     @Test(arguments: [false, true]) func inkMovesInTheDeclaredVerticalDirection(particlesOnly: Bool) async throws {
         let renderer = try renderer()
-        func intensity(_ scene: RenderScene, at time: Double) throws -> [Double] {
-            let image = try renderer.renderOffscreen(scene: scene, animationClock: time)
+        func intensity(_ scene: RenderScene, at time: Double) async throws -> [Double] {
+            let image = try await renderer.renderOffscreen(scene: scene, animationClock: time)
             let data = try #require(image.dataProvider?.data)
             let bytes = try #require(CFDataGetBytePtr(data))
             return withExtendedLifetime(data) {
@@ -211,8 +211,8 @@ extension ReliefInkTests {
             ink.unit = 2
             ink.particlesOnly = particlesOnly
             let plate = await scene(ink)
-            let first = try intensity(plate, at: 0)
-            let next = try intensity(plate, at: 0.25)
+            let first = try await intensity(plate, at: 0)
+            let next = try await intensity(plate, at: 0.25)
             // Each strip can move at a different speed. Compare normalized
             // correlation at 8...19 units/s (4...9.5 pt) with ±1 pt lateral drift.
             func bestMatch(_ column: Int, sign: Int) -> Double {

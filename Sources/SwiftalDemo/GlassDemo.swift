@@ -6,7 +6,7 @@ enum GlassDemo {
     static let size = Size2D(width: 800, height: 480)
     static let initial: [Float] = [214, 400, 586]
 
-    static func renderer() throws -> MetalBackgroundRenderer {
+    @MainActor static func renderer() throws -> MetalBackgroundRenderer {
         let renderer = try MetalBackgroundRenderer()
         try renderer.textures.register(background(.waves), for: "glass.background")
         return renderer
@@ -135,7 +135,7 @@ enum GlassDemo {
     }
 
     /// Identical source, geometry and foreground in every cell for optical comparisons.
-    static func profiles(to path: String, appearance: GlassAppearance) throws {
+    @MainActor static func profiles(to path: String, appearance: GlassAppearance) async throws {
         let renderer = try renderer()
         let viewport = Size2D(width: 800, height: 540)
         var canvas = PrimitiveEmitter(bounds: .init(origin: .zero, size: viewport))
@@ -162,17 +162,17 @@ enum GlassDemo {
             }
         }
         let scene = RenderScene(viewport: viewport, scale: 2, primitives: canvas.primitives, textRuns: canvas.textRuns)
-        try savePNG(renderer.renderOffscreen(scene: scene), to: path)
+        try await savePNG(renderer.renderOffscreen(scene: scene), to: path)
     }
 
-    static func snapshots(to directory: String) throws {
+    @MainActor static func snapshots(to directory: String) async throws {
         let renderer = try renderer()
         for i in 0..<96 {
             let t = Float(i) / 96
             let travel = (1 - cos(t * 2 * .pi)) / 2
             let x = 214 + 78 * travel
             let point = Point2D(x: x + 28, y: 220 + 10 * sin(t * 2 * .pi))
-            let image = try renderer.renderOffscreen(scene: scene([x, 400, 800-x]), glassPointer: point,
+            let image = try await renderer.renderOffscreen(scene: scene([x, 400, 800-x]), glassPointer: point,
                                                      glassPressed: i > 5 && i < 91)
             try savePNG(image, to: directory + String(format: "/glass-%03d.png", i))
         }

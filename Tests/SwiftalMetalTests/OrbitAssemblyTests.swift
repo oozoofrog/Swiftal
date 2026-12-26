@@ -7,7 +7,7 @@ import SwiftalDSL
 import Testing
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
-struct OrbitAssemblyTests {
+@MainActor struct OrbitAssemblyTests {
     @Test func convergenceUsesTheHoldClockWithLongQuietIntervals() throws {
         var c = ParticleAttraction.Convergence(offsets: [[1,2],[3,4]], radius: 10, length: 100)
         let starts = [3.6, 29.6, 45.6, 73.6, 91.6, 112.6, 135.6]
@@ -91,41 +91,41 @@ struct OrbitAssemblyTests {
         flow.playback = .orbit(commit: nil, release: nil)
         flow.orbitLight = .init(ambient: .init(hex: 0xff0033), emission: .init(hex: 0x00caff))
         let peak = ParticleAttraction.absorptionDuration + 4.92
-        func image(_ field: ParticleAttraction, time: Double = ParticleAttraction.absorptionDuration + 4.92, reduce: Bool = false) throws -> Data {
+        func image(_ field: ParticleAttraction, time: Double = ParticleAttraction.absorptionDuration + 4.92, reduce: Bool = false) async throws -> Data {
             var scene = fixture
             scene.particleAttraction = field
             var fx = CRTScreenEffect.off
             fx.reduceMotion = reduce
-            let frame = try renderer.renderOffscreen(scene: scene, screenEffect: fx, animationClock: time)
+            let frame = try await renderer.renderOffscreen(scene: scene, screenEffect: fx, animationClock: time)
             return try #require(frame.dataProvider?.data) as Data
         }
-        let ordinary = try image(flow, time: peak)
-        let accessible = try image(flow, reduce: true)
+        let ordinary = try await image(flow, time: peak)
+        let accessible = try await image(flow, reduce: true)
         flow.orbitLight?.prism = .init(side: 12, axis: .zero, orientation: [0,0,0,1], rate: 0.2, focalDistance: 54)
-        #expect(try image(flow) == ordinary)
+        #expect(try await image(flow) == ordinary)
         flow.orbitLight?.prism?.axis = [1,2,3]
-        let glass = try image(flow)
+        let glass = try await image(flow)
         #expect(glass != ordinary)
-        let dormant = try image(flow, time: peak - 2)
+        let dormant = try await image(flow, time: peak - 2)
         flow.convergence = .init(offsets: [.zero], radius: 27, length: 96)
-        #expect(try image(flow) != glass)
-        #expect(try image(flow, time: peak - 2) == dormant)
-        #expect(try image(flow, reduce: true) == accessible)
+        #expect(try await image(flow) != glass)
+        #expect(try await image(flow, time: peak - 2) == dormant)
+        #expect(try await image(flow, reduce: true) == accessible)
         flow.afterglow = .init(offsets: [[34, -20]], length: 64)
         let hold = ParticleAttraction.absorptionDuration + 1.42
-        let bright = try image(flow, time: hold)
-        let reduced = try image(flow, time: hold, reduce: true)
+        let bright = try await image(flow, time: hold)
+        let reduced = try await image(flow, time: hold, reduce: true)
         var plain = flow
         plain.afterglow = nil
-        #expect(try image(plain, time: hold) != bright)
-        #expect(try image(plain, time: hold, reduce: true) == reduced)
+        #expect(try await image(plain, time: hold) != bright)
+        #expect(try await image(plain, time: hold, reduce: true) == reduced)
         flow.playback = .orbit(commit: hold - 0.05, release: hold + 2)
         plain.playback = flow.playback
-        #expect(try image(plain, time: hold) == image(flow, time: hold))
+        #expect(try await image(plain, time: hold) == image(flow, time: hold))
         flow.playback = .orbit(commit: peak - 0.1, release: peak + 2)
-        let leaving = try image(flow)
+        let leaving = try await image(flow)
         flow.convergence = nil
-        #expect(try image(flow) == leaving)
+        #expect(try await image(flow) == leaving)
     }
 
     @Test func plasmaCollectsBeforeBothLayersLeaveTheSamePoint() async throws {
@@ -137,13 +137,13 @@ struct OrbitAssemblyTests {
         flow.focalDiameter = 20
         flow.playback = .orbit(commit: nil, release: nil)
         flow.timing.absorption = 8
-        func sample(_ t: Double, _ plasma: Bool = true, reduce: Bool = false) throws -> [UInt32] {
+        func sample(_ t: Double, _ plasma: Bool = true, reduce: Bool = false) async throws -> [UInt32] {
             var scene = fixture
             scene.particleAttraction = flow
             scene.particleAttraction?.plasmaFormation = plasma
             var effect = CRTScreenEffect.off
             effect.reduceMotion = reduce
-            let image = try renderer.renderOffscreen(scene: scene, screenEffect: effect, animationClock: t)
+            let image = try await renderer.renderOffscreen(scene: scene, screenEffect: effect, animationClock: t)
             let data = try #require(image.dataProvider?.data) as Data
             try #require(image.bytesPerRow == 4 * image.width)
             return data.withUnsafeBytes { Array($0.bindMemory(to: UInt32.self)) }
@@ -152,19 +152,19 @@ struct OrbitAssemblyTests {
             let x = i % 200 - 100, y = i / 200 - 100
             return x*x + y*y
         }
-        let initial = try sample(0)
-        #expect(try initial.elementsEqual(sample(0, false)))
-        let compressed = try sample(6.4)
+        let initial = try await sample(0)
+        #expect(try await initial.elementsEqual(sample(0, false)))
+        let compressed = try await sample(6.4)
         let core = compressed.indices.filter { compressed[$0] != 0 }
         #expect(core.count > 50 && core.allSatisfy { distanceSquared($0) < 29*29 })
         #expect(compressed[20100] >> 24 > 200)
         #expect(core.allSatisfy { (compressed[$0] & 255) >= ((compressed[$0] >> 16) & 255) })
-        let opening = try sample(6.91)
+        let opening = try await sample(6.91)
         // Wait until the blue core has relinquished the center. During its
         // overlap even a landed texel can still carry blue light.
-        let growing = try sample(7.38)
-        let seated = try sample(7.94)
-        let held = try sample(8)
+        let growing = try await sample(7.38)
+        let seated = try await sample(7.94)
+        let held = try await sample(8)
         let spots = held.indices.filter { held[$0] == 0xffff0000 || held[$0] == 0xff00ff00 }
         let inFlight = opening.indices.filter { distanceSquared($0) > 24*24 && opening[$0] != 0 && held[$0] == 0 }
         #expect(!inFlight.isEmpty)
@@ -175,8 +175,8 @@ struct OrbitAssemblyTests {
             #expect(landed.count < targets.count)
             #expect(targets.filter { seated[$0] == pigment }.count > landed.count)
         }
-        #expect(try held.elementsEqual(sample(8, false)))
-        #expect(try sample(6.4, reduce: true).elementsEqual(sample(6.4, false, reduce: true)))
+        #expect(try await held.elementsEqual(sample(8, false)))
+        #expect(try await sample(6.4, reduce: true).elementsEqual(sample(6.4, false, reduce: true)))
     }
 
     @Test func prismMaskIsIndependentOfSceneLightingAndKeepsTheGlyphCutout() async throws {
@@ -188,14 +188,14 @@ struct OrbitAssemblyTests {
         flow.focalDiameter = 12
         flow.playback = .orbit(commit: nil, release: nil)
         flow.orbitLight = .init(ambient: .init(hex: 0xff0000), emission: .init(hex: 0x00caff))
-        func image() throws -> Data {
+        func image() async throws -> Data {
             fixture.particleAttraction = flow
-            let frame = try renderer.renderOffscreen(scene: fixture, animationClock: 23.25)
+            let frame = try await renderer.renderOffscreen(scene: fixture, animationClock: 23.25)
             return try #require(frame.dataProvider?.data) as Data
         }
-        let unlit = try image()
+        let unlit = try await image()
         flow.orbitLight?.prism = .init(side: 10, axis: [1,2,3], orientation: [0,0,0,1], rate: 0.2, focalDistance: 45)
-        let exposed = try image()
+        let exposed = try await image()
         var mesh = fixture.meshes3D[0].mesh
         for i in mesh.vertices.indices { mesh.vertices[i].receivesPrismLight = false }
         #expect(mesh.vertices.allSatisfy { $0.isUnlit && !$0.receivesPrismLight })
@@ -205,7 +205,7 @@ struct OrbitAssemblyTests {
         vertex.receivesPrismLight = true
         #expect(vertex.receivesPrismLight && !vertex.isUnlit)
         fixture.meshes3D[0].mesh = mesh
-        let masked = try image()
+        let masked = try await image()
         let band = stride(from: 4*200*40, to: 4*200*70, by: 4)
         #expect(band.contains { exposed[$0] > unlit[$0] })
         #expect(band.allSatisfy { masked[$0] == unlit[$0] && masked[$0+3] == exposed[$0+3] })
@@ -218,10 +218,10 @@ struct OrbitAssemblyTests {
         flow.focalDiameter = 20
         flow.foregroundMeshID = "letters"
         flow.playback = .orbit(commit: nil, release: nil)
-        func pixels(_ source: RenderScene, _ field: ParticleAttraction?, _ time: Double) throws -> [UInt32] {
+        func pixels(_ source: RenderScene, _ field: ParticleAttraction?, _ time: Double) async throws -> [UInt32] {
             var frame = source
             frame.particleAttraction = field
-            let image = try renderer.renderOffscreen(scene: frame, animationClock: time)
+            let image = try await renderer.renderOffscreen(scene: frame, animationClock: time)
             let data = try #require(image.dataProvider?.data)
             let bytes = try #require(CFDataGetBytePtr(data))
             return withExtendedLifetime(data) {
@@ -235,24 +235,24 @@ struct OrbitAssemblyTests {
         var screen = scene
         screen.meshes3D.removeAll()
         screen.primitives.removeLast()
-        let background = try pixels(screen, nil, 0)
-        let initial = try pixels(scene, flow, 0)
+        let background = try await pixels(screen, nil, 0)
+        let initial = try await pixels(scene, flow, 0)
         #expect(initial.elementsEqual(background))
-        let splitting = try pixels(scene, flow, 2)
+        let splitting = try await pixels(scene, flow, 2)
         #expect(splitting.contains { $0 >> 24 < 250 })
         #expect(splitting.contains(0xff0000ff))
 
         // The mesh is stationary during assembly. Landed strokes occupy
         // their final coordinates, with no cube or miniature of the mesh.
-        let firstWave = try pixels(scene, flow, 13)
-        let secondWave = try pixels(scene, flow, 17)
-        let settled = try pixels(scene, flow, 21)
+        let firstWave = try await pixels(scene, flow, 13)
+        let secondWave = try await pixels(scene, flow, 17)
+        let settled = try await pixels(scene, flow, 21)
         let strokes = settled.indices.filter { settled[$0] == 0xffff0000 }
         let early = strokes.filter { firstWave[$0] == settled[$0] }
         let later = strokes.filter { secondWave[$0] == settled[$0] }
         #expect(!early.isEmpty && early.count < later.count && later.count < strokes.count)
         #expect(!settled.contains(0xff00ff00))
-        let held = try pixels(scene, flow, 24)
+        let held = try await pixels(scene, flow, 24)
         let plate = held.indices.filter { (55..<145).contains($0 % 200) && (55..<145).contains($0 / 200) }
         #expect(plate.contains { held[$0] == 0xffff0000 })
         #expect(plate.contains { held[$0] == 0 })
@@ -262,17 +262,17 @@ struct OrbitAssemblyTests {
         flow.playback = .burst
         var ordinary = flow
         ordinary.foregroundMeshID = nil
-        let expanding = try pixels(scene, flow, 0.7)
-        let reference = try pixels(scene, ordinary, 0.7)
+        let expanding = try await pixels(scene, flow, 0.7)
+        let reference = try await pixels(scene, ordinary, 0.7)
         #expect(expanding.elementsEqual(reference))
-        let landed = try pixels(scene, flow, 4)
-        let destination = try pixels(scene, nil, 4)
+        let landed = try await pixels(scene, flow, 4)
+        let destination = try await pixels(scene, nil, 4)
         #expect(landed.elementsEqual(destination))
         flow.pulseStart = 263
         let deadline = 263 + ParticleAttraction.burstDuration
         #expect(!flow.isAnimating(at: deadline))
-        let exact = try pixels(scene, flow, deadline)
-        let plain = try pixels(scene, nil, deadline)
+        let exact = try await pixels(scene, flow, deadline)
+        let plain = try await pixels(scene, nil, deadline)
         #expect(exact.elementsEqual(plain))
     }
 }
@@ -307,8 +307,8 @@ extension OrbitAssemblyTests {
         flow.playback = .orbit(commit: nil, release: nil)
         scene.particleAttraction = flow
 
-        func sample(_ time: Double) throws -> [UInt32] {
-            let image = try renderer.renderOffscreen(scene: scene, animationClock: time)
+        func sample(_ time: Double) async throws -> [UInt32] {
+            let image = try await renderer.renderOffscreen(scene: scene, animationClock: time)
             let data = try #require(image.dataProvider?.data)
             let bytes = try #require(CFDataGetBytePtr(data))
             return withExtendedLifetime(data) {
@@ -318,16 +318,16 @@ extension OrbitAssemblyTests {
                 }
             }
         }
-        let start = try sample(0)
+        let start = try await sample(0)
         #expect(start.allSatisfy { $0 == 0xff0000ff })
-        let held = try sample(24)
+        let held = try await sample(24)
         #expect(held[5050] == 0xff00ff00)
         #expect(held.contains(0xffff0000) && held.contains(0))
         #expect(!held.contains(0xff0000ff))
         // The orbit pass magnifies the center. Check the exact source clip
         // without that pass, keeping the same depth and draw bands.
         scene.particleAttraction = nil
-        let plain = try sample(24)
+        let plain = try await sample(24)
         let greenPixels = plain.indices.filter { plain[$0] == 0xff00ff00 }
         #expect(greenPixels.count == 400)
         #expect(greenPixels.allSatisfy { (40..<60).contains($0 % 100) && (40..<60).contains($0 / 100) })

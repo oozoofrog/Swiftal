@@ -68,13 +68,18 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     private var pointerCaptured = false
 
     private let surface = CAMetalLayer()
-    private var driver: MetalFrameDriver?
+    private var shown: RenderSurface?
     private var lastSize: Size2D?
     private var lastScale: Float = 0
     private var tracking: NSTrackingArea?
     private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
 
-    deinit { driver?.stop() }
+    isolated deinit { hide() }
+
+    private func hide() {
+        if let shown { renderer.detach(shown) }
+        shown = nil
+    }
 
     public init(frame: NSRect = .zero, renderer: MetalBackgroundRenderer) {
         self.renderer = renderer
@@ -96,35 +101,37 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     @available(*, unavailable)
     public required init?(coder: NSCoder) { nil }
 
-    public nonisolated func submit(scene: RenderScene) { renderer.submit(scene: scene) }
-    public nonisolated func playScrollTransition(_ transition: ScrollTransition) {
+    public func beginUpdate() { renderer.beginUpdate() }
+    public func endUpdate() { renderer.endUpdate() }
+    public func submit(scene: RenderScene) { renderer.submit(scene: scene) }
+    public func playScrollTransition(_ transition: ScrollTransition) {
         renderer.playScrollTransition(transition)
     }
-    public nonisolated func setScrollOffsetY(_ offset: Float) { renderer.setScrollOffsetY(offset) }
-    public nonisolated func setFocus(id: String?) { renderer.setFocus(id: id) }
-    public nonisolated func registerStream(_ stream: GPURingStream) { renderer.registerStream(stream) }
-    public nonisolated func registerNumericStream(_ stream: GPUNumericStream) { renderer.registerNumericStream(stream) }
-    public nonisolated func setScrollOffset(_ offset: Point2D, forRegion id: String) {
+    public func setScrollOffsetY(_ offset: Float) { renderer.setScrollOffsetY(offset) }
+    public func setFocus(id: String?) { renderer.setFocus(id: id) }
+    public func registerStream(_ stream: GPURingStream) { renderer.registerStream(stream) }
+    public func registerNumericStream(_ stream: GPUNumericStream) { renderer.registerNumericStream(stream) }
+    public func setScrollOffset(_ offset: Point2D, forRegion id: String) {
         renderer.setScrollOffset(offset, forRegion: id)
     }
-    public nonisolated func setTransform(_ transform: GroupTransform, forGroup id: String) {
+    public func setTransform(_ transform: GroupTransform, forGroup id: String) {
         renderer.setTransform(transform, forGroup: id)
     }
-    public nonisolated func setCamera3D(_ camera: Camera3D, forViewport id: String) {
+    public func setCamera3D(_ camera: Camera3D, forViewport id: String) {
         renderer.setCamera3D(camera, forViewport: id)
     }
-    public nonisolated func playCameraTransition(_ transition: CameraTransition,
+    public func playCameraTransition(_ transition: CameraTransition,
                                                  completion: (@MainActor @Sendable () -> Void)?) {
         renderer.playCameraTransition(transition, completion: completion)
     }
-    public nonisolated func setSpatialTransform(_ transform: Transform3D, forLayer id: String) {
+    public func setSpatialTransform(_ transform: Transform3D, forLayer id: String) {
         renderer.setSpatialTransform(transform, forLayer: id)
     }
-    public nonisolated func playSpatialTransition(_ transition: SpatialTransition,
+    public func playSpatialTransition(_ transition: SpatialTransition,
                                                   completion: (@MainActor @Sendable () -> Void)?) {
         renderer.playSpatialTransition(transition, completion: completion)
     }
-    public nonisolated func setDebugDepthBuffer(_ enabled: Bool, forViewport id: String) {
+    public func setDebugDepthBuffer(_ enabled: Bool, forViewport id: String) {
         renderer.setDebugDepthBuffer(enabled, forViewport: id)
     }
 
@@ -136,8 +143,7 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
         NotificationCenter.default.removeObserver(self, name: NSNotification.Name.NSProcessInfoPowerStateDidChange,
                                                   object: nil)
         renderer.setGlassPointer(nil)
-        driver?.stop()
-        driver = nil
+        hide()
         super.viewWillMove(toWindow: newWindow)
     }
 
@@ -145,7 +151,9 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
         super.viewDidMoveToWindow()
         guard let window else { return }
         lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-        driver = MetalFrameDriver(view: self, renderer: renderer, layer: surface)
+        let shown = RenderSurface(view: self, layer: surface, core: renderer.core)
+        self.shown = shown
+        renderer.attach(shown)
         NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged(_:)),
             name: NSWindow.didChangeOcclusionStateNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(powerStateChanged(_:)),
@@ -177,7 +185,7 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
 
     private func invalidateFrame() {
         let fps = animationSuspended ? 0 : frameRatePolicy.effectiveFPS(lowPowerMode: lowPowerMode)
-        driver?.wake(.init(visible: visible, fps: fps))
+        if let shown { renderer.setPolicy(visible: visible, fps: fps, for: shown) }
     }
 
     public override func layout() { super.layout(); updateViewport() }
@@ -450,10 +458,13 @@ private final class PanelElement: NSAccessibilityElement {
     }
 
     override func accessibilityFrame() -> NSRect {
-        guard let renderer, let scene = renderer.submittedScene else { return .zero }
-        let rect = scene.visibleRect(node.frame, clipRect: node.clipRect, group: node.scrollGroup,
-                                     spaces: renderer.currentSpaces())
-        guard rect.width > 0, rect.height > 0 else { return .zero }
+        guard let renderer else { return .zero }
+        let (frame, clipRect, group) = (node.frame, node.clipRect, node.scrollGroup)
+        // AppKit reads accessibility frames on the main thread.
+        let rect = MainActor.assumeIsolated {
+            renderer.submittedScene?.visibleRect(frame, clipRect: clipRect, group: group, spaces: renderer.currentSpaces())
+        }
+        guard let rect, rect.width > 0, rect.height > 0 else { return .zero }
         return NSRect(x: screenFrame.minX + CGFloat(rect.x), y: screenFrame.maxY - CGFloat(rect.maxY),
                       width: CGFloat(rect.width), height: CGFloat(rect.height))
     }

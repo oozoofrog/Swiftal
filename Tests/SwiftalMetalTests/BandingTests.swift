@@ -5,11 +5,11 @@ import SwiftalCore
 import Testing
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
-struct BandingTests {
+@MainActor struct BandingTests {
     private func bands(_ scene: RenderScene) throws -> [DrawBand] {
         let renderer = try MetalBackgroundRenderer()
         let frame = FrameBuffers()
-        try frame.prepare(scene, serial: nil, context: renderer.context, owner: ObjectIdentifier(renderer))
+        try frame.prepare(scene, serial: nil, context: renderer.context, owner: renderer.core.owner)
         return frame.bands
     }
 

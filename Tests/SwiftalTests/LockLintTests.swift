@@ -20,8 +20,6 @@ struct LockLintTests {
             "Sources/SwiftalBench/PreviewBench.swift": 1,
             "Sources/SwiftalBench/VideoBench.swift": 8,
             "Sources/SwiftalCore/GPUDataStream.swift": 4,
-            "Sources/SwiftalMetal/MetalBackgroundRenderer.swift": 6,
-            "Sources/SwiftalMetal/MetalFrameDriver.swift": 1,
             "Sources/SwiftalMetal/PreviewFrameTap.swift": 2,
             "Sources/SwiftalMetal/PreviewSurfaceTap.swift": 2,
             "Sources/SwiftalMetal/SwiftalMetalContext.swift": 2,
@@ -31,7 +29,6 @@ struct LockLintTests {
             "Sources/SwiftalPreview/PreviewLiveSession.swift": 1,
             "Sources/SwiftalPreview/PreviewQUICLink.swift": 5,
             "Sources/SwiftalPreview/PreviewXPC.swift": 1,
-            "Tests/SwiftalMetalTests/SwiftalMetalTests.swift": 2,
             "Tests/SwiftalPreviewTests/LiveSessionTests.swift": 2,
             "Tests/SwiftalPreviewTests/LiveVideoCodecTests.swift": 5,
             "Tests/SwiftalPreviewTests/PreviewQUICLinkTests.swift": 2,
@@ -46,7 +43,6 @@ struct LockLintTests {
         coversTests: true,
         existing: [
             "Sources/SwiftalBench/VideoBench.swift": 12,
-            "Sources/SwiftalMetal/MetalBackgroundRenderer.swift": 10,
             "Sources/SwiftalMetal/PreviewFrameTap.swift": 3,
             "Sources/SwiftalMetal/PreviewSurfaceTap.swift": 3,
             "Sources/SwiftalPreview/LiveSurface.swift": 6,
@@ -65,10 +61,10 @@ struct LockLintTests {
         pattern: #"\b(?:Thread|RunLoop|CFRunLoop\w*|pthread_create\w*|Timer|performSelector|waitUntilDone|waitUntilCompleted|waitUntilScheduled)\b|\b(?:forMode|afterDelay)\s*:"#,
         coversTests: false,
         existing: [
-            "Sources/SwiftalBench/main.swift": 2,
+            "Sources/SwiftalBench/main.swift": 1,
             "Sources/SwiftalDemo/main.swift": 3,
-            "Sources/SwiftalMetal/MetalBackgroundRenderer.swift": 1,
-            "Sources/SwiftalMetal/MetalFrameDriver.swift": 16
+            // The one exception: each view draws on its own thread, because the shared pool can be full.
+            "Sources/SwiftalMetal/RenderThread.swift": 11
         ])
 
     /// `@unchecked Sendable` stays legal on a struct that holds an immutable system handle.
@@ -79,8 +75,6 @@ struct LockLintTests {
         existing: [
             "Sources/SwiftalCore/GPUDataStream.swift": 2,
             "Sources/SwiftalMetal/GlyphAtlas.swift": 2,
-            "Sources/SwiftalMetal/MetalBackgroundRenderer.swift": 1,
-            "Sources/SwiftalMetal/MetalFrameDriver.swift": 1,
             "Sources/SwiftalMetal/PreviewFrameTap.swift": 2,
             "Sources/SwiftalMetal/PreviewSurfaceTap.swift": 2,
             "Sources/SwiftalMetal/SwiftalMetalContext.swift": 1,

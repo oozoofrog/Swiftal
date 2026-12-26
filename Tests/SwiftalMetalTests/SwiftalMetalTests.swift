@@ -39,8 +39,8 @@ private struct Pixels {
 }
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
-struct SwiftalMetalTests {
-    @Test func crtInputMatchesRenderedTargetsAcrossTheScreen() throws {
+@MainActor struct SwiftalMetalTests {
+    @Test func crtInputMatchesRenderedTargetsAcrossTheScreen() async throws {
         let renderer = try MetalBackgroundRenderer()
         let size = Size2D(width: 320, height: 760)
         let fx = CRTScreenEffect(curvature: 0.035, chromaticAberration: 0, bloom: 0)
@@ -52,7 +52,7 @@ struct SwiftalMetalTests {
                                     primitives: boxes.map { RenderPrimitive(frame: $0, kind: .roundedRect, fill: .cyan) })
             renderer.submit(scene: scene)
             renderer.setScreenEffect(fx)
-            let pixels = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: fx))
+            let pixels = Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: fx))
             for (target, box) in zip(targets, boxes) {
                 var hits = 0
                 for y in Int((target.y - 32) * scale)...Int((target.y + 32) * scale) where y >= 0 && y < Int(size.height * scale) {
@@ -114,11 +114,15 @@ struct SwiftalMetalTests {
 
     @Test func envelopeWakesRenderer() throws {
         let renderer = try MetalBackgroundRenderer()
-        let wakes = OSAllocatedUnfairLock(initialState: 0)
-        renderer.onDemand { wakes.withLock { $0 += 1 } }
         renderer.setCRTEnvelope(.init(scaleY: 0.08))
         renderer.setCRTEnvelope(.identity)
-        #expect(wakes.withLock { $0 } == 2)
+        #expect(renderer.sentRevision == 2)
+        renderer.beginUpdate()
+        renderer.setCRTEnvelope(.init(scaleY: 0.08))
+        renderer.setCRTEnvelope(.identity)
+        #expect(renderer.sentRevision == 2)
+        renderer.endUpdate()
+        #expect(renderer.sentRevision == 3)
     }
 
     @Test func ringWritesSharedBuffer() throws {
@@ -137,21 +141,21 @@ struct SwiftalMetalTests {
         withExtendedLifetime(buffer) {}
     }
 
-    @Test func trackingWidensRenderedGlyphSpan() throws {
+    @Test func trackingWidensRenderedGlyphSpan() async throws {
         let renderer = try MetalBackgroundRenderer()
         let frame = Rect2D(width: 160, height: 32)
-        func span(_ tracking: Float) throws -> Int {
+        func span(_ tracking: Float) async throws -> Int {
             let font = FontSpec(family: "Menlo-Bold", size: 16, tracking: tracking)
             let scene = RenderScene(viewport: frame.size, scale: 2, clearColor: .clear,
                 textRuns: [.init(text: "MMMMMM", frame: frame, font: font)])
-            let pixels = Pixels(try renderer.renderOffscreen(scene: scene))
+            let pixels = Pixels(try await renderer.renderOffscreen(scene: scene))
             let columns = (0..<320).filter { pixels.ink($0..<($0 + 1), 0..<64) > 0 }
             let first = try #require(columns.first)
             let last = try #require(columns.last)
             return last - first
         }
         // Five gaps, two points per gap, two pixels per point.
-        let delta = try span(2) - span(0)
+        let delta = try await span(2) - span(0)
         #expect(delta == 20)
     }
 
@@ -185,7 +189,7 @@ struct SwiftalMetalTests {
         #expect(receiver.clicks == 2)
     }
 
-    @Test func aVacatedBezelLeavesTransparentPixelsAtEveryEdge() throws {
+    @Test func aVacatedBezelLeavesTransparentPixelsAtEveryEdge() async throws {
         let renderer = try MetalBackgroundRenderer()
         let scene = RenderScene(viewport: .init(width: 160, height: 200), scale: 2, clearColor: .clear,
             primitives: [
@@ -195,9 +199,9 @@ struct SwiftalMetalTests {
                                 kind: .roundedRect, fill: .cyan)
             ], particleAttraction: ParticleAttraction(center: .init(x: 80, y: 92), protectedRadius: 15,
                                                     strength: 1, pulseStart: 0))
-        let start = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 0))
-        let peak = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 12))
-        let end = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 22))
+        let start = Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: 0))
+        let peak = Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: 12))
+        let end = Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: 22))
         for (x, y) in [(2,200), (318,200), (160,2), (160,398), (150,200)] {
             #expect(start.rgba(x,y) & 255 == 255)
             #expect(peak.rgba(x,y) == 0)
@@ -209,9 +213,9 @@ struct SwiftalMetalTests {
         held.particleAttraction?.playback = .hold
         held.accessibilityNodes = [AccessibilityNode(id: 1, frame: .init(x: 4, y: 15, width: 45, height: 18),
                                                      focusID: "row")]
-        let waiting = Pixels(try renderer.renderOffscreen(scene: held, animationClock: 21))
+        let waiting = Pixels(try await renderer.renderOffscreen(scene: held, animationClock: 21))
         for time in [22.0, 44, 256, 3600] {
-            let still = Pixels(try renderer.renderOffscreen(scene: held, focusedID: "row", animationClock: time,
+            let still = Pixels(try await renderer.renderOffscreen(scene: held, focusedID: "row", animationClock: time,
                                                             glassPointer: .init(x: 154, y: 100)))
             #expect(CFEqual(still.data, waiting.data))
             #expect(still.rgba(160,184) == start.rgba(160,184))
@@ -224,7 +228,7 @@ struct SwiftalMetalTests {
         #expect(!renderer.isAnimating)
     }
 
-    @Test func inclinedInfallSweepsAcrossTheAxisBeforeReachingTheOrbit() throws {
+    @Test @MainActor func inclinedInfallSweepsAcrossTheAxisBeforeReachingTheOrbit() async throws {
         let renderer = try MetalBackgroundRenderer()
         // Start with a single white chip bank entirely to the right of the center line.
         var flow = ParticleAttraction(center: .init(x: 150, y: 150), protectedRadius: 10, strength: 1, pulseStart: 0)
@@ -235,23 +239,24 @@ struct SwiftalMetalTests {
             primitives: [RenderPrimitive(frame: .init(x: 246, y: 133, width: 32, height: 34),
                                          kind: .roundedRect, fill: ColorRGBA(hex: 0xffffff))],
             particleAttraction: flow)
-        func frame(_ t: Double) throws -> Pixels {
-            Pixels(try renderer.renderOffscreen(scene: scene, animationClock: t))
+        func frame(_ t: Double) async throws -> Pixels {
+            Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: t))
         }
-        let first = try frame(0)
+        let first = try await frame(0)
         #expect(first.lit(486..<560, 260..<340) > 3500)
         #expect(first.lit(0..<280, 0..<600) == 0)
-        let crossing = try [11.0, 12, 13, 14, 15].map(frame)
+        var crossing = [Pixels]()
+        for t in [11.0, 12, 13, 14, 15] { crossing.append(try await frame(t)) }
         #expect(crossing.map { $0.lit(20..<248, 190..<410) }.max() ?? 0 > 70)
-        let settled = try frame(23)
+        let settled = try await frame(23)
         #expect(settled.lit(0..<200, 0..<600) == 0)
-        let resumed = try frame(13)
+        let resumed = try await frame(13)
         #expect(CFEqual(resumed.data, crossing[2].data))
     }
 
-    @Test func reversingDiskInclinationExchangesTheNearAndFarArcs() throws {
+    @Test func reversingDiskInclinationExchangesTheNearAndFarArcs() async throws {
         let renderer = try MetalBackgroundRenderer()
-        func coverage(_ inclination: Float) throws -> Int {
+        func coverage(_ inclination: Float) async throws -> Int {
             var flow = ParticleAttraction(center: .init(x: 150, y: 150), protectedRadius: 9, strength: 1, pulseStart: 0)
             flow.playback = .orbit(commit: nil, release: nil)
             flow.vortex = .init(inclination: inclination, roll: 0, turns: 1.36)
@@ -259,10 +264,10 @@ struct SwiftalMetalTests {
                 primitives: [RenderPrimitive(frame: .init(x: 244, y: 134, width: 34, height: 32),
                                              kind: .roundedRect, fill: ColorRGBA(hex: 0xffffff))],
                 particleAttraction: flow)
-            let image = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 10.8))
+            let image = Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: 10.8))
             return image.lit(0..<600,0..<600)
         }
-        let near = try coverage(1.04), far = try coverage(-1.04)
+        let near = try await coverage(1.04), far = try await coverage(-1.04)
         #expect(far > 0 && near > 2 * far)
     }
 
@@ -275,18 +280,18 @@ struct SwiftalMetalTests {
         let point = ParticleAttraction.BurstPoint(from: [0, 4, 0], to: [0, 30, 0], diameter: 4, color: .cyan)
         flow.burstSource = .init(emitters: [point], surrounding: [])
         scene.particleAttraction = flow
-        func frame(_ offset: Double) throws -> Pixels {
-            Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 256 + offset))
+        func frame(_ offset: Double) async throws -> Pixels {
+            Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: 256 + offset))
         }
-        #expect(try frame(-1.5).ink(0..<400, 0..<400) == 0)
-        #expect(try frame(-0.64).lit(190..<210, 204..<228) > 0)
-        #expect(try frame(-0.05).lit(190..<210, 254..<266) > 0)
-        #expect(try frame(3.16).ink(0..<400, 0..<400) == 0)
+        #expect(try await frame(-1.5).ink(0..<400, 0..<400) == 0)
+        #expect(try await frame(-0.64).lit(190..<210, 204..<228) > 0)
+        #expect(try await frame(-0.05).lit(190..<210, 254..<266) > 0)
+        #expect(try await frame(3.16).ink(0..<400, 0..<400) == 0)
         await renderer.releaseResources(.allRecreatable)
         #expect(renderer.resourceSnapshot().geometryBufferBytes == 0)
     }
 
-    @Test func burstHasDirectionalPlumesAndLandsBeforeTheCutoff() throws {
+    @Test func burstHasDirectionalPlumesAndLandsBeforeTheCutoff() async throws {
         let renderer = try MetalBackgroundRenderer()
         let panel = RenderScene(viewport: .init(width: 360, height: 360), scale: 2, clearColor: .clear, primitives: [
             RenderPrimitive(frame: .init(x: 0, y: 0, width: 360, height: 360), kind: .roundedRect,
@@ -296,7 +301,7 @@ struct SwiftalMetalTests {
         var flow = ParticleAttraction(center: .init(x: 180, y: 180), protectedRadius: 1, strength: 1, pulseStart: 4)
         flow.playback = .burst
         scene.particleAttraction = flow
-        let shot = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 4.4))
+        let shot = Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: 4.4))
         // On a uniform square, a circular wave would put nearly equal energy in each sector.
         var sectors = [Double](repeating: 0, count: 24)
         for y in 100..<620 {
@@ -311,12 +316,12 @@ struct SwiftalMetalTests {
         let variation = sqrt(sectors.reduce(0) { $0 + pow($1 / max(1, mean) - 1, 2) } / 24)
         #expect(mean > 0)
         #expect(variation > 0.23)
-        let landed = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 7.15))
-        let target = Pixels(try renderer.renderOffscreen(scene: panel))
+        let landed = Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: 7.15))
+        let target = Pixels(try await renderer.renderOffscreen(scene: panel))
         #expect(CFEqual(landed.data, target.data))
     }
 
-    @Test func orbitRetainsMotionAndTheBurstLandsOnTheReceivingScene() throws {
+    @Test func orbitRetainsMotionAndTheBurstLandsOnTheReceivingScene() async throws {
         let renderer = try MetalBackgroundRenderer()
         let target = RenderScene(viewport: .init(width: 200, height: 200), scale: 2, clearColor: .clear,
             primitives: [
@@ -329,11 +334,11 @@ struct SwiftalMetalTests {
         var flow = ParticleAttraction(center: .init(x: 100, y: 100), protectedRadius: 12, strength: 1, pulseStart: 0)
         flow.focalDiameter = 8
         flow.playback = .orbit(commit: nil, release: nil)
-        func frame(_ time: Double) throws -> Pixels {
+        func frame(_ time: Double) async throws -> Pixels {
             scene.particleAttraction = flow
-            return Pixels(try renderer.renderOffscreen(scene: scene, animationClock: time))
+            return Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: time))
         }
-        let first = try frame(0), held = try frame(22), next = try frame(22.5), wrap = try frame(278)
+        let first = try await frame(0), held = try await frame(22), next = try await frame(22.5), wrap = try await frame(278)
         #expect(!CFEqual(held.data, next.data))
         #expect(CFEqual(held.data, wrap.data))
         #expect(held.lit(174..<226,174..<226) > first.lit(174..<226,174..<226))
@@ -346,31 +351,31 @@ struct SwiftalMetalTests {
         flow.pulseStart = epoch
         let fresh = try MetalBackgroundRenderer()
         scene.particleAttraction = flow
-        let restored = Pixels(try fresh.renderOffscreen(scene: scene, animationClock: epoch + 22.5))
+        let restored = Pixels(try await fresh.renderOffscreen(scene: scene, animationClock: epoch + 22.5))
         #expect(CFEqual(next.data, restored.data))
-        let advanced = Pixels(try fresh.renderOffscreen(scene: scene, animationClock: epoch + 22.516))
+        let advanced = Pixels(try await fresh.renderOffscreen(scene: scene, animationClock: epoch + 22.516))
         #expect(!CFEqual(advanced.data, restored.data))
         flow.pulseStart = 0
         flow.playback = .orbit(commit: 1, release: 4)
-        let compressed = try frame(3)
+        let compressed = try await frame(3)
         #expect(compressed.rgba(3,3) == 0)
-        let departed = try frame(4.7)
+        let departed = try await frame(4.7)
         #expect(departed.ink(0..<400,0..<400) == 0)
         flow.playback = .burst
         flow.pulseStart = 4
-        let before = try frame(3.99), flash = try frame(4), halfway = try frame(5.4)
+        let before = try await frame(3.99), flash = try await frame(4), halfway = try await frame(5.4)
         #expect(before.ink(0..<400,0..<400) == 0)
         #expect(flash.rgba(200,200) & 255 > 190)
         #expect(halfway.lit(0..<400,0..<400) > 0 && halfway.rgba(2,2) == 0)
-        let finished = try frame(4 + ParticleAttraction.burstDuration + 0.01)
-        let ordinary = Pixels(try renderer.renderOffscreen(scene: target))
+        let finished = try await frame(4 + ParticleAttraction.burstDuration + 0.01)
+        let ordinary = Pixels(try await renderer.renderOffscreen(scene: target))
         #expect(CFEqual(finished.data, ordinary.data))
         flow.pulseStart = epoch + 4
-        let old = try frame(epoch + 86_400)
+        let old = try await frame(epoch + 86_400)
         #expect(CFEqual(old.data, ordinary.data))
     }
 
-    @Test func suctionStartsBesideTheAnchorAndSpeedsUpAsChipsApproach() throws {
+    @Test func suctionStartsBesideTheAnchorAndSpeedsUpAsChipsApproach() async throws {
         let renderer = try MetalBackgroundRenderer()
         // Both patches lie on the same ray from an off-center sink.
         let scene = RenderScene(viewport: .init(width: 240, height: 160), scale: 2,
@@ -381,8 +386,8 @@ struct SwiftalMetalTests {
                             kind: .roundedRect, fill: ColorRGBA(hex: 0x00ff00))
         ], particleAttraction: ParticleAttraction(center: .init(x: 83, y: 80), protectedRadius: 10,
                                                 strength: 1, pulseStart: 0))
-        func frame(_ t: Double) throws -> Pixels {
-            Pixels(try renderer.renderOffscreen(scene: scene, animationClock: t))
+        func frame(_ t: Double) async throws -> Pixels {
+            Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: t))
         }
         func nearX(_ p: Pixels) throws -> Double {
             var sum = 0, count = 0
@@ -395,9 +400,9 @@ struct SwiftalMetalTests {
             try #require(count > 40)
             return Double(sum) / Double(count)
         }
-        let first = try frame(0), near = try frame(6), both = try frame(11)
-        let x0 = try nearX(first), x4 = try nearX(frame(4))
-        let x6 = try nearX(near), x8 = try nearX(frame(8))
+        let first = try await frame(0), near = try await frame(6), both = try await frame(11)
+        let x0 = try nearX(first), x4 = try await nearX(frame(4))
+        let x6 = try nearX(near), x8 = try await nearX(frame(8))
         #expect(abs(x4 - x0) < 2)
         #expect(x4 - x6 > 2)
         #expect(x6 - x8 > x4 - x6)
@@ -420,20 +425,20 @@ struct SwiftalMetalTests {
                                        strength: 1, pulseStart: 255.5)
         field.protectedRegion = .init(x: 0, y: 0, width: 50, height: 20)
         field.protectedBottomInset = 16
-        let baseline = Pixels(try renderer.renderOffscreen(scene: scene))
+        let baseline = Pixels(try await renderer.renderOffscreen(scene: scene))
         let reduced = CRTScreenEffect.cyberpunkCRT(reduceMotion: true)
-        let still = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: reduced))
+        let still = Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: reduced))
         scene.particleAttraction = field
-        func render(_ t: Double, _ effect: CRTScreenEffect = .off) throws -> Pixels {
-            Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: effect, animationClock: t))
+        func render(_ t: Double, _ effect: CRTScreenEffect = .off) async throws -> Pixels {
+            Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: effect, animationClock: t))
         }
         // Start either side of a 256-second clock wrap. A red or green
         // chip should take several seconds to get into the empty middle.
-        let first = try render(255.5)
-        let early = try render(256.5)
-        let peeling = try render(263.5)
-        let halfway = try render(267.5)
-        let next = try render(277.5)
+        let first = try await render(255.5)
+        let early = try await render(256.5)
+        let peeling = try await render(263.5)
+        let halfway = try await render(267.5)
+        let next = try await render(277.5)
         let middle = 100..<300
         #expect(first.lit(middle, 40..<200) == 0)
         #expect(early.lit(middle, 40..<200) == 0)
@@ -458,13 +463,13 @@ struct SwiftalMetalTests {
         #expect(halfway.lit(196..<204, 116..<124) == 0)
         #expect(halfway.rgba(18, 12) == baseline.rgba(18, 12))
         #expect(halfway.rgba(360, 228) == baseline.rgba(360, 228))
-        #expect(try render(267.5, reduced).data as Data == still.data as Data)
-        #expect(try render(267.5, .cyberpunkCRT()).lit(middle, 40..<200) > 50)
-        let pointer = Pixels(try renderer.renderOffscreen(scene: scene, animationClock: 267.5,
+        #expect(try await render(267.5, reduced).data as Data == still.data as Data)
+        #expect(try await render(267.5, .cyberpunkCRT()).lit(middle, 40..<200) > 50)
+        let pointer = Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: 267.5,
                                                           glassPointer: .init(x: 20, y: 60)))
         scene.accessibilityNodes = [AccessibilityNode(id: 1, frame: .init(x: 6, y: 43, width: 28, height: 32),
                                                         focusID: "row")]
-        let focused = Pixels(try renderer.renderOffscreen(scene: scene, focusedID: "row", animationClock: 267.5))
+        let focused = Pixels(try await renderer.renderOffscreen(scene: scene, focusedID: "row", animationClock: 267.5))
         for image in [pointer, focused] {
             #expect(image.lit(24..<58, 98..<140) == 34 * 42)
             #expect(image.lit(336..<386, 88..<148) < 1750)
@@ -477,32 +482,32 @@ struct SwiftalMetalTests {
         scene.particleAttraction = field
         scene.scrollRegions = [.init(id: "device", groupId: 1, viewport: .init(width: 200, height: 100),
                                      contentSize: .init(width: 200, height: 320))]
-        let away = try renderer.renderOffscreen(scene: scene, animationClock: 267.5,
+        let away = try await renderer.renderOffscreen(scene: scene, animationClock: 267.5,
                                                 scrollOffsets: ["device": .init(x: 0, y: 140)])
         #expect(Pixels(away).data as Data == baseline.data as Data)
         scene.primitives = []
-        #expect(try render(267.5).lit(0..<400, 0..<240) == 0)
+        #expect(try await render(267.5).lit(0..<400, 0..<240) == 0)
         #expect(renderer.resourceSnapshot().intermediateTextureBytes > 0)
         await renderer.releaseResources(.allRecreatable)
         #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
     }
 
-    @Test func crtPostProcessCoverageAndBypass() throws {
+    @Test func crtPostProcessCoverageAndBypass() async throws {
         let renderer = try MetalBackgroundRenderer()
         let scene = RenderScene(viewport: .init(width: 120, height: 80), scale: 2,
                                 clearColor: ColorRGBA(hex: 0x808080).opacity(0.5))
         renderer.submit(scene: scene)
-        let baseline = try renderer.measureSubmittedFrame()
+        let baseline = try await renderer.measureSubmittedFrame()
         renderer.setScreenEffect(.cyberpunkCRT())
-        let crt = try renderer.measureSubmittedFrame()
+        let crt = try await renderer.measureSubmittedFrame()
         #expect(crt.drawCallCount == baseline.drawCallCount + 1)
-        #expect(try renderer.measureSubmittedFrame(screenEffect: .off).drawCallCount == baseline.drawCallCount)
-        let plain = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: .off))
-        let glass = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT()))
+        #expect(try await renderer.measureSubmittedFrame(screenEffect: .off).drawCallCount == baseline.drawCallCount)
+        let plain = Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: .off))
+        let glass = Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT()))
         #expect(plain.rgba(0, 0) == plain.rgba(120, 80))
         #expect(glass.rgba(120, 80) != glass.rgba(120, 81))
         #expect(glass.rgba(120, 80) & 255 == plain.rgba(120, 80) & 255)
-        let burst = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT(glitch: 1)))
+        let burst = Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT(glitch: 1)))
         for x in [0, 239] {
             for y in [0, 159] {
                 #expect(glass.rgba(x, y) == 0)
@@ -511,37 +516,37 @@ struct SwiftalMetalTests {
         }
     }
 
-    @Test func launchTearsMoveCoverageBetweenSlices() throws {
+    @Test func launchTearsMoveCoverageBetweenSlices() async throws {
         let renderer = try MetalBackgroundRenderer()
         let scene = RenderScene(viewport: .init(width: 512, height: 180), scale: 1, clearColor: .clear,
                                 primitives: [.init(frame: .init(x: 250, y: 0, width: 12, height: 180),
                                                    kind: .roundedRect, fill: ColorRGBA(hex: 0xffffff))])
-        func edges(_ effect: CRTScreenEffect) throws -> [Int] {
-            let pixels = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: effect))
+        func edges(_ effect: CRTScreenEffect) async throws -> [Int] {
+            let pixels = Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: effect))
             return (10..<170).map { y in (220..<290).first { pixels.rgba($0, y) & 255 > 127 } ?? -1 }
         }
         let effect = CRTScreenEffect.cyberpunkCRT(glitch: 1, time: 0.23)
-        let torn = try edges(effect)
+        let torn = try await edges(effect)
         #expect(torn.min()! > 220)
         #expect(torn.max()! - torn.min()! > 8)
-        #expect(try edges(effect) == torn)
-        #expect(try edges(.cyberpunkCRT(glitch: 1, time: 0.34)) != torn)
-        #expect(try edges(.cyberpunkCRT(glitch: 1, reduceMotion: true)) == edges(.cyberpunkCRT()))
+        #expect(try await edges(effect) == torn)
+        #expect(try await edges(.cyberpunkCRT(glitch: 1, time: 0.34)) != torn)
+        #expect(try await edges(.cyberpunkCRT(glitch: 1, reduceMotion: true)) == edges(.cyberpunkCRT()))
     }
 
-    @Test func crtEnvelopePixels() throws {
+    @Test func crtEnvelopePixels() async throws {
         let renderer = try MetalBackgroundRenderer()
         let box = Rect2D(width: 120, height: 100)
         let scene = RenderScene(viewport: box.size, scale: 1, clearColor: .clear, primitives: [
             .init(frame: box, kind: .roundedRect, fill: ColorRGBA(hex: 0x102030), cornerRadius: 16)
         ])
-        let normal = Pixels(try renderer.renderOffscreen(scene: scene, crtEnvelope: .identity))
+        let normal = Pixels(try await renderer.renderOffscreen(scene: scene, crtEnvelope: .identity))
         #expect(normal.rgba(60, 50) == 0x102030ff)
         for x in [0, 119] {
             for y in [0, 99] { #expect(normal.rgba(x, y) == 0) }
         }
         let collapsed = CRTEnvelope(scaleX: 1, scaleY: 0.08, brightness: 1.8, alpha: 1, flash: 0.7)
-        let line = Pixels(try renderer.renderOffscreen(scene: scene, crtEnvelope: collapsed))
+        let line = Pixels(try await renderer.renderOffscreen(scene: scene, crtEnvelope: collapsed))
         let bytes = line.data as Data
         #expect(bytes.prefix(46 * line.stride).allSatisfy { $0 == 0 })
         #expect(bytes.suffix(46 * line.stride).allSatisfy { $0 == 0 })
@@ -549,26 +554,27 @@ struct SwiftalMetalTests {
         let center = line.rgba(60, 50)
         #expect((206...208).contains(center >> 24))
         #expect((center & 255) == 255)
-        let narrow = Pixels(try renderer.renderOffscreen(scene: scene, crtEnvelope: .init(scaleX: 0.5)))
+        let narrow = Pixels(try await renderer.renderOffscreen(scene: scene, crtEnvelope: .init(scaleX: 0.5)))
         #expect(narrow.ink(0..<30, 0..<100) == 0)
         #expect(narrow.ink(30..<90, 49..<51) == 120)
         #expect(narrow.ink(90..<120, 0..<100) == 0)
-        let off = Pixels(try renderer.renderOffscreen(scene: scene, crtEnvelope: .init(alpha: 0, flash: 1)))
+        let off = Pixels(try await renderer.renderOffscreen(scene: scene, crtEnvelope: .init(alpha: 0, flash: 1)))
         #expect((off.data as Data).allSatisfy { $0 == 0 })
     }
 
     // The same phase probe used on NSGlassEffectView (2x) and UIGlassEffect (3x).
     // A flat tint changes amplitude but cannot fake the displacement of a sinusoid.
-    @Test func glassPhaseResponse() throws {
+    @Test func glassPhaseResponse() async throws {
         let renderer = try MetalBackgroundRenderer()
-        func probe(_ profile: GlassProfile, _ appearance: GlassAppearance = .light, scale: Int, height: Int, expected: [Double]) throws {
+        func probe(_ profile: GlassProfile, _ appearance: GlassAppearance = .light, scale: Int, height: Int, expected: [Double]) async throws {
             let width = 384
             let s = Float(scale)
             var panel = RenderPrimitive(frame: .init(x: 64, y: 0, width: 256, height: Float(height)),
                                         kind: .glassPanel, cornerRadius: 24)
             panel.glassProfile = profile
             panel.glassAppearance = appearance
-            let phases = try (0..<4).map { phase in
+            var phases = [Pixels]()
+            for phase in 0..<4 {
                 var bars = [RenderPrimitive]()
                 for i in 0..<(width * scale) {
                     let x = Float(i) / s
@@ -579,7 +585,7 @@ struct SwiftalMetalTests {
                 }
                 let scene = RenderScene(viewport: .init(width: Float(width), height: Float(height)),
                                         scale: s, clearColor: .black, primitives: bars + [panel])
-                return Pixels(try renderer.renderOffscreen(scene: scene))
+                phases.append(Pixels(try await renderer.renderOffscreen(scene: scene)))
             }
             func shift(_ x: Int) -> Double {
                 let v = phases.map { Double($0.rgba(x, height * scale / 2) >> 24) }
@@ -606,21 +612,21 @@ struct SwiftalMetalTests {
                 #expect(abs(right - target) < 2, "\(sample) right")
             }
         }
-        try probe(.macOSRegular, scale: 2, height: 140, expected: [30.9, 18.2, 9.3, 4.1, 1.2, 0.1])
-        try probe(.macOSClear, scale: 2, height: 140, expected: [39.4, 23.2, 13.2, 7.3, 3.5, 1.5])
-        try probe(.iOSRegular, scale: 3, height: 150, expected: [10.1, 6.6, 2.9, 1.1, 0.1, 0])
-        try probe(.iOSClear, scale: 3, height: 150, expected: [37.4, 22, 10.9, 4.3, 0.9, 0])
-        try probe(.macOSRegular, .dark, scale: 2, height: 140, expected: [32, 19.2, 9.6, 4.4, 0.9, 0])
-        try probe(.macOSClear, .dark, scale: 2, height: 140, expected: [39.4, 23.2, 13.3, 7.5, 3.5, 1.5])
-        try probe(.iOSRegular, .dark, scale: 3, height: 150, expected: [8.5, 6.3, 3.4, 1, 0, -0.3])
-        try probe(.iOSClear, .dark, scale: 3, height: 150, expected: [37.4, 22, 10.9, 4.3, 0.9, 0])
-        try probe(.macOSRegular, scale: 2, height: 48, expected: [12.2, 6.1, 2.3, 0.8, 0.3, -0.1])
-        try probe(.macOSClear, scale: 2, height: 48, expected: [19.6, 10.9, 4.9, 1.6, 0.1, -0.3])
-        try probe(.iOSRegular, scale: 3, height: 44, expected: [3.8, 1.4, 0.1, -0.1, -0.1, -0.1])
-        try probe(.iOSClear, scale: 3, height: 44, expected: [16.4, 8.6, 3.3, 0.7, 0, -0.1])
+        try await probe(.macOSRegular, scale: 2, height: 140, expected: [30.9, 18.2, 9.3, 4.1, 1.2, 0.1])
+        try await probe(.macOSClear, scale: 2, height: 140, expected: [39.4, 23.2, 13.2, 7.3, 3.5, 1.5])
+        try await probe(.iOSRegular, scale: 3, height: 150, expected: [10.1, 6.6, 2.9, 1.1, 0.1, 0])
+        try await probe(.iOSClear, scale: 3, height: 150, expected: [37.4, 22, 10.9, 4.3, 0.9, 0])
+        try await probe(.macOSRegular, .dark, scale: 2, height: 140, expected: [32, 19.2, 9.6, 4.4, 0.9, 0])
+        try await probe(.macOSClear, .dark, scale: 2, height: 140, expected: [39.4, 23.2, 13.3, 7.5, 3.5, 1.5])
+        try await probe(.iOSRegular, .dark, scale: 3, height: 150, expected: [8.5, 6.3, 3.4, 1, 0, -0.3])
+        try await probe(.iOSClear, .dark, scale: 3, height: 150, expected: [37.4, 22, 10.9, 4.3, 0.9, 0])
+        try await probe(.macOSRegular, scale: 2, height: 48, expected: [12.2, 6.1, 2.3, 0.8, 0.3, -0.1])
+        try await probe(.macOSClear, scale: 2, height: 48, expected: [19.6, 10.9, 4.9, 1.6, 0.1, -0.3])
+        try await probe(.iOSRegular, scale: 3, height: 44, expected: [3.8, 1.4, 0.1, -0.1, -0.1, -0.1])
+        try await probe(.iOSClear, scale: 3, height: 44, expected: [16.4, 8.6, 3.3, 0.7, 0, -0.1])
     }
 
-    @Test func glassStepResponse() throws {
+    @Test func glassStepResponse() async throws {
         let renderer = try MetalBackgroundRenderer()
         let white = RenderPrimitive(frame: .init(x: 192, y: 0, width: 192, height: 140),
                                     kind: .roundedRect, fill: .white)
@@ -629,7 +635,7 @@ struct SwiftalMetalTests {
             panel.glassProfile = profile
             let scene = RenderScene(viewport: .init(width: 384, height: 140), scale: 2, clearColor: .black,
                                     primitives: [white, panel])
-            let image = Pixels(try renderer.renderOffscreen(scene: scene))
+            let image = Pixels(try await renderer.renderOffscreen(scene: scene))
             let row = (200...568).map { Double(image.rgba($0, 140) >> 24) }
             let span = row.last! - row.first!
             #expect(span > 100)
@@ -644,14 +650,14 @@ struct SwiftalMetalTests {
         panel.glassProfile = .iOSClear
         var scene = RenderScene(viewport: .init(width: 192, height: 96), scale: 2, clearColor: .clear,
                                 primitives: [panel])
-        let empty = Pixels(try renderer.renderOffscreen(scene: scene))
+        let empty = Pixels(try await renderer.renderOffscreen(scene: scene))
         #expect((empty.data as Data).allSatisfy { $0 == 0 })
         let stripe = RenderPrimitive(frame: .init(width: 96, height: 96), kind: .roundedRect, fill: .white)
         scene.primitives = [panel, stripe, panel]
-        let clear = Pixels(try renderer.renderOffscreen(scene: scene))
+        let clear = Pixels(try await renderer.renderOffscreen(scene: scene))
         panel.glassProfile = .iOSRegular
         scene.primitives[2] = panel
-        let regular = Pixels(try renderer.renderOffscreen(scene: scene))
+        let regular = Pixels(try await renderer.renderOffscreen(scene: scene))
         #expect((clear.rgba(205, 96) & 255) < 5)
         #expect((regular.rgba(205, 96) & 255) > 40)
         #expect(renderer.resourceSnapshot().intermediateTextureBytes > 0)
@@ -659,9 +665,9 @@ struct SwiftalMetalTests {
         #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
     }
 
-    @Test func glassBridgeRespondsToSpacingAndGroup() throws {
+    @Test func glassBridgeRespondsToSpacingAndGroup() async throws {
         let renderer = try MetalBackgroundRenderer()
-        func render(_ gap: Float, group: UInt32 = 1) throws -> Pixels {
+        func render(_ gap: Float, group: UInt32 = 1) async throws -> Pixels {
             var left = RenderPrimitive(frame: .init(x: 8, y: 8, width: 60, height: 60),
                                        kind: .glassPanel, fill: .white, cornerRadius: 30, param1: 1, param2: 5)
             left.glassGroup = 1
@@ -670,12 +676,12 @@ struct SwiftalMetalTests {
             right.glassGroup = group
             let scene = RenderScene(viewport: .init(width: 180, height: 76), scale: 1, clearColor: .clear,
                                     primitives: [left, right])
-            return Pixels(try renderer.renderOffscreen(scene: scene))
+            return Pixels(try await renderer.renderOffscreen(scene: scene))
         }
-        let near = try render(8)
-        let narrow = try render(16)
-        let apart = try render(40)
-        let independent = try render(8, group: 2)
+        let near = try await render(8)
+        let narrow = try await render(16)
+        let apart = try await render(40)
+        let independent = try await render(8, group: 2)
         #expect(near.rgba(72, 38) == 0xffffffff)
         #expect(near.ink(72..<73, 0..<76) > narrow.ink(76..<77, 0..<76))
         #expect(narrow.ink(76..<77, 0..<76) > 0)
@@ -683,27 +689,27 @@ struct SwiftalMetalTests {
         #expect(independent.rgba(72, 38) == 0)
     }
 
-    @Test func glassPointerFollowsPressAtRetinaScale() throws {
+    @Test func glassPointerFollowsPressAtRetinaScale() async throws {
         let renderer = try MetalBackgroundRenderer()
         let panel = RenderPrimitive(frame: .init(x: 20, y: 10, width: 220, height: 100),
                                     kind: .glassPanel, param0: 1, param2: 6)
         let scene = RenderScene(viewport: .init(width: 260, height: 120), scale: 2, clearColor: .black,
                                 primitives: [panel])
-        func draw(_ x: Float?, pressed: Bool = false) throws -> Pixels {
+        func draw(_ x: Float?, pressed: Bool = false) async throws -> Pixels {
             let pointer = x.map { Point2D(x: $0, y: 60) }
-            return Pixels(try renderer.renderOffscreen(scene: scene, glassPointer: pointer, glassPressed: pressed))
+            return Pixels(try await renderer.renderOffscreen(scene: scene, glassPointer: pointer, glassPressed: pressed))
         }
-        let idle = try draw(nil)
-        let hover = try draw(60)
-        let press = try draw(60, pressed: true)
-        let drag = try draw(200, pressed: true)
+        let idle = try await draw(nil)
+        let hover = try await draw(60)
+        let press = try await draw(60, pressed: true)
+        let drag = try await draw(200, pressed: true)
         #expect(idle.rgba(120, 120) < hover.rgba(120, 120))
         #expect(hover.rgba(120, 120) < press.rgba(120, 120))
         #expect(drag.rgba(400, 120) > drag.rgba(120, 120))
         #expect(press.rgba(10, 120) == idle.rgba(10, 120))
     }
 
-    @Test func overlappingGlassUsesLatestBackdrop() throws {
+    @Test func overlappingGlassUsesLatestBackdrop() async throws {
         let renderer = try MetalBackgroundRenderer()
         let panel = RenderPrimitive(frame: .init(width: 64, height: 64), kind: .glassPanel, param2: 6)
         let scene = RenderScene(viewport: .init(width: 64, height: 64), scale: 2, clearColor: .clear,
@@ -712,16 +718,16 @@ struct SwiftalMetalTests {
                 .init(frame: .init(width: 32, height: 64), kind: .roundedRect, fill: .white),
                 panel
             ])
-        let image = Pixels(try renderer.renderOffscreen(scene: scene))
+        let image = Pixels(try await renderer.renderOffscreen(scene: scene))
         let edge = image.rgba(64, 64)
         #expect((1...254).contains(edge & 255))
         #expect(edge >> 24 == edge & 255)
         #expect(image.rgba(90, 64) == 0)
     }
 
-    @Test func glassSamplesOnlyEarlierContent() throws {
+    @Test func glassSamplesOnlyEarlierContent() async throws {
         let renderer = try MetalBackgroundRenderer()
-        func render(_ blur: Float, _ displacement: Float) throws -> Pixels {
+        func render(_ blur: Float, _ displacement: Float) async throws -> Pixels {
             let scene = RenderScene(viewport: .init(width: 80, height: 60), scale: 1, clearColor: .black,
                 primitives: [
                     .init(frame: .init(x: 24, y: 0, width: 16, height: 60), kind: .roundedRect, fill: .white),
@@ -729,11 +735,11 @@ struct SwiftalMetalTests {
                           cornerRadius: 8, param2: blur, param3: displacement),
                     .init(frame: .init(x: 53, y: 20, width: 2, height: 20), kind: .roundedRect, fill: .white)
                 ])
-            return Pixels(try renderer.renderOffscreen(scene: scene))
+            return Pixels(try await renderer.renderOffscreen(scene: scene))
         }
-        let flat = try render(0, 0)
-        let blur = try render(8, 0)
-        let lens = try render(0, 6)
+        let flat = try await render(0, 0)
+        let blur = try await render(8, 0)
+        let lens = try await render(0, 6)
         #expect(flat.rgba(40, 30) == 0x000000ff)
         #expect((1...254).contains(blur.rgba(40, 30) >> 24))
         #expect(blur.rgba(40, 5) == 0x000000ff)
@@ -744,7 +750,7 @@ struct SwiftalMetalTests {
         #expect(lens.rgba(40, 30) == flat.rgba(40, 30))
     }
 
-    @Test func composite() throws {
+    @Test func composite() async throws {
         let renderer = try MetalBackgroundRenderer()
         let stream = GPURingStream(capacity: 5)
         stream.push(contentsOf: [0, 0.25, 1, 0.25, 0])
@@ -774,7 +780,7 @@ struct SwiftalMetalTests {
                       font: .readout, color: .white, alignment: .trailing, opacity: 0.5,
                       clipRect: .init(width: 185, height: 150))
             ])
-        let image = try renderer.renderOffscreen(scene: scene)
+        let image = try await renderer.renderOffscreen(scene: scene)
         #expect(image.width == 440 && image.height == 320)
         let pixels = Pixels(image)
         #expect(pixels.rgba(50,50) == 0xff0000ff)
@@ -796,17 +802,17 @@ struct SwiftalMetalTests {
         #expect(pixels.ink(250..<300, 220..<276) == 0)
         #expect(pixels.ink(300..<370, 220..<276) > 100)
         #expect(pixels.ink(370..<400, 220..<276) == 0)
-        #expect(renderer.metrics.drawCallCount == 3)
-        #expect(renderer.metrics.glyphCount == 11)
+        #expect(await renderer.metrics.drawCallCount == 3)
+        #expect(await renderer.metrics.glyphCount == 11)
         #expect(pixels.rgba(310,112) == 0xff0000ff)
         stream.push(0)
-        let updated = Pixels(try renderer.renderOffscreen(scene: scene))
+        let updated = Pixels(try await renderer.renderOffscreen(scene: scene))
         #expect(updated.rgba(310,112) == 0)
         #expect(updated.rgba(265,112) == 0xff0000ff)
-        #expect(renderer.metrics.frameCounter == 2)
+        #expect(await renderer.metrics.frameCounter == 2)
     }
 
-    @Test func paintOrderAndContinuousBar() throws {
+    @Test func paintOrderAndContinuousBar() async throws {
         let renderer = try MetalBackgroundRenderer()
         let box = Rect2D(width: 60, height: 20)
         let scene = RenderScene(viewport: box.size, scale: 1, clearColor: .black, primitives: [
@@ -815,14 +821,14 @@ struct SwiftalMetalTests {
             .init(frame: box, kind: .heatBar, fill: .cyan, borderColor: .green, param0: 0.5,
                   clipRect: .init(width: 25, height: 20), zIndex: 1)
         ])
-        let pixels = Pixels(try renderer.renderOffscreen(scene: scene))
+        let pixels = Pixels(try await renderer.renderOffscreen(scene: scene))
         #expect(pixels.rgba(23,10) == 0x35f6ffff)
         #expect(pixels.rgba(28,10) == 0xffffffff)
         #expect(pixels.rgba(52,10) == 0xfcee09ff)
-        #expect(renderer.metrics.drawCallCount == 1)
+        #expect(await renderer.metrics.drawCallCount == 1)
     }
 
-    @Test func tenThousand() throws {
+    @Test func tenThousand() async throws {
         let renderer = try MetalBackgroundRenderer()
         let items = (0..<10_000).map { i in
             RenderPrimitive(frame: Rect2D(x: Float(i % 100) * 10, y: Float(i / 100) * 10,
@@ -831,18 +837,18 @@ struct SwiftalMetalTests {
                             fill: .cyan, borderColor: .surface, borderWidth: 1, cornerRadius: 2)
         }
         let scene = RenderScene(viewport: Size2D(width: 1000, height: 1000), scale: 1, primitives: items)
-        let stats = try renderer.benchmarkOffscreen(scene: scene, iterations: 30)
+        let stats = try await renderer.benchmarkOffscreen(scene: scene, iterations: 30)
         print(String(format: "Metal 10000 x %d draws=%d CPU avg/p95 %.4f/%.4f ms GPU avg/p95 %.4f/%.4f ms wall %.4f ms/frame",
                      stats.iterations, stats.drawCallCount, stats.averageCPUEncodeMS, stats.p95CPUEncodeMS,
                      stats.averageGPUMS, stats.p95GPUMS, stats.averageFrameMS))
-        #expect(renderer.metrics.primitiveCount == 10_000)
+        #expect(await renderer.metrics.primitiveCount == 10_000)
         #expect(stats.drawCallCount == 1)
         #expect(stats.averageGPUMS > 0)
         #expect(stats.averageFrameMS < 16)
         #expect(stats.p95CPUEncodeMS + stats.p95GPUMS < 16)
     }
 
-    @Test func atlasRepackingPreservesEarlierGlyphs() throws {
+    @Test func atlasRepackingPreservesEarlierGlyphs() async throws {
         let renderer = try MetalBackgroundRenderer()
         let text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         let runs = text.enumerated().map { index, letter in
@@ -852,29 +858,29 @@ struct SwiftalMetalTests {
         }
         let scene = RenderScene(viewport: .init(width: 1320, height: 1200), scale: 2,
                                 clearColor: .clear, textRuns: runs)
-        let pixels = Pixels(try renderer.renderOffscreen(scene: scene))
+        let pixels = Pixels(try await renderer.renderOffscreen(scene: scene))
         #expect(pixels.ink(0..<440, 0..<480) > 5000)
         #expect(pixels.ink(440..<880, 1920..<2400) > 5000)
-        #expect(renderer.metrics.glyphCount == 26)
-        #expect(renderer.metrics.drawCallCount == 1)
+        #expect(await renderer.metrics.glyphCount == 26)
+        #expect(await renderer.metrics.drawCallCount == 1)
     }
 
-    @Test func growingBuffers() throws {
+    @Test func growingBuffers() async throws {
         let renderer = try MetalBackgroundRenderer()
         let tile = Rect2D(width: 3, height: 3)
         let item = RenderPrimitive(frame: tile, kind: .roundedRect, fill: .green)
         var scene = RenderScene(viewport: Size2D(width: 1600, height: 1000), scale: 1, primitives: [item])
-        _ = try renderer.renderOffscreen(scene: scene)
+        _ = try await renderer.renderOffscreen(scene: scene)
         scene.primitives = (0..<100_000).map { i in
             var next = item
             next.frame.x = Float(i % 400) * 4
             next.frame.y = Float(i / 400) * 4
             return next
         }
-        let pixels = Pixels(try renderer.renderOffscreen(scene: scene))
+        let pixels = Pixels(try await renderer.renderOffscreen(scene: scene))
         #expect(pixels.rgba(1,1) == 0x39ffaaff)
         #expect(pixels.rgba(1597,997) == 0x39ffaaff)
-        #expect(renderer.metrics.drawCallCount == 1)
+        #expect(await renderer.metrics.drawCallCount == 1)
     }
 
     @MainActor @Test func hostView() async throws {
@@ -891,16 +897,16 @@ struct SwiftalMetalTests {
         view.submit(scene: RenderScene(viewport: size, scale: Float(layer.contentsScale),
             primitives: [.init(frame: .init(origin: .zero, size: size), kind: .roundedRect, fill: .white)]))
         try await Task.sleep(for: .milliseconds(20))
-        #expect(renderer.metrics.frameCounter == 0)
-        #expect(renderer.render(to: layer))
-        for _ in 0..<200 where renderer.metrics.frameCounter == 0 {
+        #expect(await renderer.metrics.frameCounter == 0)
+        #expect(await renderer.render(to: layer))
+        for _ in 0..<200 where await renderer.metrics.frameCounter == 0 {
             try await Task.sleep(for: .milliseconds(5))
         }
-        #expect(renderer.metrics.frameCounter == 1)
-        #expect(renderer.metrics.drawCallCount == 1)
+        #expect(await renderer.metrics.frameCounter == 1)
+        #expect(await renderer.metrics.drawCallCount == 1)
     }
 
-    @Test func concurrentSubmissions() async throws {
+    @Test @MainActor func concurrentSubmissions() async throws {
         let renderer = try MetalBackgroundRenderer()
         let stream = GPURingStream(capacity: 32)
         stream.push(contentsOf: [0, 1])
@@ -915,26 +921,26 @@ struct SwiftalMetalTests {
                     for i in 0..<500 {
                         var update = scene
                         update.revision = UInt64(worker * 500 + i)
-                        renderer.submit(scene: update)
-                        renderer.setCRTEnvelope(.init(scaleY: Float(i) / 500))
+                        await renderer.submit(scene: update)
+                        await renderer.setCRTEnvelope(.init(scaleY: Float(i) / 500))
                         stream.push(Float(i % 10) / 10)
-                        _ = renderer.metrics
+                        _ = await renderer.metrics
                     }
                 }
             }
             for _ in 0..<3 {
                 group.addTask {
-                    let stats = try renderer.benchmarkOffscreen(scene: scene, iterations: 20)
+                    let stats = try await renderer.benchmarkOffscreen(scene: scene, iterations: 20)
                     #expect(stats.drawCallCount == 1)
                 }
             }
             try await group.waitForAll()
         }
-        #expect(renderer.metrics.frameCounter == 69)
+        #expect(await renderer.metrics.frameCounter == 69)
         #expect(stream.generation == 4001)
     }
 
-    @Test func glyphAtlasCachesBatchesShapedRunsAndFonts() throws {
+    @Test func glyphAtlasCachesBatchesShapedRunsAndFonts() async throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let specA = FontSpec(family: "Menlo-Bold", size: 12, tracking: 0.5)
         let specB = FontSpec(family: "Menlo-Bold", size: 12, tracking: 1.5)
@@ -979,13 +985,13 @@ struct SwiftalMetalTests {
                                      primitives: [.init(frame: Rect2D(x: 60, y: 20, width: 10, height: 10),
                                                         kind: .roundedRect, fill: .cyan)],
                                      textRuns: runs)
-        let img1 = Pixels(try renderer.renderOffscreen(scene: baseScene))
-        let img2 = Pixels(try renderer.renderOffscreen(scene: movedScene))
+        let img1 = Pixels(try await renderer.renderOffscreen(scene: baseScene))
+        let img2 = Pixels(try await renderer.renderOffscreen(scene: movedScene))
         #expect(img1.ink(0..<80, 0..<60) > 0)
         #expect(img1.ink(0..<80, 0..<60) == img2.ink(0..<80, 0..<60))
     }
 
-    @Test func gpuMotionLayoutAlignmentParityAndContinuity() throws {
+    @Test func gpuMotionLayoutAlignmentParityAndContinuity() async throws {
         #expect(MemoryLayout<Instance>.stride == 128)
         #expect(MemoryLayout<GlyphQuad>.stride == 80)
         #expect(MemoryLayout<MetalBackgroundRenderer.Uniforms>.stride == 64)
@@ -1035,8 +1041,8 @@ struct SwiftalMetalTests {
                             param0: a.x, param1: a.y, param2: b.x, param3: b.y,
                             motion: PrimitiveMotion(pivot: pivot, rate: rate, phase: 0))
         ])
-        let cpuImg = Pixels(try renderer.renderOffscreen(scene: cpuScene))
-        let gpuImg = Pixels(try renderer.renderOffscreen(scene: gpuScene, animationClock: clock))
+        let cpuImg = Pixels(try await renderer.renderOffscreen(scene: cpuScene))
+        let gpuImg = Pixels(try await renderer.renderOffscreen(scene: gpuScene, animationClock: clock))
         var maxDiff = 0
         var litPixels = 0
         for y in 0..<160 {
@@ -1058,10 +1064,10 @@ struct SwiftalMetalTests {
         obsRenderer.submit(scene: gpuScene)
         #expect(obsRenderer.isAnimating)
         for i in 0..<15 {
-            let m = try obsRenderer.measureSubmittedFrame(animationClock: Double(i) / 60.0)
+            let m = try await obsRenderer.measureSubmittedFrame(animationClock: Double(i) / 60.0)
             #expect(m.animatedPrimitiveCount == 1)
         }
-        let metrics = obsRenderer.metrics
+        let metrics = await obsRenderer.metrics
         #expect(metrics.gpuOnlyFrames == 14)
         #expect(metrics.layoutDrivenFrames == 1)
         #expect(metrics.slotRebuilds <= 3)
@@ -1074,6 +1080,11 @@ struct SwiftalMetalTests {
         #expect(FrameRatePolicy.adaptive(maximum: 60, lowPower: 20).effectiveFPS(lowPowerMode: true) == 20)
         #expect(FrameRatePolicy.onDemand.effectiveFPS(lowPowerMode: false) == 0)
     }
+}
+
+/// `RunLoop.run` is unavailable in asynchronous functions.
+@MainActor private func runMainLoop(for seconds: Double) {
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds))
 }
 
 extension SwiftalMetalTests {
@@ -1101,54 +1112,62 @@ extension SwiftalMetalTests {
         #expect(snapshot.activeRendererCount >= 3)
     }
 
-    @Test func streamSubscriptionsAndGenerationReuse() throws {
+    @Test func streamSubscriptionsAndGenerationReuse() async throws {
         let stream = GPURingStream(capacity: 3)
         let a = try MetalBackgroundRenderer()
         let b = try MetalBackgroundRenderer()
-        let wakes = OSAllocatedUnfairLock(initialState: [0, 0])
-        a.onDemand { wakes.withLock { $0[0] += 1 } }
-        b.onDemand { wakes.withLock { $0[1] += 1 } }
+        /// Waits until the render thread saw a write to a stream.
+        func woken(_ renderer: MetalBackgroundRenderer, after old: UInt64) async throws -> Bool {
+            for _ in 0..<200 {
+                if await renderer.core.streamWakes > old { return true }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            return false
+        }
         a.registerStream(stream)
         b.registerStream(stream)
         stream.push(contentsOf: [0, 1, 0])
-        #expect(wakes.withLock { $0 } == [2, 2])
+        #expect(try await woken(a, after: 0))
+        #expect(try await woken(b, after: 0))
         b.unregisterStream(stream)
+        let before = (await a.core.streamWakes, await b.core.streamWakes)
         stream.push(1)
-        #expect(wakes.withLock { $0 } == [3, 3])
+        #expect(try await woken(a, after: before.0))
+        #expect(await b.core.streamWakes == before.1)
         var scene = motionScene
         scene.primitives.append(.init(frame: .init(width: 100, height: 60), kind: .sparklineSlot,
                                       fill: .white, param0: 2, streamID: stream.id))
         a.submit(scene: scene)
-        _ = try a.measureSubmittedFrame()
-        #expect(a.frameTimingSnapshot().streamUploadBytes > 0)
+        _ = try await a.measureSubmittedFrame()
+        #expect(await a.frameTimingSnapshot().streamUploadBytes > 0)
         for i in 1...10 {
-            let stats = try a.measureSubmittedFrame(animationClock: Double(i) / 60)
-            let timing = a.frameTimingSnapshot()
+            let stats = try await a.measureSubmittedFrame(animationClock: Double(i) / 60)
+            let timing = await a.frameTimingSnapshot()
             #expect(timing.streamUploadBytes == 0)
             #expect(abs(stats.cpuEncodeMS * 1000 - timing.encodeUS - timing.commitUS) < 0.001)
         }
         stream.push(0.5)
-        _ = try a.measureSubmittedFrame()
-        #expect(a.frameTimingSnapshot().streamUploadBytes == 12)
+        _ = try await a.measureSubmittedFrame()
+        #expect(await a.frameTimingSnapshot().streamUploadBytes == 12)
         stream.replace(with: [])
-        #expect(try a.measureSubmittedFrame().drawCallCount == 2)
+        #expect(try await a.measureSubmittedFrame().drawCallCount == 2)
     }
 
-    @Test func sharedAtlasSlotsAndRetirement() throws {
+    @Test func sharedAtlasSlotsAndRetirement() async throws {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
         let renderer = try MetalBackgroundRenderer(context: context)
         let second = try MetalBackgroundRenderer(context: context)
-        let owner = ObjectIdentifier(renderer)
+        let owner = renderer.core.owner
         let slots = (0..<3).map { _ in FrameBuffers() }
         var scene = motionScene
         for slot in slots {
             _ = try slot.prepare(scene, serial: 1, context: context, owner: owner)
         }
         second.submit(scene: scene)
-        _ = try second.measureSubmittedFrame()
+        _ = try await second.measureSubmittedFrame()
         #expect(slots.allSatisfy { $0.page === slots[0].page })
         #expect(slots.reduce(0) { $0 + $1.shapeMissCount } == 1)
-        #expect(second.metrics.shapedLineMisses == 0)
+        #expect(await second.metrics.shapedLineMisses == 0)
         #expect(context.resourceSnapshot().atlasPageCount == 1)
         #expect(context.resourceSnapshot().atlasBytes == 512 * 512)
         weak let old = slots[0].page
@@ -1164,7 +1183,7 @@ extension SwiftalMetalTests {
         scene.scale = 1
         _ = try slots[0].prepare(scene, serial: 3, context: context, owner: owner)
         #expect(context.resourceSnapshot().atlasPageCount == 2)
-        context.clearScale(ObjectIdentifier(second))
+        context.clearScale(second.core.owner)
         #expect(context.resourceSnapshot().atlasPageCount == 1)
     }
 
@@ -1188,7 +1207,7 @@ extension SwiftalMetalTests {
             for layer in layers {
                 let bytes = renderer.resourceSnapshot().glyphBufferBytes
                 for _ in 0..<200 {
-                    if renderer.render(to: layer) { break }
+                    if await renderer.render(to: layer) { break }
                     try await Task.sleep(for: .milliseconds(1))
                 }
                 for _ in 0..<200 where renderer.resourceSnapshot().glyphBufferBytes == bytes {
@@ -1196,16 +1215,16 @@ extension SwiftalMetalTests {
                 }
                 try #require(renderer.resourceSnapshot().glyphBufferBytes > bytes)
             }
-            #expect(renderer.metrics.frameCounter == 0)
+            #expect(await renderer.metrics.frameCounter == 0)
             #expect(context.resourceSnapshot().atlasPageCount == 1)
             #expect(context.resourceSnapshot().atlasBytes == 262144)
             var runs = scene.textRuns
             runs[0].font = .init(size: 480)
-            _ = try context.prepare(runs, scale: scene.scale, owner: ObjectIdentifier(renderer))
+            _ = try context.prepare(runs, scale: scene.scale, owner: renderer.core.owner)
             #expect(context.resourceSnapshot().atlasPageCount == 2)
         }
         await renderer.releaseResources(.allRecreatable)
-        #expect(renderer.metrics.frameCounter == 3)
+        #expect(await renderer.metrics.frameCounter == 3)
         #expect(context.resourceSnapshot().atlasPageCount == 0)
         #expect(context.resourceSnapshot().glyphBufferBytes == 0)
     }
@@ -1214,63 +1233,167 @@ extension SwiftalMetalTests {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
         let renderer = try MetalBackgroundRenderer(context: context)
         let scene = motionScene
-        let before = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT()))
+        let before = Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT()))
         let live = renderer.resourceSnapshot()
         #expect(live.intermediateTextureBytes > 0 && live.geometryBufferBytes > 0 && live.glyphBufferBytes > 0)
         await renderer.releaseResources(.allRecreatable)
         let empty = context.resourceSnapshot()
         #expect(empty.intermediateTextureBytes == 0 && empty.geometryBufferBytes == 0)
         #expect(empty.glyphBufferBytes == 0 && empty.atlasBytes == 0)
-        let after = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT()))
+        let after = Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT()))
         #expect(CFEqual(before.data, after.data))
-        _ = try renderer.renderOffscreen(scene: scene)
+        _ = try await renderer.renderOffscreen(scene: scene)
         #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
     }
 
-    @MainActor @Test func displayDriverSurvivesMainActorStall() throws {
+    /// Times in refreshes, taken from measured runs: when the link calls, and when the frame ends.
+    @Test(arguments: [
+        ("steady", [(0, 0.3), (1, 1.4), (2, 2.9), (3, 3.2)], [0, 1, 2, 3]),
+        ("one missed refresh", [(0, 1.64), (1, 1.9), (2, 2.1), (3, 3.2)], [0, 2, 3]),
+        ("two missed, the link keeps its next call", [(2, 4.18), (4.181, 4.6), (5, 5.6), (6, 6.7), (7, 7.7)], [2, 4.181, 6, 7]),
+        ("two missed, the link drops its next call", [(4, 6.28), (6.281, 6.8), (8, 8.3), (9, 9.4)], [4, 6.281, 8, 9]),
+        ("a resumed link calls at once", [(0, 0.2), (7.3, 7.5), (8, 8.2), (9, 9.2)], [0, 7.3, 8, 9])
+    ] as [(String, [(Double, Double)], [Double])])
+    func onlyOneFramePerRefresh(_ name: String, _ ticks: [(due: Double, end: Double)], _ drawn: [Double]) {
+        let refresh = 1 / 60.0
+        #expect(paced(ticks.map { ((100 + $0.due) * refresh, refresh, (100 + $0.end) * refresh) })
+                == drawn.map { (100 + $0) * refresh }, "\(name)")
+    }
+
+    /// The link of a display with a variable rate reports a new interval with a call at the usual time. In milliseconds.
+    @Test(arguments: [
+        ("120 to 80 Hz after a slow frame", [(0, 8.33, 16.5), (16.67, 8.33, 18), (25, 12.5, 27), (37.5, 12.5, 40)], [0, 16.67, 25, 37.5]),
+        ("30 to 120 Hz after a late frame", [(0, 33.33, 66.6), (66.67, 33.33, 70), (75, 8.33, 77), (83.33, 8.33, 85)], [0, 66.67, 75, 83.33]),
+        ("60 to 30 Hz after a late frame", [(0, 16.67, 40.2), (40.21, 16.67, 45), (50, 33.33, 52), (83.33, 33.33, 85)], [0, 40.21, 83.33])
+    ] as [(String, [(Double, Double, Double)], [Double])])
+    func aNewRefreshRateDropsNoRefresh(_ name: String, _ ticks: [(due: Double, interval: Double, end: Double)], _ drawn: [Double]) {
+        #expect(paced(ticks.map { (1 + $0.due / 1000, $0.interval / 1000, 1 + $0.end / 1000) }) == drawn.map { 1 + $0 / 1000 }, "\(name)")
+    }
+
+    private func paced(_ ticks: [(due: Double, interval: Double, end: Double)]) -> [Double] {
+        var pacer = FramePacer(), result = [Double]()
+        for tick in ticks where pacer.accepts(due: tick.due, target: tick.due + tick.interval) {
+            pacer.drew(due: tick.due, target: tick.due + tick.interval, start: tick.due + 0.005 * tick.interval, end: tick.end)
+            result.append(tick.due)
+        }
+        return result
+    }
+
+    @Test func aViewThatGoesAwayKeepsTheNewerViewRunning() throws {
+        let renderer = try MetalBackgroundRenderer()
+        let view = SwiftalMetalView(frame: .init(x: 0, y: 0, width: 10, height: 10), renderer: renderer)
+        let old = RenderSurface(view: view, layer: CAMetalLayer(), core: renderer.core)
+        let new = RenderSurface(view: view, layer: CAMetalLayer(), core: renderer.core)
+        renderer.attach(old)
+        renderer.attach(new)
+        let revision = renderer.sentRevision
+        renderer.detach(old)
+        renderer.setPolicy(visible: false, fps: 0, for: old)
+        #expect(renderer.sentRevision == revision)
+        renderer.detach(new)
+        #expect(renderer.sentRevision == revision + 1)
+    }
+
+    @Test func offscreenRequestsDoNotShareASlot() async throws {
+        let renderer = try MetalBackgroundRenderer()
+        let box = Rect2D(width: 64, height: 64)
+        let plain = RenderScene(viewport: box.size, scale: 1, primitives: [.init(frame: box, kind: .roundedRect, fill: .white)])
+        var text = plain
+        text.textRuns = [.init(text: "CPU", frame: box)]
+        let expected = Pixels(try await renderer.renderOffscreen(scene: text))
+        async let a = renderer.benchmarkOffscreen(scene: plain, iterations: 40, reuseScene: true)
+        async let b = renderer.benchmarkOffscreen(scene: text, iterations: 40, reuseScene: true)
+        async let image = renderer.renderOffscreen(scene: text)
+        async let release: Void = renderer.releaseResources(.transient)
+        let (plainDraws, textDraws) = try await (a.drawCallCount, b.drawCallCount)
+        #expect(plainDraws == 1 && textDraws == 2)
+        #expect(CFEqual(Pixels(try await image).data, expected.data))
+        await release
+    }
+
+    @Test func aCancelledCallerStillGetsItsImage() async throws {
+        let renderer = try MetalBackgroundRenderer()
+        let scene = motionScene
+        let task = Task { try await renderer.renderOffscreen(scene: scene) }
+        task.cancel()
+        #expect(try await task.value.width == 200)
+        await renderer.releaseResources()
+        #expect(renderer.resourceSnapshot().geometryBufferBytes == 0)
+    }
+
+    @Test func anEffectThatEndsAtOnceStillFreesItsTextures() async throws {
+        let renderer = try MetalBackgroundRenderer()
+        renderer.submit(scene: motionScene)
+        _ = try await renderer.measureSubmittedFrame(screenEffect: .cyberpunkCRT())
+        #expect(renderer.resourceSnapshot().intermediateTextureBytes > 0)
+        renderer.setScreenEffect(.cyberpunkCRT())
+        renderer.setScreenEffect(.off)
+        _ = await renderer.frameSerials()
+        #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
+        // The effect is off already, but an offscreen frame used one.
+        _ = try await renderer.renderOffscreen(scene: motionScene, screenEffect: .cyberpunkCRT())
+        #expect(renderer.resourceSnapshot().intermediateTextureBytes > 0)
+        renderer.setScreenEffect(.off)
+        _ = await renderer.frameSerials()
+        #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
+    }
+
+    /// The main thread never suspends while the window is open: a late `CFRunLoopStop` of AppKit would end the main run
+    /// loop of the runner, and the process would exit with status 0 in the middle of the run.
+    @MainActor @Test func displayDriverSurvivesMainActorStall() async throws {
         _ = NSApplication.shared
         let renderer = try MetalBackgroundRenderer()
+        let core = renderer.core, executor = renderer.core.taskExecutor
         let rect = NSRect(x: 100, y: 100, width: 100, height: 60)
         let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
         let view = SwiftalMetalView(frame: rect, renderer: renderer)
         view.frameRatePolicy = .capped(60)
         window.contentView = view
-        defer {
-            window.orderOut(nil)
-            window.contentView = nil
-            // Finish AppKit teardown inside a nested run. Otherwise a late CFRunLoopStop can
-            // reach the runner's main CFRunLoopRun, which exits the process with status 0
-            // in the middle of a later test.
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
-        }
         window.orderFrontRegardless()
         view.submit(scene: motionScene)
         CATransaction.flush()
-        for _ in 0..<200 where renderer.metrics.frameCounter < 4 {
+        for _ in 0..<200 where renderer.resourceSnapshot().geometryBufferBytes == 0 {
             // The SwiftPM test runner has no NSApplication event loop to process occlusion changes.
             _ = NSApp.nextEvent(matching: [], until: .distantPast, inMode: .default, dequeue: false)
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+            runMainLoop(for: 0.01)
         }
-        let before = renderer.metrics.frameCounter
-        try #require(before >= 4)
-        usleep(150_000)
-        let frames = renderer.metrics.frameCounter - before
-        let timing = renderer.frameTimingSnapshot()
-        print("[SwiftalMetalTests] 150ms MainActor stall: \(frames) completed, \(timing.mainActorCallbacks) main callbacks, presentation interval \(timing.presentationIntervalUS) us")
-        #expect(frames >= 3)
+        let drawn = renderer.resourceSnapshot().geometryBufferBytes > 0
+        // The observers run on the render thread, which must work while the main thread sleeps.
+        let stall = Task.detached(executorPreference: executor) {
+            try await Task.sleep(for: .milliseconds(50))
+            let before = await core.currentMetrics().frameCounter
+            try await Task.sleep(for: .milliseconds(150))
+            return (before, await core.currentMetrics().frameCounter, await core.currentTiming())
+        }
+        usleep(300_000)
+        view.frameRatePolicy = .onDemand
+        let pause = Task.detached(executorPreference: executor) {
+            try await Task.sleep(for: .milliseconds(100))
+            let paused = await core.currentMetrics().frameCounter
+            try await Task.sleep(for: .milliseconds(80))
+            return (paused, await core.currentMetrics().frameCounter)
+        }
+        usleep(300_000)
+        renderer.setCRTEnvelope(.init(scaleY: 0.5))
+        let change = Task.detached(executorPreference: executor) {
+            try await Task.sleep(for: .milliseconds(150))
+            return await core.currentMetrics().frameCounter
+        }
+        usleep(250_000)
+        window.orderOut(nil)
+        window.contentView = nil
+        runMainLoop(for: 0.05)
+
+        try #require(drawn)
+        let (before, after, timing) = try await stall.value
+        print("[SwiftalMetalTests] 150ms MainActor stall: \(after - before) completed, \(timing.mainActorCallbacks) main callbacks, presentation interval \(timing.presentationIntervalUS) us")
+        #expect(after - before >= 3)
         #expect(timing.presentationIntervalUS > 0)
         #expect(timing.mainActorCallbacks == 0)
         #expect(timing.sceneRebuilds == 1)
-        view.frameRatePolicy = .onDemand
-        usleep(100_000)
-        let paused = renderer.metrics.frameCounter
-        usleep(80_000)
-        #expect(renderer.metrics.frameCounter == paused)
-        renderer.setCRTEnvelope(.init(scaleY: 0.5))
-        for _ in 0..<100 where renderer.metrics.frameCounter == paused {
-            usleep(5_000)
-        }
-        #expect(renderer.metrics.frameCounter == paused + 1)
+        let (paused, later) = try await pause.value
+        #expect(later == paused)
+        #expect(try await change.value == paused + 1)
     }
 }
 
@@ -1278,7 +1401,7 @@ extension SwiftalMetalTests {
     @Test func scrollingSlotsShareImmutableGeometryUntilWrite() throws {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
         let renderer = try MetalBackgroundRenderer(context: context)
-        let owner = ObjectIdentifier(renderer)
+        let owner = renderer.core.owner
         let first = FrameBuffers(), next = FrameBuffers()
         var scene = motionScene
         scene.scrollViewport = Rect2D(origin: .zero, size: scene.viewport)
@@ -1350,31 +1473,32 @@ extension SwiftalMetalTests {
     }
 
     @Test(arguments: [GPUProceduralEffect.arc, .ember, .shockwave, .jitterOutline])
-    func additiveVFXAnimateOnGPUWithoutLayout(_ kind: GPUProceduralEffect) throws {
+    func additiveVFXAnimateOnGPUWithoutLayout(_ kind: GPUProceduralEffect) async throws {
         let renderer = try MetalBackgroundRenderer()
         let scene = vfxScene(.init(kind: kind, seed: 37, secondaryColor: .danger, glow: 4))
-        func frame(_ t: Double) throws -> Pixels { Pixels(try renderer.renderOffscreen(scene: scene, animationClock: t)) }
+        func frame(_ t: Double) async throws -> Pixels { Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: t)) }
         let clocks = [0.1, 0.35, 0.6]
-        let frames = try clocks.map { try bytes(renderer.renderOffscreen(scene: scene, animationClock: $0)) }
+        var frames = [Data]()
+        for t in clocks { frames.append(bytes(try await renderer.renderOffscreen(scene: scene, animationClock: t))) }
         #expect(Set(frames).count == clocks.count)
-        #expect(try bytes(renderer.renderOffscreen(scene: scene, animationClock: 0.35)) == frames[1])
-        for t in clocks { #expect(try frame(t).lit(0..<240, 0..<160) > 20) }
+        #expect(try await bytes(renderer.renderOffscreen(scene: scene, animationClock: 0.35)) == frames[1])
+        for t in clocks { #expect(try await frame(t).lit(0..<240, 0..<160) > 20) }
 
         let live = try MetalBackgroundRenderer()
         live.submit(scene: scene)
         #expect(live.isAnimating)
         for i in 0..<6 {
-            let metrics = try live.measureSubmittedFrame(animationClock: 0.1 + Double(i) / 30)
+            let metrics = try await live.measureSubmittedFrame(animationClock: 0.1 + Double(i) / 30)
             #expect(metrics.animatedPrimitiveCount == 1)
         }
         // One scene build, then pure GPU frames: zero layout passes while the effect moves.
-        #expect(live.metrics.layoutDrivenFrames == 1)
-        #expect(live.metrics.gpuOnlyFrames == 5)
+        #expect(await live.metrics.layoutDrivenFrames == 1)
+        #expect(await live.metrics.gpuOnlyFrames == 5)
     }
 
-    @Test func arcCoreSaturatesToWhiteAndReduceMotionFreezes() throws {
+    @Test func arcCoreSaturatesToWhiteAndReduceMotionFreezes() async throws {
         let renderer = try MetalBackgroundRenderer()
-        let hot = Pixels(try renderer.renderOffscreen(scene: vfxScene(.init(kind: .arc, seed: 5,
+        let hot = Pixels(try await renderer.renderOffscreen(scene: vfxScene(.init(kind: .arc, seed: 5,
                                                                               secondaryColor: .danger)),
                                                       animationClock: 0.2))
         var whiteHot = 0
@@ -1390,122 +1514,122 @@ extension SwiftalMetalTests {
         for kind in Self.vfxKinds {
             let frozen = vfxScene(.init(kind: kind, phase: 0.3, seed: 11, secondaryColor: .danger,
                                         staticUnderReduceMotion: true))
-            let a = try bytes(renderer.renderOffscreen(scene: frozen, animationClock: 0.1))
-            #expect(try bytes(renderer.renderOffscreen(scene: frozen, animationClock: 7.9)) == a)
-            #expect(Pixels(try renderer.renderOffscreen(scene: frozen, animationClock: 0.1)).lit(0..<240, 0..<160) > 20)
+            let a = try await bytes(renderer.renderOffscreen(scene: frozen, animationClock: 0.1))
+            #expect(try await bytes(renderer.renderOffscreen(scene: frozen, animationClock: 7.9)) == a)
+            #expect(Pixels(try await renderer.renderOffscreen(scene: frozen, animationClock: 0.1)).lit(0..<240, 0..<160) > 20)
             let idle = try MetalBackgroundRenderer()
             idle.submit(scene: frozen)
             #expect(!idle.isAnimating)
-            #expect(try idle.measureSubmittedFrame().animatedPrimitiveCount == 0)
+            #expect(try await idle.measureSubmittedFrame().animatedPrimitiveCount == 0)
         }
     }
 
-    @Test func oneShotShockwaveFadesToBlank() throws {
+    @Test func oneShotShockwaveFadesToBlank() async throws {
         let renderer = try MetalBackgroundRenderer()
         let scene = vfxScene(.init(kind: .shockwave, seed: 3, startTime: 300.5, duration: 0.5,
                                    secondaryColor: .danger))
-        func ink(_ t: Double) throws -> Int {
-            Pixels(try renderer.renderOffscreen(scene: scene, animationClock: t)).lit(0..<240, 0..<160)
+        func ink(_ t: Double) async throws -> Int {
+            Pixels(try await renderer.renderOffscreen(scene: scene, animationClock: t)).lit(0..<240, 0..<160)
         }
-        func blank(_ t: Double) throws -> Bool {
-            try bytes(renderer.renderOffscreen(scene: scene, animationClock: t)).allSatisfy { $0 == 0 }
+        func blank(_ t: Double) async throws -> Bool {
+            try await bytes(renderer.renderOffscreen(scene: scene, animationClock: t)).allSatisfy { $0 == 0 }
         }
-        #expect(try blank(300.4))
-        #expect(try ink(300.55) > 20)
-        #expect(try !blank(300.9))
-        #expect(try bytes(renderer.renderOffscreen(scene: scene, animationClock: 300.6))
-                != bytes(renderer.renderOffscreen(scene: scene, animationClock: 300.8)))
-        #expect(try blank(301.01))
-        #expect(try blank(420))
+        #expect(try await blank(300.4))
+        #expect(try await ink(300.55) > 20)
+        #expect(try await !blank(300.9))
+        #expect(try await bytes(renderer.renderOffscreen(scene: scene, animationClock: 300.6))
+                != bytes(await renderer.renderOffscreen(scene: scene, animationClock: 300.8)))
+        #expect(try await blank(301.01))
+        #expect(try await blank(420))
     }
 
-    @Test func cyberpsychosisScreenEffectsRespectReduceMotion() throws {
+    @Test func cyberpsychosisScreenEffectsRespectReduceMotion() async throws {
         let renderer = try MetalBackgroundRenderer()
         let size = Size2D(width: 200, height: 120)
         let scene = RenderScene(viewport: size, scale: 1, clearColor: ColorRGBA(hex: 0x404040), primitives: [
             .init(frame: .init(x: 60, y: 40, width: 20, height: 40), kind: .roundedRect, fill: .white)
         ])
-        func render(_ effect: CRTScreenEffect) throws -> Pixels {
-            Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: effect))
+        func render(_ effect: CRTScreenEffect) async throws -> Pixels {
+            Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: effect))
         }
         func row(_ p: Pixels, _ y: Int) -> [UInt32] { (0..<200).map { p.rgba($0, y) } }
-        let base = try render(.init(curvature: 0))
+        let base = try await render(.init(curvature: 0))
 
         // Fury: rim only, heartbeat animates, Reduce Motion holds a constant tint.
         let peak: Float = 0.08 / 0.6015625, trough: Float = 0.6 / 0.6015625
-        let furyPeak = try render(.init(curvature: 0, time: peak, strain: 1, furyVignette: 1))
-        let furyTrough = try render(.init(curvature: 0, time: trough, strain: 1, furyVignette: 1))
+        let furyPeak = try await render(.init(curvature: 0, time: peak, strain: 1, furyVignette: 1))
+        let furyTrough = try await render(.init(curvature: 0, time: trough, strain: 1, furyVignette: 1))
         #expect(furyPeak.rgba(100, 60) == base.rgba(100, 60))
         #expect(furyPeak.rgba(1, 60) != base.rgba(1, 60))
         #expect(furyPeak.rgba(1, 60) != furyTrough.rgba(1, 60))
-        let stillPeak = try render(.init(curvature: 0, time: peak, strain: 1, furyVignette: 1, reduceMotion: true))
-        let stillTrough = try render(.init(curvature: 0, time: trough, strain: 1, furyVignette: 1, reduceMotion: true))
+        let stillPeak = try await render(.init(curvature: 0, time: peak, strain: 1, furyVignette: 1, reduceMotion: true))
+        let stillTrough = try await render(.init(curvature: 0, time: trough, strain: 1, furyVignette: 1, reduceMotion: true))
         #expect(stillPeak.rgba(1, 60) == stillTrough.rgba(1, 60))
         #expect(stillPeak.rgba(1, 60) != base.rgba(1, 60))
 
         // Blackwall: strictly the top/bottom 2.5% rim, crawling unless Reduce Motion.
-        let wall = try render(.init(curvature: 0, blackwall: 1))
+        let wall = try await render(.init(curvature: 0, blackwall: 1))
         #expect(row(wall, 1) != row(base, 1) && row(wall, 118) != row(base, 118))
         for y in 4..<116 { #expect(row(wall, y) == row(base, y)) }
-        let crawled = try render(.init(curvature: 0, time: 0.5, blackwall: 1))
+        let crawled = try await render(.init(curvature: 0, time: 0.5, blackwall: 1))
         #expect(row(crawled, 1) != row(wall, 1))
-        let frozenA = try render(.init(curvature: 0, blackwall: 1, reduceMotion: true))
-        let frozenB = try render(.init(curvature: 0, time: 0.5, blackwall: 1, reduceMotion: true))
+        let frozenA = try await render(.init(curvature: 0, blackwall: 1, reduceMotion: true))
+        let frozenB = try await render(.init(curvature: 0, time: 0.5, blackwall: 1, reduceMotion: true))
         #expect(row(frozenA, 1) == row(frozenB, 1) && row(frozenA, 1) != row(base, 1))
 
         // Sandevistan: a spatial trail to the right of the bar, disabled by Reduce Motion.
-        let trail = try render(.init(curvature: 0, sandevistan: 1))
+        let trail = try await render(.init(curvature: 0, sandevistan: 1))
         #expect(trail.rgba(84, 60) != base.rgba(84, 60))
         #expect(trail.rgba(30, 60) == base.rgba(30, 60))
-        let calm = try render(.init(curvature: 0, sandevistan: 1, reduceMotion: true))
+        let calm = try await render(.init(curvature: 0, sandevistan: 1, reduceMotion: true))
         for y in stride(from: 0, to: 120, by: 7) { #expect(row(calm, y) == row(base, y)) }
     }
 
-    @Test func tearRectConfinesShearToItsRegion() throws {
+    @Test func tearRectConfinesShearToItsRegion() async throws {
         let renderer = try MetalBackgroundRenderer()
         let scene = RenderScene(viewport: .init(width: 512, height: 180), scale: 1, clearColor: .clear, primitives: [
             .init(frame: .init(x: 122, y: 0, width: 12, height: 180), kind: .roundedRect, fill: .white),
             .init(frame: .init(x: 378, y: 0, width: 12, height: 180), kind: .roundedRect, fill: .white)
         ])
-        func edges(_ effect: CRTScreenEffect, _ xs: Range<Int>) throws -> [Int] {
-            let pixels = Pixels(try renderer.renderOffscreen(scene: scene, screenEffect: effect))
+        func edges(_ effect: CRTScreenEffect, _ xs: Range<Int>) async throws -> [Int] {
+            let pixels = Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: effect))
             return (30..<150).map { y in xs.first { pixels.rgba($0, y) & 255 > 127 } ?? -1 }
         }
         func spread(_ e: [Int]) -> Int { e.max()! - e.min()! }
         let left = SIMD4<Float>(0.05, 0.1, 0.45, 0.9)
         var global = CRTScreenEffect.cyberpunkCRT(glitch: 1, time: 0.23)
         global.curvature = 0
-        #expect(spread(try edges(global, 330..<440)) > 8)
+        #expect(spread(try await edges(global, 330..<440)) > 8)
         global.tearRect = left
-        let inside = try edges(global, 70..<180), outside = try edges(global, 330..<440)
+        let inside = try await edges(global, 70..<180), outside = try await edges(global, 330..<440)
         #expect(spread(inside) > 8)
         #expect(spread(outside) <= 2)
         global.reduceMotion = true
-        #expect(spread(try edges(global, 70..<180)) <= 2)
+        #expect(spread(try await edges(global, 70..<180)) <= 2)
     }
 
-    @Test func impactTransitionIsSingleSoftFlash() throws {
+    @Test func impactTransitionIsSingleSoftFlash() async throws {
         let renderer = try MetalBackgroundRenderer()
         let box = Rect2D(width: 80, height: 60)
         let scene = RenderScene(viewport: box.size, scale: 1, clearColor: .clear, primitives: [
             .init(frame: box, kind: .roundedRect, fill: ColorRGBA(hex: 0x305070))
         ])
         let impact = CRTTransition(kind: .impact, timeline: .init(startTime: 255.75, duration: 0.25))
-        func center(_ t: Double, _ transition: CRTTransition? = impact) throws -> UInt32 {
-            Pixels(try renderer.renderOffscreen(scene: scene, transition: transition, animationClock: 255.75 + t)).rgba(40, 30)
+        func center(_ t: Double, _ transition: CRTTransition? = impact) async throws -> UInt32 {
+            Pixels(try await renderer.renderOffscreen(scene: scene, transition: transition, animationClock: 255.75 + t)).rgba(40, 30)
         }
-        let plain = try center(0, nil)
-        let peak = try center(0.125), shoulder = try center(0.05)
+        let plain = try await center(0, nil)
+        let peak = try await center(0.125), shoulder = try await center(0.05)
         func red(_ p: UInt32) -> Int { Int(p >> 24) }
         #expect(red(peak) > red(shoulder) && red(shoulder) > red(plain))
         // Peak gain 0.28 on an opaque fill: 0x30 + 0.28 * 255 ≈ 119.
         #expect((115...123).contains(red(peak)))
         #expect(peak & 255 == 255)
-        #expect(try center(0.3) == plain)
+        #expect(try await center(0.3) == plain)
         renderer.submit(scene: scene)
-        let baseline = try renderer.measureSubmittedFrame()
+        let baseline = try await renderer.measureSubmittedFrame()
         renderer.playCRTTransition(impact)
-        #expect(try renderer.measureSubmittedFrame(animationClock: 255.8).drawCallCount == baseline.drawCallCount)
+        #expect(try await renderer.measureSubmittedFrame(animationClock: 255.8).drawCallCount == baseline.drawCallCount)
     }
 }
 

@@ -102,19 +102,19 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
 
     // Warm up all 3 flight slots once.
     for _ in 0..<3 {
-        _ = try renderer.measureSubmittedFrame()
+        _ = try await renderer.measureSubmittedFrame()
     }
-    let baseline = renderer.metrics
+    let baseline = await renderer.metrics
 
     // 100 live telemetry mutations must trigger 0 layout passes, 0 CoreText shapes, 0 glyph rasterizations, 0 rebuilds.
     for i in 0..<100 {
         cpu.set(String(format: "%4.1f%%", Double(i % 100) + 0.5))
         mem.set(String(format: "%4.1f%%", Double((i * 7) % 100) + 0.2))
         temp.set("\(45 + (i % 45))°C", color: (i % 45) > 35 ? .danger : nil)
-        _ = try renderer.measureSubmittedFrame()
+        _ = try await renderer.measureSubmittedFrame()
     }
 
-    let after = renderer.metrics
+    let after = await renderer.metrics
     #expect(engine.layoutPassCount == passCountBefore)
     #expect(after.shapedLineMisses == baseline.shapedLineMisses)
     #expect(after.glyphRasterMisses == baseline.glyphRasterMisses)
@@ -123,14 +123,14 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     #expect(after.glyphCount > 0)
 }
 
-@Test func numericTextPixelsChangeShrinkClearColorOverrideAndAlign() async throws {
+@Test @MainActor func numericTextPixelsChangeShrinkClearColorOverrideAndAlign() async throws {
     guard MTLCreateSystemDefaultDevice() != nil else { return }
     let stream = GPUNumericStream(initial: "100.0%", maxSlots: 7)
 
     // Numeric-only scene (no static TextRuns) must still publish a GlyphPage and render.
     let renderer = try MetalBackgroundRenderer()
     let viewport = Size2D(width: 240, height: 48)
-    let engine = await SwiftalEngine(
+    let engine = SwiftalEngine(
         consumer: renderer,
         viewport: viewport,
         scale: 2,
@@ -146,13 +146,13 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     #expect(scene.textRuns.isEmpty)
     #expect(scene.numericTextSlots.count == 1)
 
-    let imgLong = try renderer.renderOffscreen(scene: scene, numericStreams: [stream])
+    let imgLong = try await renderer.renderOffscreen(scene: scene, numericStreams: [stream])
     let longBounds = nonBackgroundBounds(in: imgLong)
     #expect(longBounds.count > 40)
 
     // Shrink to "7%" — stale leading/trailing quads from "100.0%" must clear completely.
     stream.set("7%")
-    let imgShortAfterShrink = try renderer.renderOffscreen(scene: scene, numericStreams: [stream])
+    let imgShortAfterShrink = try await renderer.renderOffscreen(scene: scene, numericStreams: [stream])
     let freshRenderer = try MetalBackgroundRenderer()
     let freshStream = GPUNumericStream(initial: "7%", maxSlots: 7)
     let freshScene = RenderScene(
@@ -168,13 +168,13 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
             maxSlots: 7
         )]
     )
-    let imgFreshShort = try freshRenderer.renderOffscreen(scene: freshScene, numericStreams: [freshStream])
+    let imgFreshShort = try await freshRenderer.renderOffscreen(scene: freshScene, numericStreams: [freshStream])
     #expect(pixelBytes(of: imgShortAfterShrink) == pixelBytes(of: imgFreshShort))
     #expect(pixelBytes(of: imgShortAfterShrink) != pixelBytes(of: imgLong))
 
     // Color override changes pixel colors without scene rebuild.
     stream.set("7%", color: .danger)
-    let imgDanger = try renderer.renderOffscreen(scene: scene, numericStreams: [stream])
+    let imgDanger = try await renderer.renderOffscreen(scene: scene, numericStreams: [stream])
     #expect(pixelBytes(of: imgDanger) != pixelBytes(of: imgShortAfterShrink))
 
     // Alignment test: leading sits on the left half, trailing sits on the right half.
@@ -195,15 +195,15 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
             font: .readout, color: .white, alignment: .trailing, maxSlots: 6
         )]
     )
-    let leadImg = try renderer.renderOffscreen(scene: leadScene, numericStreams: [alignStream])
-    let trailImg = try renderer.renderOffscreen(scene: trailScene, numericStreams: [alignStream])
+    let leadImg = try await renderer.renderOffscreen(scene: leadScene, numericStreams: [alignStream])
+    let trailImg = try await renderer.renderOffscreen(scene: trailScene, numericStreams: [alignStream])
     let leadBox = nonBackgroundBounds(in: leadImg)
     let trailBox = nonBackgroundBounds(in: trailImg)
     #expect(leadBox.count > 20 && trailBox.count > 20)
     #expect(leadBox.maxX < trailBox.minX)
 }
 
-@Test func numericTextRespectsZOrderAndReleasesToZeroBytes() async throws {
+@Test @MainActor func numericTextRespectsZOrderAndReleasesToZeroBytes() async throws {
     guard MTLCreateSystemDefaultDevice() != nil else { return }
     let stream = GPUNumericStream(initial: "88.8%", maxSlots: 6)
     let context = try SwiftalMetalContext(device: MTLCreateSystemDefaultDevice()!)
@@ -226,8 +226,8 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     )
     renderer.registerNumericStream(stream)
     renderer.submit(scene: occludedScene)
-    _ = try renderer.measureSubmittedFrame()
-    let occludedImg = try renderer.renderOffscreen(scene: occludedScene, numericStreams: [stream])
+    _ = try await renderer.measureSubmittedFrame()
+    let occludedImg = try await renderer.renderOffscreen(scene: occludedScene, numericStreams: [stream])
     #expect(nonBackgroundBounds(in: occludedImg).count == 0)
 
     // Resources allocated while active, then drop to 0 bytes after releaseResources(.allRecreatable).
@@ -265,9 +265,9 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     _ = await textEngine.buildScene(viewport: viewport, scale: 2, clearColor: .ground)
-    for _ in 0..<3 { _ = try textRenderer.measureSubmittedFrame() }
+    for _ in 0..<3 { _ = try await textRenderer.measureSubmittedFrame() }
     let textLayoutsBefore = textEngine.layoutPassCount
-    let textBaseline = textRenderer.metrics
+    let textBaseline = await textRenderer.metrics
 
     let textStart = CFAbsoluteTimeGetCurrent()
     for i in 0..<iterations {
@@ -275,11 +275,11 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
             String(format: "%4.1f%%", Double((i * 13 + idx * 7) % 1000) / 10.0)
         }
         await textEngine.waitUntilIdle()
-        _ = try textRenderer.measureSubmittedFrame()
+        _ = try await textRenderer.measureSubmittedFrame()
     }
     let textElapsedMS = (CFAbsoluteTimeGetCurrent() - textStart) * 1000
     let textLayoutsDelta = textEngine.layoutPassCount - textLayoutsBefore
-    let textShapeMissDelta = textRenderer.metrics.shapedLineMisses - textBaseline.shapedLineMisses
+    let textShapeMissDelta = await textRenderer.metrics.shapedLineMisses - textBaseline.shapedLineMisses
 
     // Path B: GPUNumericStream + NumericText (0 layout, 0 CoreText shaping, in-place quad swap).
     let streams = (0..<fieldCount).map { GPUNumericStream(initial: String(format: "%4.1f%%", Double($0)), maxSlots: 6) }
@@ -298,8 +298,8 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     _ = await streamEngine.buildScene(viewport: viewport, scale: 2, clearColor: .ground)
-    for _ in 0..<3 { _ = try streamRenderer.measureSubmittedFrame() }
-    let streamBaseline = streamRenderer.metrics
+    for _ in 0..<3 { _ = try await streamRenderer.measureSubmittedFrame() }
+    let streamBaseline = await streamRenderer.metrics
     let streamLayoutsBefore = streamEngine.layoutPassCount
 
     let streamStart = CFAbsoluteTimeGetCurrent()
@@ -307,10 +307,10 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
         for idx in 0..<fieldCount {
             streams[idx].set(String(format: "%4.1f%%", Double((i * 13 + idx * 7) % 1000) / 10.0))
         }
-        _ = try streamRenderer.measureSubmittedFrame()
+        _ = try await streamRenderer.measureSubmittedFrame()
     }
     let streamElapsedMS = (CFAbsoluteTimeGetCurrent() - streamStart) * 1000
-    let streamAfter = streamRenderer.metrics
+    let streamAfter = await streamRenderer.metrics
 
     #expect(textLayoutsDelta == iterations)
     #expect(streamEngine.layoutPassCount == streamLayoutsBefore)

@@ -204,14 +204,15 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
         metalView.isAnimating
     }
 
-    public func performanceSnapshot() -> SwiftalPerformanceSnapshot {
-        SwiftalPerformanceSnapshot(
-            timestamp: GPUMotionClock.now(),
-            layoutPassCount: UInt64(engine.layoutPassCount),
-            lastLayoutMS: (engine.latestScene?.layoutDurationUs ?? 0) / 1000,
-            render: metalView.renderer.metrics,
-            process: SwiftalProcessProbe.sample()
-        )
+    public func performanceSnapshot() async -> SwiftalPerformanceSnapshot {
+        let layoutPassCount = UInt64(engine.layoutPassCount)
+        let lastLayoutMS = (engine.latestScene?.layoutDurationUs ?? 0) / 1000
+        // The renderer counts frames also while the main actor is busy, so one moment there gives the time of the snapshot.
+        let (render, (timestamp, process)) = await metalView.renderer.metrics {
+            (GPUMotionClock.now(), SwiftalProcessProbe.sample())
+        }
+        return SwiftalPerformanceSnapshot(timestamp: timestamp, layoutPassCount: layoutPassCount, lastLayoutMS: lastLayoutMS,
+                                          render: render, process: process)
     }
 
     public override var mouseDownCanMoveWindow: Bool { allowsWindowDrag }
@@ -238,7 +239,7 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
     }
 
     public func resourceSnapshot() -> MetalResourceSnapshot { metalView.renderer.resourceSnapshot() }
-    public func frameTimingSnapshot() -> FrameTimingSnapshot { metalView.renderer.frameTimingSnapshot() }
+    public func frameTimingSnapshot() async -> FrameTimingSnapshot { await metalView.renderer.frameTimingSnapshot() }
 
     public func releaseResources(_ policy: ResourceReleasePolicy = .transient) async {
         await metalView.renderer.releaseResources(policy)
@@ -690,11 +691,15 @@ public enum SwiftalSnapshot {
         debugDepthViewports: Set<String> = [],
         device: MTLDevice? = MTLCreateSystemDefaultDevice()
     ) async throws -> (image: CGImage, scene: RenderScene, metrics: RenderMetrics) {
-        let renderer = try MetalBackgroundRenderer(device: device)
-        for stream in streams { renderer.registerStream(stream) }
-        for stream in numericStreams { renderer.registerNumericStream(stream) }
+        // The pipelines and the uploads take time. Keep them off the main actor.
+        let context = try SwiftalMetalContext.shared(for: device)
         // Registered into the context's shared registry, so live hosts on the same context see them too.
-        for (key, image) in textures { try renderer.textures.register(image, for: key) }
+        for (key, image) in textures { try context.textures.register(image, for: key) }
+        let renderer = try await MetalBackgroundRenderer(context: context)
+        await MainActor.run {
+            for stream in streams { renderer.registerStream(stream) }
+            for stream in numericStreams { renderer.registerNumericStream(stream) }
+        }
         let engine = await SwiftalEngine(
             root: root,
             consumer: renderer,
@@ -703,7 +708,7 @@ public enum SwiftalSnapshot {
             clearColor: clearColor
         )
         let scene = await engine.buildScene()
-        let image = try renderer.renderOffscreen(scene: scene, streams: streams, numericStreams: numericStreams,
+        let image = try await renderer.renderOffscreen(scene: scene, streams: streams, numericStreams: numericStreams,
                                                  crtEnvelope: crtEnvelope,
                                                  screenEffect: screenEffect, envelope: envelope, transition: transition,
                                                  scrollTransition: scrollTransition, scrollOffsetY: scrollOffsetY,
@@ -711,6 +716,6 @@ public enum SwiftalSnapshot {
                                                  scrollOffsets: scrollOffsets, transforms: transforms,
                                                  cameras: cameras, spatialTransforms: spatialTransforms,
                                                  debugDepthViewports: debugDepthViewports)
-        return (image, scene, renderer.metrics)
+        return (image, scene, await renderer.metrics)
     }
 }

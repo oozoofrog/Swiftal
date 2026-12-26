@@ -17,32 +17,37 @@ enum OrbitCheck {
         let result: String
         do {
             try await wait("initial scene") {
-                renderer.metrics.frameCounter > 0 && renderer.metrics.glyphCount > 0
+                let m = await renderer.metrics
+                return m.frameCounter > 0 && m.glyphCount > 0
                     && engine.latestScene?.accessibilityNodes.first?.label == "Tidal"
             }
             // Allow an explicit Play action when Reduce Motion starts the sample paused.
             if !renderer.isAnimating { try tap("orbit.motion", in: engine) }
-            let baseline = renderer.metrics.gpuOnlyFrames
-            try await wait("GPU rotation") { renderer.metrics.gpuOnlyFrames >= baseline + 3 }
-            let revision = renderer.metrics.layoutDrivenFrames
+            let baseline = await renderer.metrics.gpuOnlyFrames
+            try await wait("GPU rotation") { await renderer.metrics.gpuOnlyFrames >= baseline + 3 }
+            let revision = await renderer.metrics.layoutDrivenFrames
             try tap("orbit.next", in: engine)
             try await wait("new palette") {
-                engine.latestScene?.accessibilityNodes.first?.label == "Solar"
-                    && renderer.metrics.layoutDrivenFrames > revision
+                let drawn = await renderer.metrics.layoutDrivenFrames
+                return drawn > revision && engine.latestScene?.accessibilityNodes.first?.label == "Solar"
             }
             try tap("orbit.motion", in: engine)
             try await wait("pause") {
                 !renderer.isAnimating && engine.latestScene?.accessibilityNodes.first?.value == "Paused"
             }
             try tap("orbit.motion", in: engine)
-            let resume = renderer.metrics.gpuOnlyFrames
-            try await wait("resume") { renderer.isAnimating && renderer.metrics.gpuOnlyFrames > resume }
+            let resume = await renderer.metrics.gpuOnlyFrames
+            try await wait("resume") {
+                let drawn = await renderer.metrics.gpuOnlyFrames
+                return drawn > resume && renderer.isAnimating
+            }
             try tap("orbit.particles", in: engine)
             try await wait("particle region") { engine.latestScene?.particleAttraction?.region != nil }
-            let frame = renderer.metrics.gpuOnlyFrames
+            let frame = await renderer.metrics.gpuOnlyFrames
             try tap("particles.speed", in: engine)
             try await wait("double speed") {
-                engine.latestScene?.particleAttraction?.timing.speed == 2 && renderer.metrics.gpuOnlyFrames > frame
+                let drawn = await renderer.metrics.gpuOnlyFrames
+                return drawn > frame && engine.latestScene?.particleAttraction?.timing.speed == 2
             }
             try tap("particles.next", in: engine)
             try await wait("ripple") { engine.latestScene?.particleAttraction?.animation.waveAmplitude == 32 }
@@ -53,7 +58,7 @@ enum OrbitCheck {
             try await wait("return to orbit") {
                 engine.latestScene?.particleAttraction == nil && engine.latestScene?.accessibilityNodes.first?.label == "Solar"
             }
-            let m = renderer.metrics
+            let m = await renderer.metrics
             result = "PASS \(platform) frames=\(m.frameCounter) gpuOnly=\(m.gpuOnlyFrames) glyphs=\(m.glyphCount)"
         } catch {
             result = "FAIL \(platform) \(error)"
@@ -70,9 +75,9 @@ enum OrbitCheck {
         }
     }
 
-    private static func wait(_ stage: String, until ready: () -> Bool) async throws {
+    private static func wait(_ stage: String, until ready: () async -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(8)
-        while !ready() {
+        while await !ready() {
             guard ContinuousClock.now < deadline else { throw Failure("Timed out at \(stage)") }
             try await Task.sleep(for: .milliseconds(60))
         }

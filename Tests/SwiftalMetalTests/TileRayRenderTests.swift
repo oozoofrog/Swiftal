@@ -7,7 +7,7 @@ import SwiftalDSL
 import Testing
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires Metal"))
-struct TileRayRenderTests {
+@MainActor struct TileRayRenderTests {
     // Use a small odd viewport so every landing can be tested, including
     // clipped right and bottom tiles and the transposed short-axis mapping.
     @Test(arguments: [1, 2])
@@ -32,12 +32,12 @@ struct TileRayRenderTests {
         flow.prismTransition = .init(extent: 32, contacts: .zero)
         flow.orbitLight = .init(ambient: .init(hex: 0xff0000), emission: .init(hex: 0x00caff))
         flow.orbitLight?.prism = .init(side: 0.05, axis: [1,2,3], orientation: [0,0,0,1], rate: 0.2, focalDistance: 12)
-        func render(_ t: Double, intensity: Float = 1) throws -> Data {
+        func render(_ t: Double, intensity: Float = 1) async throws -> Data {
             var scene = base
             field.intensity = intensity
             flow.prismTransition?.rayField = field
             scene.particleAttraction = flow
-            let frame = try renderer.renderOffscreen(scene: scene, animationClock: 20+t*ParticleAttraction.burstDuration)
+            let frame = try await renderer.renderOffscreen(scene: scene, animationClock: 20+t*ParticleAttraction.burstDuration)
             try #require(frame.bytesPerRow == width*4)
             return try #require(frame.dataProvider?.data) as Data
         }
@@ -45,8 +45,8 @@ struct TileRayRenderTests {
         var crossing: Double?
         for n in 0..<total {
             let hit = 0.2 + Double(n)*step
-            let before = try render(hit - 0.003*step)
-            let after = try render(hit + 0.05*step)
+            let before = try await render(hit - 0.003*step)
+            let after = try await render(hit + 0.05*step)
             var visible = Set<Int>(), hidden = Set<Int>(), light = Set<Int>()
             for y in 0..<height {
                 for x in 0..<width where x >= 3 || y >= 3 {
@@ -70,14 +70,14 @@ struct TileRayRenderTests {
         // Sample during the flight to the opposite corner, not in the
         // idle interval between hits in this intentionally sparse field.
         let t = try #require(crossing)
-        let current = try render(t)
-        #expect(try current != render(t, intensity: 0))
-        #expect(try current == render(t))
+        let current = try await render(t)
+        #expect(try await current != render(t, intensity: 0))
+        #expect(try await current == render(t))
         let still = CRTScreenEffect(enabled: false, reduceMotion: true)
         var active = base
         active.particleAttraction = flow
-        let reduced = try renderer.renderOffscreen(scene: active, screenEffect: still, animationClock: 21)
-        let expected = try renderer.renderOffscreen(scene: base, screenEffect: still, animationClock: 21)
+        let reduced = try await renderer.renderOffscreen(scene: active, screenEffect: still, animationClock: 21)
+        let expected = try await renderer.renderOffscreen(scene: base, screenEffect: still, animationClock: 21)
         #expect(CFEqual(reduced.dataProvider!.data!, expected.dataProvider!.data!))
     }
 }

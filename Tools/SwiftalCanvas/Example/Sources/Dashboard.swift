@@ -52,7 +52,7 @@ private struct DashboardStill: PreviewModifier {
     static func makeSharedContext() async throws -> CGImage {
         let host = try host()
         let scene = await host.engine.buildScene(viewport: .init(width: 420, height: 280), scale: 2)
-        return try host.metalView.renderer.renderOffscreen(scene: scene)
+        return try await host.metalView.renderer.renderOffscreen(scene: scene)
     }
 
     func body(content: Content, context: CGImage) -> some View {

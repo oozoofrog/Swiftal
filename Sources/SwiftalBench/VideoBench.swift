@@ -283,7 +283,7 @@ func runVideoStandaloneBench() async throws {
         for i in 0..<6 {
             try await Task.sleep(for: .milliseconds(72))
             let t0 = CACurrentMediaTime()
-            _ = r.render(to: layer)
+            _ = await r.render(to: layer)
             if let (img, delivered) = await cgIter.next() {
                 sampleCGImage = img
                 if i >= 2 { frameTapSamples.append((delivered - t0) * 1000) }
@@ -324,7 +324,7 @@ func runVideoStandaloneBench() async throws {
         // Warmup 5 frames
         for i in 0..<5 {
             r.submit(scene: wl.buildScene(i))
-            _ = r.render(to: layer)
+            _ = await r.render(to: layer)
             guard let pb = await pbIter.next() else { break }
             _ = try await encoder.encodeAsync(pb.buffer, timestamp: Double(i) / 60.0, forceKeyframe: i == 0)
         }
@@ -341,7 +341,7 @@ func runVideoStandaloneBench() async throws {
             let scene = wl.buildScene(100 + i)
             r.submit(scene: scene)
             let tRender = CACurrentMediaTime()
-            _ = r.render(to: layer)
+            _ = await r.render(to: layer)
             guard let wrapped = await pbIter.next() else {
                 throw NSError(domain: "VideoBench", code: 1, userInfo: [NSLocalizedDescriptionKey: "Surface tap timeout"])
             }
@@ -537,7 +537,7 @@ private func measureQUICVideoReverseEvents(
             var pbIter = pbStream.makeAsyncIterator()
             for i in 0..<30 {
                 r.submit(scene: workload.buildScene(i))
-                _ = r.render(to: layer)
+                _ = await r.render(to: layer)
                 if let pb = await pbIter.next() {
                     preencoded.append(try await encoder.encodeAsync(pb.buffer, timestamp: Double(i) / 60.0, forceKeyframe: i == 0))
                 }
@@ -613,7 +613,7 @@ func runVideoOverQUICBench() async throws {
         var wirePackets: [(data: Data, isKeyframe: Bool)] = []
         for i in 0..<30 {
             r.submit(scene: wl.buildScene(i))
-            _ = r.render(to: layer)
+            _ = await r.render(to: layer)
             if let pb = await probeIter.next() {
                 wirePackets.append(try await probeEncoder.encodeAsync(pb.buffer, timestamp: Double(i) / 60.0, forceKeyframe: i == 0))
             }
@@ -684,7 +684,7 @@ func runVideoOverQUICBench() async throws {
             r.submit(scene: wl.buildScene(i))
             let t0 = CACurrentMediaTime()
             renderStartLock.withLock { $0 = t0 }
-            _ = r.render(to: layer)
+            _ = await r.render(to: layer)
             if let pb = await pbIter.next() {
                 let enc = try await encoder.encodeAsync(pb.buffer, timestamp: t0, forceKeyframe: i == 0)
                 server.sendFrame(enc.data, isKeyframe: enc.isKeyframe)
@@ -705,7 +705,7 @@ func runVideoOverQUICBench() async throws {
         for i in 0..<45 {
             r.submit(scene: wl.buildScene(50 + i))
             let t0 = CACurrentMediaTime()
-            _ = r.render(to: layer)
+            _ = await r.render(to: layer)
             guard let pb = await pbIter.next() else { break }
             let enc = try await encoder.encodeAsync(pb.buffer, timestamp: t0, forceKeyframe: false)
             server.sendFrame(enc.data, isKeyframe: enc.isKeyframe)
@@ -878,7 +878,7 @@ func runVideoPipelinedQUICBench() async throws {
             // Warmup 10 frames (force pipeline prime)
             for i in 0..<10 {
                 r.submit(scene: wl.buildScene(i))
-                _ = r.render(to: layer)
+                _ = await r.render(to: layer)
                 try await Task.sleep(for: .milliseconds(16))
             }
             try await Task.sleep(for: .milliseconds(50))
@@ -896,7 +896,7 @@ func runVideoPipelinedQUICBench() async throws {
             for i in 0..<frames {
                 r.submit(scene: wl.buildScene(100 + i))
                 lastRenderAt = CACurrentMediaTime()
-                _ = r.render(to: layer)
+                _ = await r.render(to: layer)
                 if pacedMaxFPS > 0 {
                     nextDeadline += framePeriod
                     let remain = nextDeadline - CACurrentMediaTime()
@@ -1093,7 +1093,7 @@ func runVideoTCPRelayBench() async throws {
         // Warmup 5 frames
         for i in 0..<5 {
             r.submit(scene: wl.buildScene(i))
-            _ = r.render(to: layer)
+            _ = await r.render(to: layer)
             try await Task.sleep(for: .milliseconds(16))
         }
         try await Task.sleep(for: .milliseconds(50))
@@ -1110,7 +1110,7 @@ func runVideoTCPRelayBench() async throws {
         for i in 0..<frames {
             r.submit(scene: wl.buildScene(200 + i))
             lastRenderAt = CACurrentMediaTime()
-            _ = r.render(to: layer)
+            _ = await r.render(to: layer)
             nextDeadline += framePeriod
             let remain = nextDeadline - CACurrentMediaTime()
             if remain > 0.0005 {

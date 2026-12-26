@@ -40,7 +40,7 @@ private struct BodyRows: SwiftalView {
 }
 
 @Suite(.serialized)
-struct PanelTests {
+@MainActor struct PanelTests {
     let size = Size2D(width: 120, height: 140)
 
     @Test(arguments: [GPUProceduralEffect.grid, .shimmer, .scanline, .stripes, .sparks, .pulse])
@@ -52,11 +52,11 @@ struct PanelTests {
             }
         }
         let scene = await engine.buildScene()
-        func frame(_ t: Double) throws -> Data { pixels(try renderer.renderOffscreen(scene: scene, animationClock: t)) }
-        let first = try frame(0)
-        #expect(try frame(0.5) != first)
-        #expect(try frame(0) == first)
-        #expect(try frame(16_777_216.5) == frame(0.5))
+        func frame(_ t: Double) async throws -> Data { pixels(try await renderer.renderOffscreen(scene: scene, animationClock: t)) }
+        let first = try await frame(0)
+        #expect(try await frame(0.5) != first)
+        #expect(try await frame(0) == first)
+        #expect(try await frame(16_777_216.5) == frame(0.5))
         #expect(renderer.isAnimating)
         var finite = scene
         finite.primitives[0].effect?.duration = 0.1
@@ -78,10 +78,10 @@ struct PanelTests {
         let scene = await engine.buildScene()
         let fx = try #require(scene.primitives.first?.effect)
         #expect(fx.secondaryColor == .danger && fx.glow == 5 && fx.intensity == 1.25 && !fx.staticUnderReduceMotion)
-        func frame(_ t: Double) throws -> Data { pixels(try renderer.renderOffscreen(scene: scene, animationClock: t)) }
-        let first = try frame(0.1)
-        #expect(try frame(0.6) != first)
-        #expect(try frame(0.1) == first)
+        func frame(_ t: Double) async throws -> Data { pixels(try await renderer.renderOffscreen(scene: scene, animationClock: t)) }
+        let first = try await frame(0.1)
+        #expect(try await frame(0.6) != first)
+        #expect(try await frame(0.1) == first)
         #expect(engine.layoutPassCount == 1)
     }
 
@@ -91,14 +91,14 @@ struct PanelTests {
         let engine = SwiftalEngine(root: BodyRows(), consumer: renderer, viewport: size, scale: 1)
         let scene = await engine.buildScene()
         let transition = CRTTransition(kind: kind, timeline: .init(startTime: 255.75, duration: 1))
-        func frame(_ t: Double) throws -> Data {
-            pixels(try renderer.renderOffscreen(scene: scene, transition: transition, animationClock: 255.75 + t))
+        func frame(_ t: Double) async throws -> Data {
+            pixels(try await renderer.renderOffscreen(scene: scene, transition: transition, animationClock: 255.75 + t))
         }
-        let first = try frame(0)
-        let middle = try frame(0.5)
+        let first = try await frame(0)
+        let middle = try await frame(0.5)
         #expect(first != middle)
-        #expect(try frame(1) != middle)
-        #expect(try frame(0.5) == middle)
+        #expect(try await frame(1) != middle)
+        #expect(try await frame(0.5) == middle)
         #expect(engine.layoutPassCount == 1)
     }
 
@@ -107,27 +107,27 @@ struct PanelTests {
         let engine = SwiftalEngine(root: BodyRows(), consumer: renderer, viewport: size, scale: 1)
         let scene = await engine.buildScene()
         let effect = CRTScreenEffect(curvature: 0)
-        func frame(_ kind: CRTTransitionKind, _ t: Double) throws -> NSBitmapImageRep {
+        func frame(_ kind: CRTTransitionKind, _ t: Double) async throws -> NSBitmapImageRep {
             let power = CRTTransition(kind: kind, timeline: .init(startTime: 255.75, duration: 1))
-            let image = try renderer.renderOffscreen(scene: scene, screenEffect: effect,
+            let image = try await renderer.renderOffscreen(scene: scene, screenEffect: effect,
                                                      transition: power, animationClock: 255.75 + t)
             return NSBitmapImageRep(cgImage: image)
         }
         func alpha(_ image: NSBitmapImageRep, _ x: Int, _ y: Int) -> CGFloat {
             image.colorAt(x: x, y: y)!.alphaComponent
         }
-        let ignition = try frame(.powerOn, 1.0 / 16)
+        let ignition = try await frame(.powerOn, 1.0 / 16)
         #expect(alpha(ignition, 60, 119) > 0.3)
         #expect(alpha(ignition, 60, 70) == 0)
-        let locked = try frame(.powerOn, 1)
+        let locked = try await frame(.powerOn, 1)
         #expect(alpha(locked, 60, 70) == 1)
-        let beam = try frame(.powerOff, 2.0 / 11)
+        let beam = try await frame(.powerOff, 2.0 / 11)
         #expect(alpha(beam, 42, 72) > 0.3)
         #expect(alpha(beam, 60, 10) == 0)
-        let spot = try frame(.powerOff, 0.5)
+        let spot = try await frame(.powerOff, 0.5)
         #expect(alpha(spot, 60, 72) > 0.5)
         #expect(alpha(spot, 42, 72) == 0)
-        let dark = try frame(.powerOff, 1)
+        let dark = try await frame(.powerOff, 1)
         #expect(alpha(dark, 60, 72) == 0)
         #expect(engine.layoutPassCount == 1)
     }
@@ -198,19 +198,19 @@ struct PanelTests {
         #expect(scene.textRuns.map(\.scrollGroup) == [0, 1, 1, 1, 0])
         #expect(scene.primitives.map(\.scrollGroup) == [0, 1, 1, 1, 0])
         #expect(scene.hitRegions.allSatisfy { $0.cursor == .pointingHand && $0.scrollGroup == 1 })
-        let a = pixels(try renderer.renderOffscreen(scene: scene))
-        let b = pixels(try renderer.renderOffscreen(scene: scene, scrollOffsetY: 100))
+        let a = pixels(try await renderer.renderOffscreen(scene: scene))
+        let b = pixels(try await renderer.renderOffscreen(scene: scene, scrollOffsetY: 100))
         #expect(a.prefix(20 * 480) == b.prefix(20 * 480))
         #expect(a.suffix(20 * 480) == b.suffix(20 * 480))
         #expect(a[480*30] != b[480*30] || a[480*30+1] != b[480*30+1])
         var textOnly = scene
         textOnly.primitives = []
-        let t0 = pixels(try renderer.renderOffscreen(scene: textOnly))
-        let t1 = pixels(try renderer.renderOffscreen(scene: textOnly, scrollOffsetY: 100))
+        let t0 = pixels(try await renderer.renderOffscreen(scene: textOnly))
+        let t1 = pixels(try await renderer.renderOffscreen(scene: textOnly, scrollOffsetY: 100))
         #expect(t0 != t1)
         #expect(t0.prefix(20 * 480) == t1.prefix(20 * 480))
         let transition = ScrollTransition(from: 0, to: 200, timeline: .init(startTime: 0, duration: 1, curve: .easeInOut))
-        #expect(pixels(try renderer.renderOffscreen(scene: scene, scrollTransition: transition, animationClock: 0.5)) == b)
+        #expect(pixels(try await renderer.renderOffscreen(scene: scene, scrollTransition: transition, animationClock: 0.5)) == b)
         engine.playScrollTransition(.init(from: 0, to: 100, timeline: .init(startTime: 0, duration: 1)))
         #expect(renderer.scrollOffsetY == 100 && engine.scrollOffsetY == 100)
         #expect(!renderer.isAnimating)
@@ -238,18 +238,18 @@ struct PanelTests {
         let engine = SwiftalEngine(root: BodyRows(count: 50), consumer: renderer,
                                    viewport: Size2D(width: 820, height: 540), scale: 2)
         _ = await engine.buildScene()
-        _ = try renderer.measureSubmittedFrame()
-        let start = renderer.metrics
+        _ = try await renderer.measureSubmittedFrame()
+        let start = await renderer.metrics
         var times = [Double]()
         for i in 1...120 {
             engine.setScrollOffsetY(Float(i * 20))
-            let metrics = try renderer.measureSubmittedFrame(animationClock: Double(i) / 120)
+            let metrics = try await renderer.measureSubmittedFrame(animationClock: Double(i) / 120)
             times.append(metrics.cpuEncodeMS * 1000)
         }
         print("50 rows, 120 offscreen scroll frames, encode + commit P95 \(times.sorted()[113]) us")
-        #expect(renderer.metrics.slotRebuilds == start.slotRebuilds)
-        #expect(renderer.metrics.shapedLineMisses == start.shapedLineMisses)
-        #expect(renderer.metrics.gpuOnlyFrames == start.gpuOnlyFrames + 120)
+        #expect(await renderer.metrics.slotRebuilds == start.slotRebuilds)
+        #expect(await renderer.metrics.shapedLineMisses == start.shapedLineMisses)
+        #expect(await renderer.metrics.gpuOnlyFrames == start.gpuOnlyFrames + 120)
         #expect(engine.layoutPassCount == 1)
     }
 
@@ -310,24 +310,24 @@ struct PanelTests {
         view.mouseExited(with: wheel)
     }
 
-    @Test func clockDrivenGlitchAndSeededEffects() throws {
+    @Test func clockDrivenGlitchAndSeededEffects() async throws {
         let renderer = try MetalBackgroundRenderer()
         let scene = RenderScene(viewport: size, scale: 1)
         var effect = CRTScreenEffect.cyberpunkCRT(glitch: 1, time: 0.5)
-        let fixed = pixels(try renderer.renderOffscreen(scene: scene, screenEffect: effect))
-        #expect(pixels(try renderer.renderOffscreen(scene: scene, screenEffect: effect, animationClock: 1)) == fixed)
+        let fixed = pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: effect))
+        #expect(pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: effect, animationClock: 1)) == fixed)
         effect.clockDriven = true
-        #expect(pixels(try renderer.renderOffscreen(scene: scene, screenEffect: effect, animationClock: 1)) != fixed)
-        func sparks(_ seed: UInt32, _ time: Double) throws -> Data {
+        #expect(pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: effect, animationClock: 1)) != fixed)
+        func sparks(_ seed: UInt32, _ time: Double) async throws -> Data {
             var sample = scene
             sample.primitives = [.init(frame: Rect2D(origin: .zero, size: size), kind: .roundedRect, fill: .cyan,
                 effect: .init(kind: .sparks, seed: seed, startTime: 255.9, duration: 0.5))]
-            return pixels(try renderer.renderOffscreen(scene: sample, animationClock: time))
+            return pixels(try await renderer.renderOffscreen(scene: sample, animationClock: time))
         }
-        let settled = try sparks(1, 257)
-        #expect(try sparks(2, 257) != settled)
-        #expect(try sparks(1, 512) == settled)
-        #expect(try sparks(1, 256) != settled)
+        let settled = try await sparks(1, 257)
+        #expect(try await sparks(2, 257) != settled)
+        #expect(try await sparks(1, 512) == settled)
+        #expect(try await sparks(1, 256) != settled)
     }
 
     @Test @MainActor func keyboardAndAccessibility() async throws {
@@ -377,8 +377,8 @@ struct PanelTests {
         #expect(escaped)
         host.setFocus(id: "row-2")
         #expect(host.scrollOffsetY == 200)
-        let plain = pixels(try view.renderer.renderOffscreen(scene: scene, scrollOffsetY: 200))
-        let ring = pixels(try view.renderer.renderOffscreen(scene: scene, scrollOffsetY: 200, focusedID: host.focusedID))
+        let plain = pixels(try await view.renderer.renderOffscreen(scene: scene, scrollOffsetY: 200))
+        let ring = pixels(try await view.renderer.renderOffscreen(scene: scene, scrollOffsetY: 200, focusedID: host.focusedID))
         #expect(plain != ring)
         host.setFocus(id: nil)
         #expect(host.focusedID == nil)

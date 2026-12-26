@@ -1,0 +1,1270 @@
+import CoreGraphics
+import Foundation
+import Metal
+import QuartzCore
+import SwiftalCore
+import os
+import simd
+
+/// Draws one view. All its state belongs to the thread of the view, so `encode` needs no lock and no `await`.
+actor RenderCore {
+    nonisolated let thread = RunLoopExecutor(name: "swiftal.render")
+    nonisolated var unownedExecutor: UnownedSerialExecutor { thread.asUnownedSerialExecutor() }
+
+    /// Runs the parts of a task that belong to no actor on the thread too.
+    nonisolated let taskExecutor: RenderTaskExecutor
+
+    /// One committed frame. It keeps its slot until `reap()` sees the end of the GPU work.
+    private struct Flight {
+        let command: MTLCommandBuffer
+        let done: AsyncStream<Never>
+        let stats: RenderMetrics
+        let isGPUOnly, rebuilt: Bool
+        let sequence: UInt64
+    }
+
+    let context: SwiftalMetalContext
+    private let device: MTLDevice
+    private let shaders: SwiftalShaders
+    /// Apple GPUs keep a memoryless depth attachment in tile memory (0 bytes of RAM).
+    private let supportsMemorylessDepth: Bool
+    nonisolated var owner: ObjectIdentifier { ObjectIdentifier(self) }
+
+    private var frames = (0..<3).map { _ in FrameBuffers() }
+    private var free = [0, 1, 2]
+    private var flights = [Flight?](repeating: nil, count: 3)
+    private var sequence: UInt64 = 0
+    /// Newest frame in `metrics`. Slots do not end in the order of their numbers.
+    private var reaped: UInt64 = 0
+    private var lastEncodedSerial: UInt64?
+    private var metrics = RenderMetrics()
+    private var timing = FrameTimingSnapshot()
+    private var lastPresentation = 0.0
+    private var lastPresentedClock = 0.0
+
+    private var input = RenderInput()
+    /// Bursts count once.
+    private(set) var streamWakes: UInt64 = 0
+    /// Something changed that no frame shows yet.
+    private var dirty = false
+    /// Draw the settled end of an animation once before the link pauses.
+    private var wasAnimating = false
+    private var currentFPS = 0
+    private var pacer = FramePacer()
+    /// Ticks draw nothing while `releaseResources` waits for the GPU.
+    private var releases = 0
+    /// Offscreen work and releases run one after the other, so waiting requests hold no targets and never share a slot.
+    private var isOffscreenBusy = false
+    private var offscreenQueue = [CheckedContinuation<Void, Never>]()
+
+    init(context: SwiftalMetalContext) {
+        self.context = context
+        taskExecutor = RenderTaskExecutor(thread)
+        device = context.device
+        shaders = context.shaders
+        supportsMemorylessDepth = context.device.supportsFamily(.apple4)
+        context.update(ObjectIdentifier(self), resources: MetalResourceSnapshot())
+    }
+
+    // MARK: Input
+
+    /// Ends when the renderer goes away. The loops call functions that are not inlined: whatever a loop holds itself
+    /// stays in the memory of its task for the life of the view.
+    func follow(_ inputs: AsyncStream<SentInput>) async {
+        for await next in inputs { receive(next) }
+        close()
+    }
+
+    /// Changes that come from other threads: samples of GPU streams, textures, a preview that wants a frame.
+    func follow(_ wakes: AsyncStream<Void>) async {
+        for await _ in wakes { wake() }
+    }
+
+    @inline(never) private func receive(_ next: SentInput) { receive(next.value) }
+
+    @inline(never) private func wake() {
+        streamWakes &+= 1
+        dirty = true
+        reconcile()
+    }
+
+    @inline(never) private func close() {
+        input.surface?.link.invalidate()
+        input = RenderInput()
+        context.clearScale(owner)
+        context.update(owner, resources: nil)
+    }
+
+    private func receive(_ next: RenderInput) {
+        guard next.revision > input.revision else { return }
+        let old = input
+        input = next
+        if old.drawRevision != next.drawRevision { dirty = true }
+        if old.surface?.link !== next.surface?.link {
+            old.surface?.link.invalidate()
+            next.surface?.attach()
+            currentFPS = 0
+            pacer = FramePacer()
+        }
+        if old.effectEnds != next.effectEnds { dropIntermediates() }
+        if let preview = old.preview, preview !== next.preview { publishResources() }
+        reconcile()
+    }
+
+    // MARK: Clock
+
+    private func reconcile() {
+        guard let link = input.surface?.link else { return }
+        let fps = dirty ? 120 : (wasAnimating || input.isAnimating(at: GPUMotionClock.now()) ? input.fps : 0)
+        let active = input.visible && fps > 0
+        if active && currentFPS != fps {
+            currentFPS = fps
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(15, Float(fps)),
+                                                            maximum: Float(fps), preferred: Float(fps))
+        }
+        if link.isPaused == active { link.isPaused = !active }
+    }
+
+    func tick(due: CFTimeInterval, target: CFTimeInterval) {
+        guard let surface = input.surface else { return }
+        guard pacer.accepts(due: due, target: target) else {
+            metrics.skippedTicks &+= 1
+            return
+        }
+        let continuous = input.isAnimating(at: GPUMotionClock.now())
+        let finalFrame = wasAnimating && !continuous
+        wasAnimating = continuous
+        if input.visible, releases == 0, finalFrame || dirty || (continuous && input.fps > 0) {
+            SwiftalSignpost.event("VsyncTick")
+            let start = CACurrentMediaTime()
+            dirty = !render(to: surface.layer, at: GPUMotionClock.displayTime(target))
+            pacer.drew(due: due, target: target, start: start, end: CACurrentMediaTime())
+        }
+        reconcile()
+    }
+
+    /// False means that the next refresh should try again.
+    private func render(to layer: CAMetalLayer, at timestamp: CFTimeInterval) -> Bool {
+        guard let scene = input.scene, scene.viewport.width > 0, scene.viewport.height > 0, scene.scale > 0 else {
+            return true
+        }
+        guard let slot = takeSlot() else {
+            metrics.skippedTicks &+= 1
+            return false
+        }
+        return autoreleasepool {
+            let drawSignpost = SwiftalSignpost.begin("NextDrawable")
+            let drawStart = CACurrentMediaTime()
+            let drawable = layer.nextDrawable()
+            let drawableWaitMS = (CACurrentMediaTime() - drawStart) * 1000
+            SwiftalSignpost.end("NextDrawable", drawSignpost)
+            guard let drawable else {
+                free.append(slot)
+                metrics.drawableMisses &+= 1
+                return false
+            }
+            do {
+                _ = try encode(scene, streams: input.streams, numericStreams: input.numericStreams,
+                               target: drawable.texture, drawable: drawable, serial: input.serial,
+                               crtEnvelope: input.envelope, presentation: input.presentation,
+                               screenEffect: input.screenEffect, animationClock: timestamp,
+                               drawableWaitMS: drawableWaitMS, slot: slot, animatedCount: input.animatedPrimitiveCount,
+                               preview: input.preview, surfacePreview: input.surfacePreview)
+            } catch {
+                Logger(subsystem: "Swiftal", category: "Metal").error("Encoding failed: \(String(describing: error))")
+            }
+            return true
+        }
+    }
+
+    func render(to surface: RenderLayer, latest: RenderInput, at timestamp: CFTimeInterval) -> Bool {
+        receive(latest)
+        return releases == 0 && render(to: surface.layer, at: timestamp)
+    }
+
+    // MARK: Slots
+
+    /// Frees the slots whose GPU work ended and records their times.
+    private func reap() {
+        for index in flights.indices {
+            guard let flight = flights[index] else { continue }
+            let command = flight.command
+            guard command.status == .completed || command.status == .error else { continue }
+            flights[index] = nil
+            free.append(index)
+            guard command.status == .completed else { continue }
+            let stats = flight.stats
+            if flight.sequence > reaped {
+                reaped = flight.sequence
+                metrics.gpuMS = (command.gpuEndTime - command.gpuStartTime) * 1000
+                metrics.drawableWaitMS = stats.drawableWaitMS
+                metrics.primitiveCount = stats.primitiveCount
+                metrics.glyphCount = stats.glyphCount
+                metrics.animatedPrimitiveCount = stats.animatedPrimitiveCount
+                metrics.drawCallCount = stats.drawCallCount
+                timing.gpuUS = metrics.gpuMS * 1000
+            }
+            metrics.frameCounter &+= 1
+            if flight.isGPUOnly { metrics.gpuOnlyFrames &+= 1 } else { metrics.layoutDrivenFrames &+= 1 }
+            if flight.rebuilt { metrics.slotRebuilds &+= 1 }
+            metrics.textBatchReuses = max(metrics.textBatchReuses, stats.textBatchReuses)
+            metrics.shapedLineHits = max(metrics.shapedLineHits, stats.shapedLineHits)
+            metrics.shapedLineMisses = max(metrics.shapedLineMisses, stats.shapedLineMisses)
+            metrics.glyphRasterMisses = max(metrics.glyphRasterMisses, stats.glyphRasterMisses)
+        }
+    }
+
+    private func takeSlot() -> Int? {
+        reap()
+        return free.popLast()
+    }
+
+    /// Waits for the end of the GPU work. A live tick never waits.
+    private func finish(_ flight: Flight) async throws -> RenderMetrics {
+        // A task of its own: the wait ends on this thread when the shared pool is full, and it lasts when the caller is cancelled.
+        let done = flight.done
+        await Task.detached(executorPreference: taskExecutor) { for await _ in done {} }.value
+        guard flight.command.status == .completed else { throw flight.command.error ?? MetalRenderError.commandFailed }
+        var result = flight.stats
+        result.gpuMS = (flight.command.gpuEndTime - flight.command.gpuStartTime) * 1000
+        return result
+    }
+
+    /// For offscreen work only: a live tick never waits for a slot.
+    private func waitForSlot() async -> Int {
+        while true {
+            if let slot = takeSlot() { return slot }
+            if let flight = flights.compactMap({ $0 }).first { _ = try? await finish(flight) }
+        }
+    }
+
+    private func presented(at time: Double, clock: Double) {
+        guard time > lastPresentation else { return }
+        if lastPresentation > 0 {
+            timing.presentationIntervalUS = (time - lastPresentation) * 1e6
+            context.record(timing)
+        }
+        lastPresentation = time
+        lastPresentedClock = clock
+    }
+
+    // MARK: State for the main actor
+
+    func currentMetrics() -> RenderMetrics { reap(); return metrics }
+    func metrics<T: Sendable>(with body: @Sendable () -> T) -> (RenderMetrics, T) { (currentMetrics(), body()) }
+    func currentTiming() -> FrameTimingSnapshot { reap(); return timing }
+    func presentedClock() -> Double { lastPresentedClock }
+    /// Scene serial of every flight slot (nil = not prepared). Camera and layer updates never change them.
+    func frameSerials(_ latest: RenderInput) -> [UInt64?] { receive(latest); return frames.map(\.serial) }
+
+    private func publishResources() {
+        var resources = MetalResourceSnapshot()
+        var counted = Set<ObjectIdentifier>()
+        for frame in frames { frame.addResources(to: &resources, counted: &counted) }
+        resources.intermediateTextureBytes += input.preview?.bytes ?? 0
+        context.update(owner, resources: resources)
+    }
+
+    private func beginOffscreen() async {
+        if isOffscreenBusy {
+            await withCheckedContinuation { offscreenQueue.append($0) }
+        } else {
+            isOffscreenBusy = true
+        }
+    }
+
+    private func endOffscreen() {
+        if offscreenQueue.isEmpty { isOffscreenBusy = false } else { offscreenQueue.removeFirst().resume() }
+    }
+
+    func releaseResources(_ policy: ResourceReleasePolicy, latest: RenderInput) async {
+        await beginOffscreen()
+        receive(latest)
+        releases += 1
+        defer { releases -= 1; reconcile(); endOffscreen() }
+        while let flight = flights.compactMap({ $0 }).first {
+            _ = try? await finish(flight)
+            reap()
+        }
+        frames = frames.map { _ in FrameBuffers() }
+        context.clearScale(owner)
+        if policy == .allRecreatable { context.purgeUnusedResources() }
+        publishResources()
+    }
+
+    /// Drops the CRT intermediates and every depth attachment and 3D mesh / line buffer (0 bytes).
+    /// The next frame re-prepares its slot from the retained scene.
+    private func dropIntermediates() {
+        guard frames.contains(where: { $0.intermediate != nil || $0.depth != nil || $0.meshVertices.storage != nil
+            || $0.meshIndices.storage != nil || $0.meshLines.storage != nil || $0.layers.storage != nil }) else { return }
+        // Metal command buffers retain their attachments and buffers through completion.
+        for frame in frames {
+            frame.dropIntermediate()
+            frame.dropSpatial()
+        }
+        publishResources()
+    }
+
+    /// Per-frame: releases CRT intermediates once the post-process is off (3D resources stay).
+    private func dropIntermediateTextures() {
+        guard frames.contains(where: { $0.intermediate != nil }) else { return }
+        for frame in frames { frame.dropIntermediate() }
+        publishResources()
+    }
+
+    // MARK: Encoding
+
+    // Matches CRTControls in SwiftalShaders (stride 64 bytes, inline setFragmentBytes, no MTLBuffer).
+    struct CRTControls {
+        var base: SIMD8<Float>
+        /// Normalized UV `[minX, minY, maxX, maxY]`; inactive unless `z > x`.
+        var tear: SIMD4<Float>
+        /// strain, fury, blackwall, trail. A negative trail encodes Reduce Motion.
+        var extra: SIMD4<Float>
+
+        init(_ fx: CRTScreenEffect) {
+            guard fx.enabled else {
+                base = .zero
+                tear = .zero
+                extra = .zero
+                return
+            }
+            func unit(_ v: Float) -> Float { v.isFinite ? min(1, max(0, v)) : 0 }
+            base = SIMD8(fx.curvature, fx.scanlineIntensity, fx.grilleIntensity, fx.chromaticAberration,
+                         fx.vignette, fx.bloom, fx.glitchIntensity, fx.time)
+            let r = fx.tearRect
+            tear = r.z > r.x && r.w > r.y ? r : .zero
+            extra = SIMD4(unit(fx.strain), unit(fx.furyVignette), unit(fx.blackwall),
+                          fx.reduceMotion ? -1 : unit(fx.sandevistan))
+        }
+    }
+
+    // Matches Uniforms in SwiftalShaders (stride 64 bytes).
+    struct Uniforms {
+        var viewport: SIMD2<Float>
+        var pixel, flash: Float
+        var scale: SIMD2<Float>
+        var brightness, alpha: Float
+        var beam = SIMD4<Float>.zero
+        var raster = SIMD2<Float>.zero
+        var clock: Float = 0
+        /// Depth of flat (non-3D) content: 0 without a depth pass, 1 (far plane) with one.
+        var flatDepth: Float = 0
+    }
+
+    // Shares the scene and the last render pass with glass / CRT. One point
+    // per source cell. Only the optional launch geometry needs a vertex buffer.
+    private struct ParticleControls {
+        static let duration = ParticleAttraction.absorptionDuration
+        var field = SIMD4<Float>.zero      // focus.xy, protected radius, strength
+        var grid = SIMD4<Float>.zero       // step in points, columns, phase, curvature
+
+        var keep = SIMD4<Float>.zero
+        var limits = SIMD4<Float>.zero
+        var pointer = SIMD4<Float>.zero
+        var focus = SIMD4<Float>.zero
+        var segment = SIMD4<Float>.zero
+        var disk = SIMD4<Float>.zero    // projected major axis, inclination, angular sweep
+        var orbit = SIMD4<Float>.zero   // zoom (-1 for burst), turns, seconds from release, orbit radius
+        var lens = SIMD4<Float>.zero    // orbit lens, or emitter count, model scale, reserved, grid count
+
+        var style = SIMD4<Float>.zero  // size, opacity, stretch, brightness
+        var tint = SIMD4<Float>.zero
+        var path = SIMD4<Float>.zero   // drift.xy, wave amplitude, scatter
+        var options = SIMD4<Float>.zero // wave cycles, spin, shape, seed
+        var region = SIMD4<Float>.zero
+        var ambient = SIMD4<Float>.zero
+        var emission = SIMD4<Float>.zero
+        var prism = SIMD4<Float>.zero         // half side, camera distance, lift threshold, intensity
+        var rotor = SIMD4<Float>.zero         // normalized axis, quantized cycles per second
+        var orientation = SIMD4<Float>.zero   // unit quaternion, xyzw
+        var formation = SIMD4<Float>.zero     // core radius, compression, launch, final landing
+        var fold = SIMD4<Float>.zero          // extent, phase, compression, sender focus / receiver drawing
+        var contacts = SIMD4<Float>.zero      // local offsets from the emitter
+        var afterglow = SIMD4<Float>.zero     // center in points, half length, seconds
+        var convergence = SIMD4<Float>.zero   // center in points, gather radius, half length
+        var event = SIMD4<Float>.zero         // seconds, handedness, first vertex, square width
+        var rayGrid = SIMD4<UInt32>.zero      // columns, rows, tile pixels, seed
+        var rayTime = SIMD4<Float>.zero       // first hit, last hit, longest flight, total duration
+        var rayStyle = SIMD4<Float>.zero      // spread, intensity, tail, reserved
+        var rayFront = SIMD4<Float>.zero
+        var rayEdges = SIMD4<UInt32>.zero
+        var approach = SIMD2<Float>.zero  // remaining offsets on the two tracks
+        var approachCount: UInt32 = 0
+        var contactWake: UInt32 = 0
+        var crossing = SIMD4<Float>.zero // entry range, back and front in view points
+
+        init() {}
+
+        init(_ scene: RenderScene, _ spaces: [SpaceTransform], _ effect: CRTScreenEffect,
+             presentation: RenderPresentation, frame: ParticleAttraction.Frame?, active: Bool) {
+            guard active, !effect.reduceMotion, let flow = scene.particleAttraction, let frame,
+                  flow.strength.isFinite, flow.strength > 0, flow.protectedRadius.isFinite,
+                  Int(flow.scrollGroup) < spaces.count, flow.clipRect.contains(flow.center) else { return }
+            let space = spaces[Int(flow.scrollGroup)]
+            let center = space.toView(flow.center)
+            let size = scene.viewport
+            let bounds = Rect2D(x: 0, y: 0, width: size.width, height: size.height)
+            guard bounds.contains(center), space.clip.contains(space.toFlat(flow.center)),
+                  (space.projection?.opacity ?? 1) > 0.001 else { return }
+            if let rect = flow.region {
+                let area = rect.intersected(with: bounds)
+                guard area.width > 0, area.height > 0, area.contains(center) else { return }
+                region = SIMD4(area.x, area.y, area.maxX, area.maxY)
+            }
+            func bounded(_ value: Float, _ range: ClosedRange<Float>, _ fallback: Float = 0) -> Float {
+                value.isFinite ? min(range.upperBound, max(range.lowerBound, value)) : fallback
+            }
+            let look = flow.style
+            style = SIMD4(bounded(look.size, 0.1...8, 1), bounded(look.opacity, 0...1, 1),
+                          bounded(look.stretch, 0...4, 1), bounded(look.brightness, 0...4, 1))
+            let color = look.tint
+            tint = SIMD4(bounded(color.r, 0...1), bounded(color.g, 0...1),
+                         bounded(color.b, 0...1), bounded(color.a, 0...1))
+            let motion = flow.animation
+            path = SIMD4(bounded(motion.drift.x, -4096...4096), bounded(motion.drift.y, -4096...4096),
+                         bounded(motion.waveAmplitude, -4096...4096), bounded(motion.scatter, 0...4096))
+            options = SIMD4(bounded(motion.waveCycles, -64...64), bounded(motion.spin, -64...64),
+                            Float(look.shape.rawValue), Float((look.seed ^ (look.seed >> 16)) & 0xffff))
+            let keepRect = flow.protectedRegion
+            limits.x = size.height - max(0, flow.protectedBottomInset)
+            keep = SIMD4(keepRect.x, keepRect.y, keepRect.maxX, keepRect.maxY)
+            field = SIMD4(center.x, center.y, max(1, flow.protectedRadius * space.scale), min(1, flow.strength))
+            segment = flow.protectedSegment * space.scale
+            if let v = flow.vortex, v.inclination.isFinite, v.roll.isFinite, v.turns.isFinite {
+                disk = SIMD4(cos(v.roll), sin(v.roll), v.inclination, max(-8, min(8, v.turns))*2*Float.pi)
+            }
+            let repeats = flow.playback == .repeating
+            if repeats { pointer = presentation.glassPointer }
+            if repeats, let node = presentation.focus, Int(node.scrollGroup) < spaces.count {
+                let rect = spaces[Int(node.scrollGroup)].visible(node.frame)
+                if rect.width > 0 && rect.height > 0 {
+                    focus = SIMD4(rect.x - 7, rect.y - 7, rect.maxX + 7, rect.maxY + 7)
+                }
+            }
+            // Round to backing pixels, so no glyph column is lost at the seam.
+            let density = bounded(look.density, 0.01...4, 1)
+            let pitch = max(2, sqrt(size.width * size.height / 60_000))
+            let step = ceil(pitch / sqrt(density) * scene.scale) / scene.scale
+            var phase = frame.phase
+            switch flow.playback {
+            case .orbit:
+                func ramp(_ t: Double) -> Float {
+                    let x = Float(max(0, min(1, t)))
+                    return x * x * (3 - 2 * x)
+                }
+                let push = ramp(frame.compression)
+                phase += (Self.duration - phase) * Double(push)
+                let delta = frame.release
+                // Keep the projected seats fixed while incoming fragments land.
+                let assembling = flow.foregroundMeshID != nil
+                let growth: Float = assembling ? 1 : ramp(phase / 20)
+                let exit = ramp((delta + 1.4) / 1.6)
+                // A resolved glyph is one device pixel. Keep it at native scale
+                // until launch and apply the resting magnification to the focus only.
+                let zoom: Float = 1 + (assembling ? 0 : 0.38 * growth) + 0.22 * push + 1.35 * exit
+                let diameter = flow.focalDiameter > 0 ? flow.focalDiameter * space.scale : field.z
+                let magnification: Float = 1 + (assembling ? 1.04 : 0.48) * growth + 0.14 * push + 0.28 * exit
+                lens = SIMD4(diameter, magnification, 1 + 0.85 * growth + 0.40 * push + exit, 0)
+                if assembling && flow.plasmaFormation && phase < Self.duration {
+                    // Phase is on the reference absorption clock even for custom durations.
+                    formation = SIMD4(max(2 / scene.scale, min(12, diameter * 0.34)), 16.9, 18.4, 21.65)
+                }
+                let radius = min(0.39 * min(size.width, size.height), 1.5 * diameter * zoom * magnification)
+                orbit = SIMD4(zoom, GPUMotionClock.wrapped(frame.orbitTime) / Float(GPUMotionClock.wrapPeriod), Float(delta), radius)
+                if assembling, case .orbit(commit: nil, release: nil) = flow.playback,
+                   let cluster = flow.convergence, let moment = cluster.event(at: frame.orbitTime),
+                   style.y > 0 {
+                    let height = min(size.height, cluster.length * space.scale)
+                    let radius = min(64 / scene.scale, cluster.radius * space.scale)
+                    let location = SIMD2(center.x, center.y) + moment.offset * space.scale
+                    if radius > 0, height > 0, location.x >= 0, location.x < size.width,
+                       location.y >= 0, location.y < size.height {
+                        let y = min(size.height - height/2, max(height/2, location.y))
+                        convergence = SIMD4(location.x, y, radius, height/2)
+                        event = SIMD4(moment.age, moment.spin, 0, 2 * ceil(radius * scene.scale) + 2)
+                    }
+                }
+                if assembling, case .orbit(commit: nil, release: nil) = flow.playback,
+                   style.y > 0, event.w == 0, let glow = flow.afterglow,
+                   let sample = glow.sample(at: frame.orbitTime) {
+                    let p = SIMD2(center.x, center.y) + sample.offset * space.scale
+                    let span = min(size.height, glow.length * space.scale)
+                    if span > 0, p.x >= 0, p.x < size.width, p.y >= 0, p.y < size.height {
+                        afterglow = SIMD4(p.x, p.y, span / 2, sample.age)
+                    }
+                }
+            case .burst:
+                if frame.finished { field.w = 0; return }
+                orbit = SIMD4(-1, 0, Float(frame.burst), 0)
+                if let source = flow.burstSource, source.emitterCount > 0, source.scale.isFinite, source.scale > 0 {
+                    lens = SIMD4(Float(source.emitterCount), source.scale * space.scale, 0,
+                                 ceil(size.width / step) * ceil(size.height / step))
+                }
+            default: break
+            }
+            if (orbit.x > 0 && flow.foregroundMeshID != nil) || (orbit.x < 0 && flow.prismTransition != nil),
+               let light = flow.orbitLight {
+                func rgba(_ c: ColorRGBA) -> SIMD4<Float> {
+                    SIMD4(bounded(c.r, 0...1), bounded(c.g, 0...1), bounded(c.b, 0...1), bounded(c.a, 0...1))
+                }
+                ambient = rgba(light.ambient)
+                emission = rgba(light.emission)
+                if let glass = light.prism, glass.side.isFinite, glass.side > 0,
+                   glass.focalDistance.isFinite, glass.focalDistance > glass.side,
+                   glass.rate.isFinite, abs(glass.rate) < 100,
+                   simd_length_squared(glass.axis).isNormal,
+                   simd_length_squared(glass.orientation).isNormal {
+                    let lift = glass.liftAbove ?? 0
+                    prism = SIMD4(glass.side * space.scale / 2, glass.focalDistance * space.scale,
+                                  lift.isFinite && lift > 0 ? lift * space.scale : 0, emission.w * style.y)
+                    rotor = SIMD4(simd_normalize(glass.axis), GPUMotionClock.quantize(rate: glass.rate))
+                    orientation = simd_normalize(glass.orientation)
+                }
+            }
+            if let transition = flow.prismTransition, transition.extent.isFinite, transition.extent > 0,
+               transition.contacts == transition.contacts.clamped(lowerBound: .init(repeating: -16384), upperBound: .init(repeating: 16384)),
+               prism.x.isFinite, prism.x > 0, prism.y.isFinite {
+                fold = SIMD4(min(16384, transition.extent * space.scale), Float(phase / Self.duration),
+                             orbit.x < 0 ? 1 : bounded(Float(frame.compression), 0...1), 0)
+                // The receiver has no hover target. Its fourth component selects the pen.
+                if orbit.x < 0, let pen = transition.drawing { fold.w = Float(pen.rawValue) }
+                contacts = transition.contacts * space.scale
+                if orbit.x > 0, let window = transition.validatedDepthCrossing {
+                    let back = window.z * space.scale, front = window.w * space.scale
+                    if back.isFinite, front.isFinite, (front-back).isFinite, front > back {
+                        crossing = SIMD4(window.x, window.y, back, front)
+                    }
+                }
+                contactWake = crossing.y == 0 && transition.contactWake ? 1 : 0
+                if orbit.x > 0, let window = transition.approachWindow,
+                   window.x >= 0, window.x < window.y, window.y <= 1,
+                   window.z >= 0, window.z < window.w, window.w <= 1 {
+                    // Zero velocity and acceleration at each end, including
+                    // when an assembly milestone holds the pose indefinitely.
+                    let progress = fold.y
+                    func remaining(_ lo: Float, _ hi: Float) -> Float {
+                        let t = min(1, max(0, (hi - progress) / (hi - lo)))
+                        return t*t*t * (10 + t * (6*t - 15))
+                    }
+                    approach = [remaining(window.x, window.y), remaining(window.z, window.w)]
+                    approachCount = .max // replaced with the bound prefix on each draw
+                }
+                formation = .zero
+            }
+            limits.w = size.height
+            limits.y = repeats ? Float(Self.duration) : 0
+            // A single distance scale in every direction, even off center or in a scrolled view.
+            let dx = max(center.x, size.width - center.x)
+            let dy = max(center.y, limits.x - center.y)
+            limits.z = max(1, hypot(dx, dy) - field.z)
+            grid = SIMD4(step, ceil(size.width / step), Float(phase),
+                         effect.enabled ? effect.curvature : 0)
+        }
+    }
+
+    private func encode(_ scene: RenderScene, streams: [UInt32: GPURingStream],
+                        numericStreams: [UInt32: GPUNumericStream] = [:],
+                        target: MTLTexture, drawable: CAMetalDrawable? = nil,
+                        serial: UInt64? = nil, crtEnvelope: CRTEnvelope = .identity,
+                        presentation: RenderPresentation = RenderPresentation(),
+                        screenEffect: CRTScreenEffect = .off, animationClock: Double = 0,
+                        drawableWaitMS: Double = 0, slot index: Int, animatedCount: Int,
+                        preview: PreviewFrameTap? = nil,
+                        surfacePreview: PreviewSurfaceTap? = nil) throws -> Flight {
+        let frame = frames[index]
+        var committed = false
+        defer { if !committed { free.append(index) } }
+        let encodeSignpost = SwiftalSignpost.begin("Encode")
+        let start = CACurrentMediaTime()
+        let isGPUOnly = serial != nil && serial == lastEncodedSerial
+        let needsSlot = serial != nil && serial != frame.serial
+        let movable = scene.scrollOverflow > 0 || !scene.scrollRegions.isEmpty || !scene.transformRegions.isEmpty
+            || scene.has3D
+        let peer = needsSlot && movable ? frames.first { $0.serial == serial } : nil
+        let (rebuilt, page) = try frame.prepare(scene, serial: serial, context: context,
+                                                owner: owner, sharing: peer)
+        var presentation = presentation
+        if let transition = presentation.transition, transition.kind != .powerOff,
+           animationClock >= transition.timeline.end {
+            presentation.transition = nil
+        }
+        let glitch = presentation.transition?.kind == .glitch
+        // Impact is a pure envelope flash: no black clear, no emission pass, no post-process.
+        let impact = presentation.transition?.kind == .impact
+        let power = presentation.transition != nil && !glitch && !impact
+        let spaces = scene.hasCoordinateSpaces ? presentation.spaces(for: scene, at: animationClock) : Self.identityTransforms
+        // A transition must not expose an already vacated screen.
+        let canEmit = !power && !impact
+        let particleFrame = scene.particleAttraction?.frame(at: animationClock)
+        var particles = ParticleControls(scene, spaces, screenEffect, presentation: presentation,
+                                         frame: particleFrame, active: canEmit || scene.particleAttraction?.playback != .repeating)
+        if particles.fold.x > 0, particles.fold.y >= 1, particles.fold.z == 0,
+           let id = scene.particleAttraction?.prismTransition?.focusLayerID {
+            let pose = presentation.spatial.transform(id: id, declared: Transform3D(), at: animationClock)
+            particles.fold.w = min(1, max(0, (pose.scale.x - 1) / 0.30))
+            particles.pointer = presentation.glassPointer
+            if let node = presentation.focus, Int(node.scrollGroup) < spaces.count,
+               spaces[Int(node.scrollGroup)].visible(node.frame).contains(.init(x: particles.field.x, y: particles.field.y)) {
+                particles.fold.w = 1
+            }
+        }
+        let hasField = particles.field.w > 0
+        let inFlight = canEmit && hasField && particleFrame?.finished == false
+            && !(particles.fold.x > 0 && particles.orbit.x < 0)
+        let attractionPipeline = inFlight ? try shaders.attraction.get() : nil
+        let rayField = hasField && particles.orbit.x < 0 && particles.fold.x > 0
+            ? scene.particleAttraction?.prismTransition?.rayField?.validated : nil
+        let duration = Float(ParticleAttraction.burstDuration)
+        let tilePipeline: MTLRenderPipelineState? = try rayField.flatMap { field in
+            let clock = particles.orbit.z / duration
+            guard clock >= field.firstArrival - field.flightDuration, clock < field.lastArrival,
+                  field.intensity > 0 else { return nil }
+            return try shaders.tileRays.get()
+        }
+        let postProcess = screenEffect.enabled || glitch || hasField
+        // With a CRT post pass the whole raster is deflected there. Keep the
+        // geometry envelope for standalone transitions without a screen effect.
+        let tube = power && screenEffect.enabled && !screenEffect.reduceMotion
+        if !postProcess && !frame.hasGlass { dropIntermediateTextures() }
+        let hadBackdrop = frame.backdrop
+        let foregroundID = particles.orbit.x > 0 ? scene.particleAttraction?.foregroundMeshID : nil
+        if !frame.hasGlass && foregroundID == nil { frame.dropBackdrop() }
+        var foreground: MTLTexture?
+        let hadIntermediate = frame.intermediate
+        let hadDepth = frame.depth
+        let pass = MTLRenderPassDescriptor()
+        let attachment = pass.colorAttachments[0]!
+        let intermediate = (postProcess || frame.hasGlass) ? try frame.sceneTexture(for: target) : nil
+        let tapped = preview?.reserve(target) { try shaders.copyScene.get() }
+        let tappedSurface = tapped == nil ? surfacePreview?.reserve(target) { try shaders.copyScene.get() } : nil
+        defer {
+            if !committed {
+                if tapped != nil { preview?.finish() }
+                if tappedSurface != nil { surfacePreview?.finish() }
+            }
+        }
+        let output = tapped?.texture ?? tappedSurface?.texture ?? target
+        attachment.texture = intermediate ?? output
+        // 3D: one depth attachment for Pass 1 (opaque meshes, depth write) and Pass 2 (layers, glyphs, VFX and
+        // 3D lines, depth-tested without writes). 2D scenes keep the depth-free v0.7 pass and pipelines.
+        let spatialScene = scene.has3D
+        let meshes = spatialScene ? presentation.spatial.meshes(for: scene, spaces: spaces, at: animationClock) : []
+        let depthModes = spatialScene ? scene.viewports3D.map(\.depthBuffer).filter { $0 != .off } : []
+        func isOverlay(_ mesh: ResolvedMesh3D) -> Bool {
+            !mesh.debugDepth && mesh.reliefInk?.glyphOverlay == true
+        }
+        let useDepth = !depthModes.isEmpty || meshes.contains(where: isOverlay)
+        let spatial = useDepth ? try shaders.spatial.get() : nil
+        let flatSpatial = spatialScene && !useDepth && !meshes.isEmpty ? try shaders.flatSpatial.get() : nil
+        if useDepth {
+            let memoryless = !frame.hasGlass && supportsMemorylessDepth && !depthModes.contains(.enabled)
+            let depth = pass.depthAttachment!
+            depth.texture = try frame.depthTexture(for: intermediate ?? target, memoryless: memoryless)
+            depth.loadAction = .clear
+            depth.clearDepth = 1
+            depth.storeAction = frame.hasGlass ? .store : .dontCare
+        } else if frame.depth != nil {
+            frame.dropDepth()
+        }
+        attachment.loadAction = .clear
+        attachment.storeAction = .store
+        let c = scene.clearColor
+        attachment.clearColor = power && !tube ? MTLClearColorMake(0, 0, 0, 0)
+            : MTLClearColorMake(Double(c.r*c.a), Double(c.g*c.a), Double(c.b*c.a), Double(c.a))
+        guard let command = context.commands.makeCommandBuffer(),
+              var encoder = command.makeRenderCommandEncoder(descriptor: pass)
+        else {
+            SwiftalSignpost.end("Encode", encodeSignpost)
+            throw MetalRenderError.allocation
+        }
+        var stats = RenderMetrics()
+        stats.primitiveCount = scene.primitives.count
+        stats.animatedPrimitiveCount = animatedCount
+        stats.drawableWaitMS = drawableWaitMS
+        var uniforms = Uniforms(
+            viewport: SIMD2(scene.viewport.width, scene.viewport.height),
+            pixel: 1 / scene.scale, flash: crtEnvelope.flash,
+            scale: SIMD2(crtEnvelope.scaleX, crtEnvelope.scaleY),
+            brightness: crtEnvelope.brightness, alpha: crtEnvelope.alpha,
+            clock: GPUMotionClock.wrapped(animationClock),
+            flatDepth: useDepth ? 1 : 0
+        )
+        if let fx = crtEnvelope.phosphor {
+            uniforms.beam = SIMD4(fx.beamWidthFraction, fx.beamHeight, fx.beamOpacity, fx.dotOpacity)
+            uniforms.raster = SIMD2(fx.scanlineOpacity, fx.bloomOpacity)
+        }
+        var animation = presentation.uniforms(at: animationClock, clockDriven: screenEffect.clockDriven)
+        let postCRT = animation.crt
+        if tube { animation.crt = .zero }
+        do {
+            var encoding = true
+            defer { if encoding { encoder.endEncoding() } }
+            // Scroll offsets, transform groups and 3D layers are resolved on the CPU once per frame into tiny tables.
+            let spaceTable = scene.hasCoordinateSpaces ? spaces.map(SpaceGPU.init) : Self.identitySpaces
+            let spaceBytes = spaceTable.count * MemoryLayout<SpaceGPU>.stride
+            // Spatial layer table (buffer 5): inline for <= 51 layers, a per-frame buffer beyond.
+            let layerTable = spatialScene ? SpatialLayerGPU.table(spaces, depthTested: useDepth) : []
+            let shapeState = spatial?.shapes ?? shaders.shapes
+            func bindScene() throws {
+                encoder.setVertexBytes(&animation, length: MemoryLayout<PresentationUniforms>.stride, index: 3)
+                encoder.setFragmentBytes(&animation, length: MemoryLayout<PresentationUniforms>.stride, index: 3)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+                // Vertices map content to view space; fragments of non-root spaces fold in the space clip.
+                if spaceBytes <= 4096 {
+                    spaceTable.withUnsafeBytes {
+                        encoder.setVertexBytes($0.baseAddress!, length: spaceBytes, index: 4)
+                        encoder.setFragmentBytes($0.baseAddress!, length: spaceBytes, index: 4)
+                    }
+                } else {
+                    let table = try frame.spaces.upload(spaceTable, device: device)
+                    encoder.setVertexBuffer(table, offset: 0, index: 4)
+                    encoder.setFragmentBuffer(table, offset: 0, index: 4)
+                }
+                if layerTable.count > SpatialLayerGPU.inlineLimit {
+                    let table = try frame.layers.upload(layerTable, device: device)
+                    encoder.setVertexBuffer(table, offset: 0, index: 5)
+                    encoder.setFragmentBuffer(table, offset: 0, index: 5)
+                } else if layerTable.isEmpty {
+                    var zero = SpatialLayerGPU.zero
+                    encoder.setVertexBytes(&zero, length: MemoryLayout<SpatialLayerGPU>.stride, index: 5)
+                    encoder.setFragmentBytes(&zero, length: MemoryLayout<SpatialLayerGPU>.stride, index: 5)
+                } else {
+                    if frame.layers.storage != nil { frame.layers.release() }
+                    layerTable.withUnsafeBytes {
+                        encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 5)
+                        encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 5)
+                    }
+                }
+                if let spatial { encoder.setDepthStencilState(spatial.translucent) }
+            }
+            try bindScene()
+            func captureBackdrop(_ sceneTexture: MTLTexture, mipmapped: Bool) throws {
+                // A glass band above an isolated overlay needs a separate read target.
+                if let foreground, foreground === frame.backdrop { frame.dropBackdrop() }
+                let snapshot = try frame.backdropTexture(for: sceneTexture)
+                encoder.endEncoding()
+                encoding = false
+                guard let blit = command.makeBlitCommandEncoder() else { throw MetalRenderError.allocation }
+                blit.copy(from: sceneTexture, sourceSlice: 0, sourceLevel: 0,
+                          to: snapshot, destinationSlice: 0, destinationLevel: 0, sliceCount: 1, levelCount: 1)
+                if mipmapped && snapshot.mipmapLevelCount > 1 { blit.generateMipmaps(for: snapshot) }
+                blit.endEncoding()
+                attachment.loadAction = .load
+                if useDepth { pass.depthAttachment.loadAction = .load }
+                guard let next = command.makeRenderCommandEncoder(descriptor: pass) else {
+                    throw MetalRenderError.allocation
+                }
+                encoder = next
+                encoding = true
+                try bindScene()
+                encoder.setFragmentTexture(snapshot, index: 0)
+            }
+            // Scissor of a viewport rect (view points) in device pixels, following the CRT envelope squash.
+            func scissor(_ rect: Rect2D) -> MTLScissorRect? {
+                let px = Float((intermediate ?? target).width) / max(scene.viewport.width, 1e-3)
+                let cx = scene.viewport.width * 0.5, cy = scene.viewport.height * 0.5
+                let sx = abs(uniforms.scale.x), sy = abs(uniforms.scale.y)
+                let lo = SIMD2(cx + (rect.minX - cx) * sx, cy + (rect.minY - cy) * sy) * px
+                let hi = SIMD2(cx + (rect.maxX - cx) * sx, cy + (rect.maxY - cy) * sy) * px
+                let w = Float((intermediate ?? target).width), h = Float((intermediate ?? target).height)
+                let x0 = max(0, min(w, lo.x.rounded(.down))), y0 = max(0, min(h, lo.y.rounded(.down)))
+                let x1 = max(0, min(w, hi.x.rounded(.up))), y1 = max(0, min(h, hi.y.rounded(.up)))
+                guard x1 > x0, y1 > y0 else { return nil }
+                return MTLScissorRect(x: Int(x0), y: Int(y0), width: Int(x1 - x0), height: Int(y1 - y0))
+            }
+            let fullScissor = MTLScissorRect(x: 0, y: 0, width: (intermediate ?? target).width,
+                                             height: (intermediate ?? target).height)
+            let draws = Dictionary(frame.meshDraws.map { ($0.instance, $0) }, uniquingKeysWith: { a, _ in a })
+            func drawMeshes(_ meshes: [ResolvedMesh3D], lines: Bool, overlayDepth: MTLRenderPipelineState? = nil,
+                            surface: MTLRenderPipelineState? = nil) {
+                guard !meshes.isEmpty, let state = lines ? (spatial?.line ?? flatSpatial?.line)
+                    : (surface ?? spatial?.mesh ?? flatSpatial?.mesh),
+                      let geometry = (lines ? frame.meshLines : frame.meshVertices).storage else { return }
+                let indices = frame.meshIndices.storage
+                if !lines && indices == nil { return }
+                var bound = false
+                for mesh in meshes {
+                    if !lines && isOverlay(mesh) != (overlayDepth != nil) { continue }
+                    guard let draw = draws[mesh.index], lines ? draw.segmentCount > 0 : draw.indexCount > 0,
+                          let rect = scissor(mesh.scissor) else { continue }
+                    if !bound {
+                        encoder.setRenderPipelineState(state)
+                        if let spatial, !lines { encoder.setDepthStencilState(spatial.opaque) }
+                        bound = true
+                    }
+                    encoder.setScissorRect(rect)
+                    if !lines {
+                        var lighting = scene.meshes3D[mesh.index].id == foregroundID ? particles : ParticleControls()
+                        lighting.approachCount = min(lighting.approachCount, UInt32(clamping: draw.approachCount))
+                        let offset = lighting.approachCount > 0 ? draw.approachOffset : draw.vertexOffset
+                        encoder.setVertexBuffer(geometry, offset: offset, index: 9)
+                        encoder.setVertexBytes(&lighting, length: MemoryLayout<ParticleControls>.stride, index: 8)
+                        encoder.setFragmentBytes(&lighting, length: MemoryLayout<ParticleControls>.stride, index: 8)
+                    }
+                    var values = MeshUniforms(mesh, reduceMotion: screenEffect.reduceMotion)
+                    encoder.setVertexBytes(&values, length: MemoryLayout<MeshUniforms>.stride, index: 6)
+                    encoder.setFragmentBytes(&values, length: MemoryLayout<MeshUniforms>.stride, index: 6)
+                    if lines {
+                        encoder.setVertexBuffer(geometry, offset: draw.lineOffset, index: 0)
+                        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
+                                               instanceCount: draw.segmentCount)
+                    } else if let indices {
+                        encoder.setVertexBuffer(geometry, offset: draw.vertexOffset, index: 0)
+                        if let overlayDepth {
+                            // Resolve every front surface before any glyph discards a fragment.
+                            // A hole then reveals the earlier bands, never a deeper triangle.
+                            encoder.setRenderPipelineState(overlayDepth)
+                            encoder.drawIndexedPrimitives(type: .triangle, indexCount: draw.indexCount, indexType: .uint32,
+                                                          indexBuffer: indices, indexBufferOffset: draw.indexOffset)
+                            stats.drawCallCount += 1
+                            encoder.setRenderPipelineState(state)
+                        }
+                        encoder.drawIndexedPrimitives(type: .triangle, indexCount: draw.indexCount, indexType: .uint32,
+                                                      indexBuffer: indices, indexBufferOffset: draw.indexOffset)
+                    }
+                    stats.drawCallCount += 1
+                }
+                guard bound else { return }
+                encoder.setScissorRect(fullScissor)
+                if let spatial { encoder.setDepthStencilState(spatial.translucent) }
+            }
+            func drawOverlay(_ primitive: RenderPrimitive) {
+                var instance = Instance(primitive)
+                encoder.setRenderPipelineState(shapeState)
+                encoder.setVertexBytes(&instance, length: MemoryLayout<Instance>.stride, index: 0)
+                encoder.setFragmentBytes(&instance, length: MemoryLayout<Instance>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                stats.drawCallCount += 1
+            }
+            if power && c.a > 0 {
+                drawOverlay(RenderPrimitive(frame: Rect2D(origin: .zero, size: scene.viewport), kind: .roundedRect, fill: c))
+            }
+            // Pass 1: opaque meshes write depth before any translucent content.
+            drawMeshes(meshes, lines: false)
+            // Pass 2 links: glowing 3D lines, depth-tested against the meshes without writing depth, painted at
+            // their declaration position among the bands (a link declared between two strata sits between them).
+            let resolvedByIndex = Dictionary(meshes.map { ($0.index, $0) }, uniquingKeysWith: { a, _ in a })
+            var linesDrawn = 0
+            func drawOrderedMeshes(upTo end: Int) throws {
+                guard end > linesDrawn else { return }
+                for index in frame.lineOrder[linesDrawn..<end] {
+                    guard let mesh = resolvedByIndex[index] else { continue }
+                    if isOverlay(mesh) {
+                        // Earlier color survives, but its depth must not cut holes in the overlay.
+                        encoder.endEncoding()
+                        encoding = false
+                        pass.depthAttachment.loadAction = .clear
+                        attachment.loadAction = .load
+                        if let foregroundID, foreground == nil, scene.meshes3D[index].id == foregroundID,
+                           let intermediate {
+                            // The last glass snapshot is dead. Reuse its slot for the orbit
+                            // foreground, leaving the original screen intact for flying fragments.
+                            foreground = try frame.backdropTexture(for: intermediate)
+                            attachment.texture = foreground
+                            attachment.loadAction = .clear
+                            attachment.clearColor = MTLClearColorMake(0, 0, 0, 0)
+                            // A pulsing lens would move the marks under the emitter.
+                            if mesh.reliefInk?.anchoredParameters != nil {
+                                particles.lens.w = 2
+                                // The last presentation component clocks spinning points
+                                // only in this foreground pass. Post-processing restores it.
+                                animation.crt.w = particles.orbit.y
+                            } else {
+                                particles.lens.w = 1
+                            }
+                        }
+                        guard let next = command.makeRenderCommandEncoder(descriptor: pass) else {
+                            throw MetalRenderError.allocation
+                        }
+                        encoder = next
+                        encoding = true
+                        try bindScene()
+                        if mesh.reliefInk?.isEnabled == true {
+                            let surface = mesh.reliefInk?.surfaceOpacity != nil ? try shaders.glyphSurface.get() : nil
+                            drawMeshes([mesh], lines: false, overlayDepth: try shaders.glyphDepth.get(), surface: surface)
+                        }
+                    }
+                    if draws[index]?.segmentCount ?? 0 > 0 { drawMeshes([mesh], lines: true) }
+                    if isOverlay(mesh) { encoder.setDepthStencilState(nil) }
+                }
+                linesDrawn = end
+            }
+            if !frame.sparkSlots.isEmpty {
+                try frame.spark.update(frame.sparkSlots, streams: streams, device: device)
+            }
+            if !frame.numericSlots.isEmpty {
+                try frame.numeric.update(frame.numericSlots, tables: frame.numericTables,
+                                         streams: numericStreams, device: device)
+            }
+            let textures = frame.imageCount > 0
+                ? context.textures.textures(for: Set(frame.imageTextures)) : [:]
+            stats.glyphCount = frame.glyphCount + frame.numeric.activeQuadCount
+            // Z bands: each band paints shapes, images, sparklines, then glyphs. One band = v0.6 draw calls.
+            for (b, band) in frame.bands.enumerated() {
+                if !meshes.isEmpty, b < frame.linesBefore.count { try drawOrderedMeshes(upTo: frame.linesBefore[b]) }
+                // The focal controls above the glyph mesh must not appear on the
+                // original screen. Keep the mesh pass active for depth and separation.
+                // A plasma release samples these bands as landing sites before
+                // the hold. They stay isolated until the matching chips arrive.
+                if foreground != nil && particles.formation.x == 0 && particles.fold.x == 0 &&
+                    particles.grid.z < Float(ParticleAttraction.absorptionDuration) { continue }
+                if !band.shapes.isEmpty, let shapes = frame.shapes.storage {
+                    var state = shapeState
+                    if band.backdrop != .none, let intermediate {
+                        state = try (useDepth ? shaders.glassDepth : shaders.glass).get()
+                        try captureBackdrop(foreground ?? intermediate, mipmapped: band.backdrop == .pyramid)
+                        let contours = frame.glassContours[band.shapes.lowerBound] ?? []
+                        var controls = presentation.glassPointer
+                        // xy in view points, z = inactive / hover / pressed, w = contour count.
+                        if controls.w == 0 { controls.z = -1 }
+                        controls.w = Float(contours.count / 2)
+                        encoder.setFragmentBytes(&controls, length: 16, index: 6)
+                        if contours.isEmpty {
+                            encoder.setFragmentBytes(&controls, length: 16, index: 7)
+                        } else {
+                            try contours.withUnsafeBytes { bytes in
+                                if bytes.count <= 4096 {
+                                    encoder.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: 7)
+                                } else {
+                                    guard let buffer = device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count)
+                                    else { throw MetalRenderError.allocation }
+                                    encoder.setFragmentBuffer(buffer, offset: 0, index: 7)
+                                }
+                            }
+                        }
+                    }
+                    encoder.drawBatch(state, shapes, from: band.shapes.lowerBound, count: band.shapes.count)
+                    stats.drawCallCount += 1
+                }
+                if !band.images.isEmpty, let images = frame.images.storage {
+                    let pipeline = try spatial?.image ?? shaders.image.get()
+                    var k = band.images.lowerBound
+                    while k < band.images.upperBound {
+                        let reference = frame.imageTextures[k]
+                        var end = k + 1
+                        while end < band.images.upperBound && frame.imageTextures[end] == reference { end += 1 }
+                        if let texture = textures[reference] {
+                            encoder.setFragmentTexture(texture, index: 0)
+                            encoder.drawBatch(pipeline, images, from: k, count: end - k)
+                            stats.drawCallCount += 1
+                        }
+                        k = end
+                    }
+                }
+                if let index = band.morph, let buffer = frame.morphs[index].buffer {
+                    let marker = frame.morphs[index].marker
+                    let effect = scene.particleMorphs[Int(marker.streamID)]
+                    var controls = MorphUniforms(effect, marker, animationClock, reduced: screenEffect.reduceMotion)
+                    encoder.setRenderPipelineState(try (useDepth ? shaders.morphDepth : shaders.morph).get())
+                    encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+                    encoder.setVertexBytes(&controls, length: MemoryLayout<MorphUniforms>.stride, index: 6)
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: effect.count)
+                    stats.drawCallCount += 1
+                }
+                if !band.sparks.isEmpty {
+                    stats.drawCallCount += frame.spark.draw(band.sparks, encoder: encoder, state: spatial?.spark ?? shaders.spark)
+                }
+                let glyphRange = frame.glyphRange(band.runs)
+                if !glyphRange.isEmpty, let glyphs = frame.glyphs.storage {
+                    encoder.setFragmentTexture(page?.texture, index: 0)
+                    encoder.drawBatch(spatial?.text ?? shaders.text, glyphs, from: glyphRange.lowerBound, count: glyphRange.count,
+                                      stride: MemoryLayout<GlyphQuad>.stride)
+                    stats.drawCallCount += 1
+                }
+                if !band.numeric.isEmpty {
+                    stats.drawCallCount += frame.numeric.draw(band.numeric, encoder: encoder,
+                                                              state: spatial?.text ?? shaders.text,
+                                                              texture: page?.texture)
+                }
+            }
+            if !meshes.isEmpty { try drawOrderedMeshes(upTo: frame.lineOrder.count) }
+            if let focus = presentation.focus {
+                drawOverlay(RenderPrimitive(frame: focus.frame, kind: .roundedRect, borderColor: .cyan,
+                    borderWidth: 2, cornerRadius: 4, clipRect: focus.clipRect, scrollGroup: focus.scrollGroup))
+            }
+            if (power && !tube) || crtEnvelope.phosphor != nil {
+                encoder.setRenderPipelineState(spatial?.emission ?? shaders.emission)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                stats.drawCallCount += 1
+            }
+        }
+        if let intermediate {
+            let finalState = try postProcess ? shaders.crt : shaders.copyScene.get()
+            pass.depthAttachment.texture = nil
+            attachment.texture = output
+            attachment.loadAction = .dontCare
+            guard let post = command.makeRenderCommandEncoder(descriptor: pass)
+            else {
+                SwiftalSignpost.end("Encode", encodeSignpost)
+                throw MetalRenderError.allocation
+            }
+            post.setRenderPipelineState(finalState)
+            post.setFragmentTexture(intermediate, index: 0)
+            if postProcess { post.setFragmentTexture(foreground ?? intermediate, index: 1) }
+            post.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+            animation.crt = postCRT
+            post.setFragmentBytes(&animation, length: MemoryLayout<PresentationUniforms>.stride, index: 3)
+            var controls = CRTControls(screenEffect)
+            post.setFragmentBytes(&controls, length: MemoryLayout<CRTControls>.stride, index: 0)
+            let gridCount = particles.grid.x > 0
+                ? Int(particles.grid.y) * Int(ceil(scene.viewport.height / particles.grid.x)) : 0
+            if particles.event.w > 0, particles.lens.w == 2, particles.orbit.x > 0 {
+                particles.event.z = Float(gridCount)
+            } else {
+                particles.event = .zero
+            }
+            var raysInFlight = 0
+            if let field = rayField {
+                let grid = field.grid(width: output.width, height: output.height)
+                let total = grid.x * grid.y
+                let fraction = min(1, field.flightDuration / (field.lastArrival - field.firstArrival))
+                // The shader enumerates just the window between the current
+                // landing and the furthest possible departure. Include both ends.
+                raysInFlight = min(total, Int(ceil(Float(total) * fraction)) + 2)
+                particles.rayGrid = SIMD4(UInt32(grid.x), UInt32(grid.y), UInt32(field.tilePixels), field.seed)
+                particles.rayTime = SIMD4(field.firstArrival, field.lastArrival, field.flightDuration, 1) * duration
+                particles.rayStyle = SIMD4(field.spread, field.intensity, field.tail, 0)
+                particles.rayFront = field.front
+                particles.rayEdges = field.edges
+            }
+            post.setFragmentBytes(&particles, length: MemoryLayout<ParticleControls>.stride, index: 1)
+            post.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            if let tilePipeline {
+                post.setRenderPipelineState(tilePipeline)
+                var raster = SIMD2(Float(output.width), Float(output.height))
+                post.setVertexBytes(&raster, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+                post.setVertexBytes(&particles, length: MemoryLayout<ParticleControls>.stride, index: 1)
+                post.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+                post.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
+                                    instanceCount: raysInFlight)
+                stats.drawCallCount += 1
+            }
+            if let attractionPipeline {
+                post.setRenderPipelineState(attractionPipeline)
+                post.setVertexTexture(foreground ?? intermediate, index: 0)
+                var vertices = gridCount + Int(particles.event.w * particles.event.w)
+                if particles.orbit.x < 0, let buffer = frame.burstPoints {
+                    post.setVertexBuffer(buffer, offset: 0, index: 0)
+                    if particles.orbit.z < 1 { vertices += scene.particleAttraction?.burstSource?.points.count ?? 0 }
+                } else {
+                    // Bind an unused slot for fields with no source geometry.
+                    post.setVertexBytes(&particles, length: MemoryLayout<ParticleControls>.stride, index: 0)
+                }
+                post.setVertexBytes(&particles, length: MemoryLayout<ParticleControls>.stride, index: 1)
+                post.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+                post.drawPrimitives(type: .point, vertexStart: 0, vertexCount: vertices)
+                stats.drawCallCount += 1
+            }
+            post.endEncoding()
+            stats.drawCallCount += 1
+        }
+        if let tapped {
+            try tapped.present(to: target, on: command)
+            preview?.deliver(after: command)
+            stats.drawCallCount += 1
+        } else if let tappedSurface {
+            try tappedSurface.present(to: target, on: command)
+            surfacePreview?.deliver(frame: tappedSurface, after: command, timestamp: CACurrentMediaTime())
+            stats.drawCallCount += 1
+        }
+        if let drawable {
+            #if !targetEnvironment(simulator)
+            drawable.addPresentedHandler { [weak self, thread] presented in
+                let time = presented.presentedTime
+                thread.post { [weak self] in self?.assumeIsolated { $0.presented(at: time, clock: animationClock) } }
+            }
+            #endif
+            command.present(drawable)
+        }
+        let uploaded = (frame.sparkSlots.isEmpty ? 0 : frame.spark.uploadBytes)
+            + (frame.numericSlots.isEmpty ? 0 : frame.numeric.uploadBytes)
+        if tapped != nil || rebuilt || needsSlot || intermediate !== hadIntermediate || frame.backdrop !== hadBackdrop || frame.depth !== hadDepth || uploaded > 0
+            || frame.layers.storage != nil {
+            publishResources()
+        }
+        stats.textBatchReuses = frames.reduce(0) { $0 &+ $1.batchReuseCount }
+        stats.shapedLineHits = frames.reduce(0) { $0 &+ $1.shapedHitCount }
+        stats.shapedLineMisses = frames.reduce(0) { $0 &+ $1.shapeMissCount }
+        stats.glyphRasterMisses = frames.reduce(0) { $0 &+ $1.glyphRasterMissCount }
+        let gpuSignpost = SwiftalSignpost.begin("GPU")
+        // Nobody waits for `done` during live rendering, so the end of a frame does not wake the thread of the view.
+        let (done, end) = AsyncStream<Never>.makeStream()
+        command.addCompletedHandler { [context, page] command in
+            // The shared atlas can drop this page meanwhile.
+            withExtendedLifetime(page) {}
+            if command.status == .completed {
+                context.record(gpuUS: (command.gpuEndTime - command.gpuStartTime) * 1e6)
+            } else {
+                Logger(subsystem: "Swiftal", category: "Metal").error("GPU failure: \(String(describing: command.error))")
+            }
+            SwiftalSignpost.end("GPU", gpuSignpost)
+            end.finish()
+        }
+        lastEncodedSerial = serial
+        sequence &+= 1
+        committed = true
+        let beforeCommit = CACurrentMediaTime()
+        command.commit()
+        let afterCommit = CACurrentMediaTime()
+        SwiftalSignpost.end("Encode", encodeSignpost)
+        stats.cpuEncodeMS = (afterCommit - start) * 1000
+        metrics.cpuEncodeMS = stats.cpuEncodeMS
+        timing.drawableWaitUS = drawableWaitMS * 1000
+        timing.encodeUS = (beforeCommit - start) * 1e6
+        timing.commitUS = (afterCommit - beforeCommit) * 1e6
+        timing.streamUploadBytes = uploaded
+        if !isGPUOnly { timing.sceneRebuilds &+= 1 }
+        if drawable != nil && GPUMotionClock.displayTime(afterCommit) > animationClock { timing.missedDeadlines &+= 1 }
+        context.record(timing)
+        let flight = Flight(command: command, done: done, stats: stats, isGPUOnly: isGPUOnly, rebuilt: rebuilt,
+                            sequence: sequence)
+        flights[index] = flight
+        return flight
+    }
+
+    private static let identitySpaces = [SpaceGPU(.identity)]
+    static let identityTransforms = [SpaceTransform.identity]
+
+    // MARK: Offscreen
+
+    struct OffscreenRequest: Sendable {
+        var scene: RenderScene
+        var streams = [UInt32: GPURingStream]()
+        var numericStreams = [UInt32: GPUNumericStream]()
+        var envelope = CRTEnvelope.identity
+        var presentation = RenderPresentation()
+        var screenEffect = CRTScreenEffect.off
+        var animationClock = 0.0
+    }
+
+    private func target(_ scene: RenderScene) throws -> MTLTexture {
+        let w = ceil(scene.viewport.width * scene.scale), h = ceil(scene.viewport.height * scene.scale)
+        guard scene.scale > 0, w > 0, h > 0, w <= 16384, h <= 16384 else {
+            throw MetalRenderError.invalidDimensions
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: Int(w),
+                                                           height: Int(h), mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = .renderTarget
+        guard let texture = device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
+        return texture
+    }
+
+    func image(_ request: OffscreenRequest) async throws -> CGImage {
+        await beginOffscreen()
+        defer { endOffscreen() }
+        let texture = try target(request.scene)
+        let flight = try await encode(request.scene, streams: request.streams, numericStreams: request.numericStreams,
+                             target: texture, crtEnvelope: request.envelope, presentation: request.presentation,
+                             screenEffect: request.screenEffect, animationClock: request.animationClock,
+                             slot: waitForSlot(), animatedCount: request.scene.animatedPrimitiveCount)
+        _ = try await finish(flight)
+        reap()
+        let w = texture.width, h = texture.height
+        var data = Data(count: w * h * 4)
+        data.withUnsafeMutableBytes {
+            texture.getBytes($0.baseAddress!, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        }
+        let info = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue))
+        guard let provider = CGDataProvider(data: data as CFData),
+              let image = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: info,
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else { throw MetalRenderError.allocation }
+        return image
+    }
+
+    func measure(_ latest: RenderInput, screenEffect: CRTScreenEffect?, animationClock: Double) async throws -> RenderMetrics {
+        await beginOffscreen()
+        defer { endOffscreen() }
+        receive(latest)
+        let slot = await waitForSlot()
+        var isUsed = false
+        defer { if !isUsed { free.append(slot) } }
+        // A newer state can arrive during each of the two waits.
+        let latest = input
+        guard let scene = latest.scene else { throw MetalRenderError.noScene }
+        let texture = try target(scene)
+        isUsed = true
+        let flight = try encode(scene, streams: latest.streams, numericStreams: latest.numericStreams,
+                                target: texture, serial: latest.serial, crtEnvelope: latest.envelope,
+                                presentation: latest.presentation, screenEffect: screenEffect ?? latest.screenEffect,
+                                animationClock: animationClock, slot: slot, animatedCount: latest.animatedPrimitiveCount)
+        let result = try await finish(flight)
+        reap()
+        return result
+    }
+
+    func benchmark(_ request: OffscreenRequest, iterations: Int, reuseScene: Bool, animated: Bool) async throws -> OffscreenBenchmark {
+        await beginOffscreen()
+        defer { endOffscreen() }
+        let scene = request.scene
+        let targets = try (0..<3).map { _ in try target(scene) }
+        // Zero is reserved for benchmarks. Never overwrite a live submission's serial.
+        let serial: UInt64? = reuseScene ? 0 : nil
+        if reuseScene {
+            lastEncodedSerial = nil
+            for frame in frames where frame.serial == 0 { frame.serial = nil }
+        }
+        let animatedCount = scene.animatedPrimitiveCount
+        func next(_ i: Int, clock: Double) async throws -> Flight {
+            try encode(scene, streams: request.streams, numericStreams: request.numericStreams, target: targets[i % 3],
+                       serial: serial, animationClock: clock, slot: await waitForSlot(), animatedCount: animatedCount)
+        }
+        var pending = [Flight]()
+        for i in 0..<3 { pending.append(try await next(i, clock: 0)) }
+        for flight in pending { _ = try await finish(flight) }
+        pending.removeAll()
+        var results = [RenderMetrics]()
+        let start = CACurrentMediaTime()
+        for i in 0..<iterations {
+            if pending.count == 3 { results.append(try await finish(pending.removeFirst())) }
+            pending.append(try await next(i, clock: animated ? Double(i + 1) / 60.0 : 0))
+        }
+        for flight in pending { results.append(try await finish(flight)) }
+        reap()
+        return OffscreenBenchmark(results, elapsed: CACurrentMediaTime() - start)
+    }
+}
+
+/// Draws at most one frame per refresh of the display. The link and the encoder share a thread, so a tick waits while a
+/// slow frame is encoded. A frame for each waiting tick would leave one more frame in the queue of the display, and every
+/// later frame would show one refresh later.
+struct FramePacer {
+    private var due = 0.0, target = 0.0, start = 0.0, end = 0.0
+    /// The last frame started late and took the place of the refresh after it.
+    private var isLate = false
+
+    func accepts(due next: Double, target nextTarget: Double) -> Bool {
+        // After one missed refresh the link still reports the time of that refresh.
+        let missed = next > start && next < end
+        // The interval can change between two calls. A shorter one brings a new refresh sooner.
+        let taken = isLate && next - due < 0.9 * min(target - due, nextTarget - next)
+        return !missed && !taken
+    }
+
+    mutating func drew(due: Double, target: Double, start: Double, end: Double) {
+        // After more missed refreshes the link calls at once, reports the time of the call and counts on from there.
+        isLate = self.end > self.target && due < self.end + 0.0005
+        (self.due, self.target, self.start, self.end) = (due, target, start, end)
+    }
+}
+
+/// Hands a layer to the render thread, which only takes drawables from it.
+struct RenderLayer: @unchecked Sendable { let layer: CAMetalLayer }
+
+extension RenderScene {
+    /// False for flat scenes: every primitive maps 1:1 to the view (the v0.6 fast path).
+    var hasCoordinateSpaces: Bool {
+        !scrollRegions.isEmpty || !transformRegions.isEmpty || scrollViewport.height > 0 || scrollContentHeight > 0
+            || has3D
+    }
+
+    var animatedPrimitiveCount: Int {
+        let now = GPUMotionClock.now()
+        let batches = particleMorphs.count { $0.isAnimating(at: now) }
+        return primitives.reduce(batches) { $0 + ($1.motion.isAnimated || ($1.effect?.needsAnimationFrames ?? false) ? 1 : 0) }
+    }
+}

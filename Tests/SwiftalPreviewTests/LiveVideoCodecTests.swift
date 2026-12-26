@@ -10,8 +10,7 @@ import Testing
 import os
 @testable import SwiftalPreview
 
-@MainActor
-struct LiveVideoCodecTests {
+@MainActor struct LiveVideoCodecTests {
     nonisolated private func makeTestPixelBuffer(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8, barX: Int) throws -> SendablePixelBuffer {
         let attrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
@@ -66,7 +65,7 @@ struct LiveVideoCodecTests {
             writer.finish()
         }
 
-        _ = renderer.render(to: layer)
+        _ = await renderer.render(to: layer)
         var iter = stream.makeAsyncIterator()
         let wrapped = try #require(await iter.next())
         let pb = wrapped.buffer

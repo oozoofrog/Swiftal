@@ -267,9 +267,9 @@ func savePNG(_ image: CGImage, to path: String) throws {
 
 /// `SwiftalDemo <option> <path>` writes files and exits.
 private let exports: [String: @MainActor (String) async throws -> Void] = [
-    "--glass-profiles": { try GlassDemo.profiles(to: $0, appearance: .light) },
-    "--glass-profiles-dark": { try GlassDemo.profiles(to: $0, appearance: .dark) },
-    "--glass-frames": { try GlassDemo.snapshots(to: $0) },
+    "--glass-profiles": { try await GlassDemo.profiles(to: $0, appearance: .light) },
+    "--glass-profiles-dark": { try await GlassDemo.profiles(to: $0, appearance: .dark) },
+    "--glass-frames": { try await GlassDemo.snapshots(to: $0) },
     "--particle-frames": { try await ParticleDemo.exportFrames(to: $0, root: DemoRoot(model: DemoModel())) },
     "--text-snapshot": { path in
         let result = try await SwiftalSnapshot.render(root: TextDemo(), viewport: Size2D(width: 820, height: 540), scale: 1)

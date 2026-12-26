@@ -6,7 +6,7 @@ import SwiftalDSL
 import SwiftalMetal
 import Testing
 
-struct AnchoredGlyphTests {
+@MainActor struct AnchoredGlyphTests {
     private let center = SIMD2<Float>(96, 80)
 
     @Test func factoryAndLegacyDefaults() {
@@ -29,7 +29,7 @@ struct AnchoredGlyphTests {
     }
 
     @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
-    struct Rendering {
+    @MainActor struct Rendering {
         private let center = SIMD2<Float>(96, 80)
 
         private func renderer() throws -> MetalBackgroundRenderer {

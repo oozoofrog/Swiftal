@@ -58,13 +58,13 @@ private struct EndToEndHUD: SwiftalView {
     #expect(!scene1.textRuns.isEmpty)
     #expect(!scene1.hitRegions.isEmpty)
 
-    let img1 = try renderer.renderOffscreen(scene: scene1, streams: [stream])
+    let img1 = try await renderer.renderOffscreen(scene: scene1, streams: [stream])
     #expect(img1.width == 840 && img1.height == 400)
 
     // Pushing to the GPU ring stream must NOT trigger any DSL/layout pass.
     let passCountBefore = engine.layoutPassCount
     for i in 0..<32 { stream.push(100 - Float(i * 3)) }
-    let img2 = try renderer.renderOffscreen(scene: scene1, streams: [stream])
+    let img2 = try await renderer.renderOffscreen(scene: scene1, streams: [stream])
     #expect(engine.layoutPassCount == passCountBefore)
     #expect(img2.width == 840 && img2.height == 400)
 
@@ -133,7 +133,7 @@ func snapshotEnvelopeHidesAllPipelines() async throws {
     let scene = await engine.buildScene()
     let envelope = CRTEnvelope(scaleY: 0.01, alpha: 0,
                                phosphor: CRTPhosphor(beamWidthFraction: 0.5, beamOpacity: 0.5, dotOpacity: 1))
-    let image = try renderer.renderOffscreen(scene: scene, crtEnvelope: envelope)
+    let image = try await renderer.renderOffscreen(scene: scene, crtEnvelope: envelope)
     let pixels = try #require(image.dataProvider?.data)
     let bytes = try #require(CFDataGetBytePtr(pixels))
     func alpha(_ x: Int, _ y: Int) -> UInt8 { bytes[y * image.bytesPerRow + x * 4 + 3] }
@@ -143,9 +143,9 @@ func snapshotEnvelopeHidesAllPipelines() async throws {
     #expect(alpha(32, 0) == 0)
     let passes = engine.layoutPassCount
     renderer.setCRTEnvelope(envelope)
-    #expect(try renderer.measureSubmittedFrame().drawCallCount == 1)
+    #expect(try await renderer.measureSubmittedFrame().drawCallCount == 1)
     renderer.setCRTEnvelope(.identity)
-    #expect(try renderer.measureSubmittedFrame().drawCallCount == 0)
+    #expect(try await renderer.measureSubmittedFrame().drawCallCount == 0)
     #expect(engine.layoutPassCount == passes)
 }
 
@@ -174,18 +174,18 @@ func snapshotEnvelopeHidesAllPipelines() async throws {
     let engine = SwiftalEngine(root: Sparkline(stream: stream, reservesCapacity: true), consumer: renderer)
     let scene = await engine.buildScene(viewport: size, scale: 1, clearColor: .clear)
     let passes = engine.layoutPassCount
-    func lit(_ x: Int) throws -> Bool {
-        let image = try renderer.renderOffscreen(scene: scene, streams: [stream])
+    func lit(_ x: Int) async throws -> Bool {
+        let image = try await renderer.renderOffscreen(scene: scene, streams: [stream])
         let data = try #require(image.dataProvider?.data)
         return CFDataGetBytePtr(data)[15 * image.bytesPerRow + x * 4 + 3] > 0
     }
     stream.replace(with: [0, 0.5, 0.5, 0.5, 0.5, 0.5])
-    #expect(try lit(5))
+    #expect(try await lit(5))
     stream.replace(with: [0.5, 0.5])
-    #expect(try !lit(70))
-    #expect(try lit(80))
+    #expect(try await !lit(70))
+    #expect(try await lit(80))
     stream.replace(with: [])
-    #expect(try !lit(80))
+    #expect(try await !lit(80))
     #expect(stream.generation == 3)
     #expect(engine.layoutPassCount == passes)
 }
@@ -212,13 +212,13 @@ func gpuRotorAnimatesWithZeroLayoutsAndReportsObservability() async throws {
     host.frameRatePolicy = .capped(30)
     await host.engine.waitUntilIdle()
 
-    let start = host.performanceSnapshot()
+    let start = await host.performanceSnapshot()
     let initialPasses = host.engine.layoutPassCount
     for i in 0..<20 {
-        let m = try host.metalView.renderer.measureSubmittedFrame(animationClock: Double(i) / 60.0)
+        let m = try await host.metalView.renderer.measureSubmittedFrame(animationClock: Double(i) / 60.0)
         #expect(m.animatedPrimitiveCount == 6)
     }
-    let end = host.performanceSnapshot()
+    let end = await host.performanceSnapshot()
     #expect(host.engine.layoutPassCount == initialPasses)
 
     let delta = SwiftalPerformanceDelta.between(start, end)

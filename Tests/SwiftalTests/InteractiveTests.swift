@@ -181,7 +181,7 @@ private struct Board: SwiftalView {
 // MARK: - Tests
 
 @Suite(.serialized, .enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
-struct InteractiveTests {
+@MainActor struct InteractiveTests {
     // P0: higher-z shapes and images occlude lower-z text; equal z keeps v0.6 (text on top) with one band.
     @Test func zBandsOccludeLowerTextAcrossPipelines() async throws {
         let size = Size2D(width: 120, height: 60)

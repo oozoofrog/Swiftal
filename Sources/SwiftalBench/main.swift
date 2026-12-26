@@ -245,7 +245,7 @@ private func grid(_ backend: Backend, count: Int, renderer: MetalBackgroundRende
         let (raster, total) = try await Task.detached {
             let t = CACurrentMediaTime()
             let bitmap = try Bitmap(1000, 1000)
-            try bitmap.draw(renderer.renderOffscreen(scene: scene))
+            try await bitmap.draw(renderer.renderOffscreen(scene: scene))
             let duration = elapsed(t)
             let total = elapsed(start)
             try bitmap.checkGrid(count)
@@ -258,7 +258,7 @@ private func grid(_ backend: Backend, count: Int, renderer: MetalBackgroundRende
             throw Failure("Missing warm layout")
         }
         let metal = try await Task.detached {
-            try renderer.benchmarkOffscreen(scene: warm, iterations: 60)
+            try await renderer.benchmarkOffscreen(scene: warm, iterations: 60)
         }.value
         return GridResult(main: main, total: total, raster: raster, passes: passes,
                           enqueue: enqueue, cold: scene.layoutDurationUs / 1000, warm: warm.layoutDurationUs / 1000, metal: metal)
@@ -293,7 +293,9 @@ private func grid(_ backend: Backend, count: Int, renderer: MetalBackgroundRende
 }
 
 private struct UpdateResult: Sendable {
-    let main, total: Double
+    /// Nil when the work changes between threads and nobody measured the part on main.
+    let main: Double?
+    let total: Double
     let passes: Int
 }
 
@@ -400,26 +402,28 @@ private struct NativeTraces: SwiftUI.View {
     }
 }
 
-// Measure full synchronous CGImage production, including ring pushes and per-frame allocations.
-private func frames(_ traces: Traces, render: () throws -> CGImage) throws -> UpdateResult {
-    // A synchronous loop stays on its caller's thread. Attribute the entire interval to that thread.
-    let onMain = Thread.isMainThread
+// Measure full CGImage production, including ring pushes and per-frame allocations.
+private func frames(_ traces: Traces, isolation: isolated (any Actor)? = #isolation,
+                    render: () async throws -> CGImage) async throws -> UpdateResult {
+    // The loop stays on the actor of its caller. Attribute the entire interval to it.
+    let onMain = isolation === MainActor.shared
     var completed = 0
     let bitmap = try Bitmap(1600, 960)
     let start = CACurrentMediaTime()
     for step in 120..<240 {
+        traces.push(step)
+        let image = try await render()
         try autoreleasepool {
-            traces.push(step)
-            try bitmap.draw(render())
+            try bitmap.draw(image)
             try bitmap.checkTraces(step)
-            completed += 1
         }
+        completed += 1
     }
     let total = elapsed(start)
     guard traces.streams.allSatisfy({ $0.generation == 240 }) else {
         throw Failure("Incomplete waveform sequence")
     }
-    return UpdateResult(main: onMain ? total : 0, total: total, passes: completed)
+    return UpdateResult(main: onMain ? total : nil, total: total, passes: completed)
 }
 
 @MainActor
@@ -433,8 +437,8 @@ private func waveform(_ backend: Backend, renderer: MetalBackgroundRenderer) asy
             let scene = await engine.buildScene()
             guard scene.primitives.count == 8 else { throw Failure("Missing sparkline slots") }
             let before = await engine.layoutPassCount
-            let result = try frames(traces) {
-                try renderer.renderOffscreen(scene: scene, streams: traces.streams)
+            let result = try await frames(traces) {
+                try await renderer.renderOffscreen(scene: scene, streams: traces.streams)
             }
             let passes = await engine.layoutPassCount - before
             return UpdateResult(main: result.main, total: result.total, passes: passes)
@@ -442,7 +446,7 @@ private func waveform(_ backend: Backend, renderer: MetalBackgroundRenderer) asy
     }
     let traces = Traces()
     if backend == .swiftUI {
-        return try frames(traces) { try snapshot(NativeTraces(traces: traces), scale: 2) }
+        return try await frames(traces) { try autoreleasepool { try snapshot(NativeTraces(traces: traces), scale: 2) } }
     } else {
         let surface = Surface(width: 800, height: 480, scale: 2)
         let layers = (0..<8).map { row in
@@ -456,11 +460,13 @@ private func waveform(_ backend: Backend, renderer: MetalBackgroundRenderer) asy
             surface.root.addSublayer(layer)
             return layer
         }
-        return try frames(traces) {
-            transaction {
-                for (row, layer) in layers.enumerated() { layer.path = traces.path(row) }
+        return try await frames(traces) {
+            try autoreleasepool {
+                transaction {
+                    for (row, layer) in layers.enumerated() { layer.path = traces.path(row) }
+                }
+                return try surface.image()
             }
-            return try surface.image()
         }
     }
 }
@@ -564,11 +570,11 @@ private func run() async throws {
             let (r, total) = summary(results[backend]!, by: \.total)
             let note: String
             switch backend {
-            case .swiftal: note = live ? "DSL layouts · worker-only Metal readbacks" : "BG layouts · coalesced to idle"
+            case .swiftal: note = live ? "DSL layouts · Metal readbacks on the render thread" : "BG layouts · coalesced to idle"
             case .swiftUI: note = live ? "Main Canvas renders" : "Host layouts · forced per mutation"
             case .appKit: note = live ? "Main shape renders" : "Color batches + flushes"
             }
-            print("| \(backend.rawValue) | \(ms(r.main)) | \(total) | \(live ? ms(r.total / 120) : "—") | \(r.passes) | \(note) |")
+            print("| \(backend.rawValue) | \(r.main.map(ms) ?? "—") | \(total) | \(live ? ms(r.total / 120) : "—") | \(r.passes) | \(note) |")
         }
     }
 
@@ -592,13 +598,13 @@ private func run() async throws {
     for i in 1...120 {
         angle.value = Float(i) * 0.05
         await rebuildEngine.buildScene()
-        let m = try rebuildRenderer.measureSubmittedFrame()
+        let m = try await rebuildRenderer.measureSubmittedFrame()
         rebuildEncode += m.cpuEncodeMS
         rebuildGPU += m.gpuMS
     }
     let rebuildWall = (CACurrentMediaTime() - rebuildStart) * 1000 / 120
     let rebuildPasses = rebuildEngine.layoutPassCount - rebuildPassesBefore
-    let rebuildRatio = rebuildRenderer.metrics.gpuOnlyRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "0%"
+    let rebuildRatio = await rebuildRenderer.metrics.gpuOnlyRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "0%"
     print("| Layout-driven Signal | \(rebuildPasses) | \(ms(rebuildEncode / 120)) | \(ms(rebuildGPU / 120)) | \(ms(rebuildWall)) | \(rebuildRatio) |")
 
     // Zero-layout GPU rotor (1 layout pass, 120 GPU-only frames)
@@ -609,9 +615,9 @@ private func run() async throws {
     }
     let gpuScene = await gpuEngine.buildScene()
     let gpuPassesBefore = gpuEngine.layoutPassCount
-    let gpuBench = try gpuRenderer.benchmarkOffscreen(scene: gpuScene, iterations: 120, reuseScene: true, animated: true)
+    let gpuBench = try await gpuRenderer.benchmarkOffscreen(scene: gpuScene, iterations: 120, reuseScene: true, animated: true)
     let gpuPasses = gpuEngine.layoutPassCount - gpuPassesBefore
-    let gpuRatio = gpuRenderer.metrics.gpuOnlyRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "0%"
+    let gpuRatio = await gpuRenderer.metrics.gpuOnlyRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "0%"
     print("| Zero-layout GPURotor | \(gpuPasses) | \(ms(gpuBench.averageCPUEncodeMS)) | \(ms(gpuBench.averageGPUMS)) | \(ms(gpuBench.averageFrameMS)) | \(gpuRatio) |")
     print(String(format: "Warm GPU rotor CPU encode + commit (µs): median %.2f, P95 %.2f, P99 %.2f",
                  gpuBench.medianCPUEncodeMS * 1000, gpuBench.p95CPUEncodeMS * 1000, gpuBench.p99CPUEncodeMS * 1000))

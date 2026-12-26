@@ -916,10 +916,10 @@ struct TopViewCutawayScene: SwiftalView {
     for f in 0..<300 {
         if f % 2 == 0 { model.tick(Float(48 + f / 2)) }
         let pose = TopView.pose(frame: f)
-        let image = try renderer.renderOffscreen(scene: scene, streams: model.streams, animationClock: Double(f) / 30,
+        let image = try await renderer.renderOffscreen(scene: scene, streams: model.streams, animationClock: Double(f) / 30,
                                                  cameras: ["topview": camera.withParallax(pose.parallax)],
                                                  spatialTransforms: pose.transforms)
-        gpu.append(renderer.metrics.gpuMS)
+        gpu.append(await renderer.metrics.gpuMS)
         let path = URL(fileURLWithPath: directory).appendingPathComponent(String(format: "frame_%04d.png", f)).path
         try savePNG(image, to: path)
     }

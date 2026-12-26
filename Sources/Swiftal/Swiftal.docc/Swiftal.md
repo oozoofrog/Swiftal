@@ -798,14 +798,14 @@ out.roundedRect(Rect2D(x: 20, width: 12, height: 96), fill: .cyan, cornerRadius:
 out.windowGlass(WindowGlass(.clear), in: bounds, cornerRadius: 16)
 let scene = RenderScene(viewport: bounds.size, scale: 2, clearColor: .clear,
                         primitives: out.primitives, textRuns: out.textRuns)
-let image = try renderer.renderOffscreen(scene: scene)
+let image = try await renderer.renderOffscreen(scene: scene)
 print(image.width, image.height)
 ```
 
 For a DSL root, `await SwiftalSnapshot.render(root:viewport:scale:)` returns an image,
 scene and metrics. For live manual drawing, create `SwiftalMetalView(frame:renderer:)`,
 rebuild the scene using the size and scale from `onViewportChange` and call
-`renderer.submit(scene:)`. Use `renderOffscreen` for synchronous readback outside the live frame loop.
+`renderer.submit(scene:)`. Use `renderOffscreen` for an image outside the live frame loop.
 
 ## Accessibility and lifetime
 
@@ -824,7 +824,8 @@ rebuild the scene using the size and scale from `onViewportChange` and call
 - Set `host.animationSuspended` when hidden and resume on return. After hiding,
   `await host.releaseResources(.transient)` frees frame buffers. Use
   `.allRecreatable` to also purge unused context resources. A later submission
-  can rebuild from the retained scene. Inspect `host.metalView.renderer.resourceSnapshot()` and `host.metalView.renderer.frameTimingSnapshot()`.
+  can rebuild from the retained scene. Inspect `host.metalView.renderer.resourceSnapshot()` and
+  `await host.frameTimingSnapshot()`.
 - A context shares its texture registry. Older revisions are ignored. Remove
   a key with `context.textures.remove(key)` only after the last consumer finishes.
   Removal affects all revisions of that name.

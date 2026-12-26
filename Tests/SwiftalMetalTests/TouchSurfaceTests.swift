@@ -7,7 +7,7 @@ import SwiftalMetal
 import Testing
 
 @Suite(.enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
-struct TouchSurfaceTests {
+@MainActor struct TouchSurfaceTests {
     @Test @MainActor func completedFramesReplaceTheTextureDuringTwoFingerCapture() async throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let context = try SwiftalMetalContext(device: device)
@@ -43,8 +43,8 @@ struct TouchSurfaceTests {
             return texture
         }
 
-        func center() throws -> UInt32 {
-            let image = try renderer.renderOffscreen(scene: scene)
+        func center() async throws -> UInt32 {
+            let image = try await renderer.renderOffscreen(scene: scene)
             let data = try #require(image.dataProvider?.data)
             let bytes = try #require(CFDataGetBytePtr(data))
             return withExtendedLifetime(data) {
@@ -54,14 +54,14 @@ struct TouchSurfaceTests {
 
         let red = try frame(MTLClearColorMake(1, 0, 0, 1))
         #expect(context.textures.register(red, for: key))
-        #expect(try center() == 0xffff0000)
+        #expect(try await center() == 0xffff0000)
         engine.handleTouches([.init(id: 1, phase: .began, location: .init(x: 10, y: 20), timestamp: 1),
                               .init(id: 2, phase: .began, location: .init(x: 60, y: 30), timestamp: 1)])
         #expect(contacts.value.map(\.id) == [1, 2])
         let blue = try frame(MTLClearColorMake(0, 0, 1, 1))
         #expect(context.textures.register(blue, for: TextureKey(key.name, revision: 1)))
         #expect(!context.textures.register(red, for: key))
-        #expect(try center() == 0xff0000ff)
+        #expect(try await center() == 0xff0000ff)
         engine.handleTouches([.init(id: 2, phase: .changed, location: .init(x: 65, y: 35), timestamp: 2)])
         #expect(contacts.value.map(\.id) == [2])
         #expect(contacts.value.first?.nodeSize == .init(width: 80, height: 60))

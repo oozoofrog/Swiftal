@@ -171,7 +171,7 @@ extension ParticleDemo {
             expected.region = flow.region
             guard flow == expected else { throw ExportError.wrongPreset }
             let time = flow.playback == .burst ? 0.72 : flow.timing.absorption * 0.47
-            let image = try renderer.renderOffscreen(scene: scene, animationClock: start + time)
+            let image = try await renderer.renderOffscreen(scene: scene, animationClock: start + time)
             try savePNG(image, to: directory + "/" + preset.rawValue + ".png")
         }
         guard try await tap("Dashboard").particleAttraction == nil else { throw ExportError.failedToClose }

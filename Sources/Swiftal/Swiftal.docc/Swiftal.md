@@ -824,7 +824,7 @@ rebuild the scene using the size and scale from `onViewportChange` and call
   manually registered streams with `renderer.unregisterStream(_:)` when finished.
 - Set `host.animationSuspended` when hidden and resume on return. After hiding,
   `await host.releaseResources(.transient)` frees frame buffers. Use
-  `.allRecreatable` to also purge unused context resources. A later submission
+  `.allRecreatable` to also free the text caches of the view. A later submission
   can rebuild from the retained scene. Inspect `host.metalView.renderer.resourceSnapshot()` and
   `await host.frameTimingSnapshot()`.
 - A context shares its texture registry. Older revisions are ignored. Remove

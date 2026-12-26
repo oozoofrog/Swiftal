@@ -73,8 +73,8 @@ public enum SwiftalSignpost {
     }
 }
 
-/// Renderer-local buffer capacities and shared context resources. Context queries
-/// sum the buffer capacities of all live renderers, counting shared pages once.
+/// Buffer capacities and glyph pages of one renderer. Context queries sum those of all live renderers
+/// and count the pages that the last commands of closed renderers still read.
 public struct MetalResourceSnapshot: Equatable, Sendable, Codable {
     public var atlasBytes = 0
     public var intermediateTextureBytes = 0

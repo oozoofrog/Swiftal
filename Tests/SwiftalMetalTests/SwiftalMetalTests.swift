@@ -29,6 +29,10 @@ private struct Pixels {
         return count
     }
 
+    func differences(from other: Pixels, _ xs: Range<Int>, _ ys: Range<Int>) -> Int {
+        ys.reduce(0) { sum, y in sum + xs.count { rgba($0, y) != other.rgba($0, y) } }
+    }
+
     func ink(_ xs: Range<Int>, _ ys: Range<Int>) -> Int {
         var count = 0
         for y in ys {
@@ -1087,6 +1091,14 @@ private struct Pixels {
     RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds))
 }
 
+extension RenderCore {
+    /// Replaces the page while commands that read the old one are in flight.
+    fileprivate func repack(_ runs: [TextRun], scale: Float) throws {
+        _ = try atlas.prepare(runs, scale: scale, device: context.device)
+        if let page = atlas.page { context.add(page, owner: owner) }
+    }
+}
+
 extension SwiftalMetalTests {
     private var motionScene: RenderScene {
         let box = Rect2D(width: 100, height: 60)
@@ -1141,38 +1153,269 @@ extension SwiftalMetalTests {
         #expect(try await a.measureSubmittedFrame().drawCallCount == 2)
     }
 
-    @Test func sharedAtlasSlotsAndRetirement() async throws {
+    @Test func eachViewOwnsItsGlyphPages() async throws {
+        let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
+        let first = try MetalBackgroundRenderer(context: context), second = try MetalBackgroundRenderer(context: context)
+        for renderer in [first, second] {
+            renderer.submit(scene: motionScene)
+            _ = try await renderer.measureSubmittedFrame()
+            #expect(await renderer.metrics.shapedLineMisses == 1)
+        }
+        #expect(context.resourceSnapshot().atlasPageCount == 2)
+        #expect(first.resourceSnapshot().atlasPageCount == 1)
+        #expect(first.resourceSnapshot().atlasBytes == 256 * 256)
+        await second.releaseResources(.allRecreatable)
+        #expect(second.resourceSnapshot().atlasPageCount == 0)
+        #expect(context.resourceSnapshot().atlasPageCount == 1)
+        #expect(first.resourceSnapshot().atlasPageCount == 1)
+    }
+
+    /// The number of frames between two repacks decides, so a view that draws something else for a second keeps its small page.
+    @Test func aViewWithTextsThatTakeTurnsGetsALargerPage() async throws {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
         let renderer = try MetalBackgroundRenderer(context: context)
-        let second = try MetalBackgroundRenderer(context: context)
-        let owner = renderer.core.owner
+        func draw(_ letters: String) async throws -> Int {
+            var scene = motionScene
+            scene.textRuns = [TextRun(text: letters, frame: Rect2D(width: 4000, height: 120), font: .init(size: 80))]
+            renderer.submit(scene: scene)
+            _ = try await renderer.measureSubmittedFrame()
+            return renderer.resourceSnapshot().atlasBytes
+        }
+        _ = try await draw("ABCDEFGHIJKLM")
+        for _ in 0..<60 { #expect(try await draw("NOPQRSTUVWXYZ") == 512 * 512) }
+        #expect(try await draw("ABCDEFGHIJKLM") == 512 * 512)
+        #expect(try await draw("NOPQRSTUVWXYZ") == 1024 * 1024)
+        #expect(try await draw("ABCDEFGHIJKLM") == 1024 * 1024)
+    }
+
+    /// Labels on screen are never shaped twice, however many other texts came and went.
+    @Test(arguments: [40, 700]) func textsOnScreenStayShaped(labels: Int) throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let atlas = GlyphAtlas()
+        let fixed = (0..<labels).map { TextRun(text: "Row \($0)", frame: Rect2D(width: 80, height: 14)) }
+        _ = try atlas.prepare(fixed, scale: 1, device: device)
+        for value in 0..<1000 {
+            _ = try atlas.prepare(fixed + [TextRun(text: "\(value) ms", frame: Rect2D(width: 80, height: 14))], scale: 1, device: device)
+        }
+        #expect(atlas.shapeMissCount == UInt64(labels) + 1000)
+    }
+
+    @Test func aGlyphThatFitsNoPageLeavesTheNextPageSmall() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let atlas = GlyphAtlas(), frame = Rect2D(width: 40000, height: 40000)
+        #expect(throws: MetalRenderError.self) {
+            try atlas.prepare([TextRun(text: "W", frame: frame, font: .init(size: 9000))], scale: 2, device: device)
+        }
+        _ = try atlas.prepare([TextRun(text: "W", frame: frame)], scale: 2, device: device)
+        #expect(atlas.page?.texture.width == 256)
+    }
+
+    /// Each reference draws one part alone, so its page never grows.
+    @Test func aGrownPageShowsTheSamePixels() async throws {
+        let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
+        func draw(_ runs: [TextRun], _ slots: [NumericTextSlot], _ streams: [GPUNumericStream]) async throws -> (Pixels, Int) {
+            let renderer = try MetalBackgroundRenderer(context: context)
+            let scene = RenderScene(viewport: Size2D(width: 700, height: 300), scale: 2, clearColor: .black,
+                                    textRuns: runs, numericTextSlots: slots)
+            let image = try await renderer.renderOffscreen(scene: scene, numericStreams: streams)
+            return (Pixels(image), renderer.resourceSnapshot().atlasBytes)
+        }
+        let rows = ["ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz"]
+        let runs = rows.enumerated().map { row, text in
+            TextRun(text: text, frame: Rect2D(x: 0, y: Float(row) * 50, width: 700, height: 50), font: .init(size: 30))
+        }
+        // The font of the second slot makes the page grow after the table of the first one is made.
+        let streams = ["12.5%", "678"].map { GPUNumericStream(initial: $0, maxSlots: 6) }
+        let slots = zip(streams, [Float(30), 60]).enumerated().map { index, slot in
+            NumericTextSlot(streamID: slot.0.id, frame: Rect2D(x: Float(index) * 350, y: 200, width: 350, height: 100),
+                            font: .init(size: slot.1), color: .white, maxSlots: 6)
+        }
+        let (all, bytes) = try await draw(runs, slots, streams)
+        #expect(bytes == 1024 * 1024)
+        for (row, run) in runs.enumerated() {
+            let (alone, bytes) = try await draw([run], [], [])
+            #expect(bytes == 256 * 256)
+            #expect(alone.lit(0..<1400, row * 100..<(row + 1) * 100) > 0)
+            #expect(alone.differences(from: all, 0..<1400, row * 100..<(row + 1) * 100) == 0)
+        }
+        for (index, slot) in slots.enumerated() {
+            let (alone, _) = try await draw([], [slot], [streams[index]])
+            #expect(alone.lit(index * 700..<(index + 1) * 700, 400..<600) > 0)
+            #expect(alone.differences(from: all, index * 700..<(index + 1) * 700, 400..<600) == 0)
+        }
+    }
+
+    /// A page of 256 holds only a few of these glyphs. The next ones go beside them.
+    @Test func aGrownPageUsesTheSpaceBesideItsOldPart() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let atlas = GlyphAtlas()
+        let texts = "ABCDEFGHKLNOPQRSTUVX".map { TextRun(text: String($0), frame: Rect2D(width: 200, height: 100), font: .init(size: 66)) }
+        func pixels(_ quads: some Sequence<GlyphQuad>, side: Int = 512) throws -> [[UInt8]] {
+            let texture = try #require(atlas.page?.texture)
+            try #require(texture.width == side)
+            return quads.map { quad in
+                let place = quad.uv * Float(side), width = Int(place.z), height = Int(place.w)
+                var bytes = [UInt8](repeating: 0, count: width * height)
+                texture.getBytes(&bytes, bytesPerRow: width, from: MTLRegionMake2D(Int(place.x), Int(place.y), width, height), mipmapLevel: 0)
+                return bytes
+            }
+        }
+        let small = try pixels(atlas.prepare(Array(texts.prefix(3)), scale: 2, device: device).quads, side: 256)
+        #expect(small.allSatisfy { $0.contains { $0 > 0 } })
+        // The last glyphs are beside the old part. The next batch copies the page while the shelf is still higher than the old part.
+        let first = try pixels(atlas.prepare(Array(texts.prefix(8)), scale: 2, device: device).quads)
+        #expect(Array(first.prefix(3)) == small)
+        #expect(first.allSatisfy { $0.contains { $0 > 0 } })
+        let quads = try atlas.prepare(texts, scale: 2, device: device).quads
+        #expect(try pixels(quads.prefix(8)) == first)
+        #expect(quads.count == texts.count)
+        #expect(quads.contains { $0.uv.x >= 0.5 && $0.uv.y < 0.1 })
+        for (i, a) in quads.enumerated() {
+            for b in quads[(i + 1)...] {
+                #expect(a.uv.x + a.uv.z <= b.uv.x || b.uv.x + b.uv.z <= a.uv.x || a.uv.y + a.uv.w <= b.uv.y || b.uv.y + b.uv.w <= a.uv.y)
+            }
+        }
+    }
+
+    @Test func newGlyphsOfOneFontShareADrawCall() throws {
+        let atlas = GlyphAtlas(), text = TextRun(text: "abcdefghijklmnopqrstuvwxyz", frame: Rect2D(width: 400, height: 20))
+        _ = try atlas.prepare([text], scale: 2, device: #require(MTLCreateSystemDefaultDevice()))
+        #expect(atlas.glyphRasterMissCount == 26 && atlas.glyphDrawCallCount == 1)
+    }
+
+    /// Each glyph of a batch has the same pixels as a glyph that is drawn alone.
+    @Test(arguments: [Float(1), 2, 3]) func glyphsDrawnTogetherLookAsIfDrawnAlone(scale: Float) throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        // The emoji makes the page a color page, and the large letters make parts of their own.
+        func run(_ text: String, size: Float) -> TextRun {
+            TextRun(text: text, frame: Rect2D(width: 400, height: 200), font: .init(size: size), alignment: .center)
+        }
+        let letters = "ABWjQfÅ가힣뷁あ漢g@_|".map(String.init)
+        let runs = (0..<12).map { run(String(UnicodeScalar(0x1F600 + $0)!), size: 13) }
+            + letters.map { run($0, size: 13) } + letters.map { run($0, size: 80) }
+        let atlas = GlyphAtlas(), fonts = TextCaches()
+        let quads = try atlas.prepare(runs, scale: scale, device: device).quads
+        try #require(quads.count == runs.count)
+        let texture = try #require(atlas.page?.texture)
+        #expect(texture.pixelFormat == .rgba8Unorm)
+        for (run, quad) in zip(runs, quads) {
+            // The quad is in points, so a third of a pixel can leave a rounding error.
+            let place = (quad.uv * Float(texture.width)).rounded(.toNearestOrEven), width = Int(place.z), height = Int(place.w)
+            var drawn = [UInt8](repeating: 0, count: width * height * 4)
+            texture.getBytes(&drawn, bytesPerRow: width * 4, from: MTLRegionMake2D(Int(place.x), Int(place.y), width, height), mipmapLevel: 0)
+
+            let units = Array(run.text.utf16)
+            let font = CTFontCreateForString(fonts.resolveFont(run.font).font, run.text as CFString, CFRange(location: 0, length: units.count))
+            var glyphs = [CGGlyph](repeating: 0, count: units.count), origin = CGPoint.zero
+            #expect(CTFontGetGlyphsForCharacters(font, units, &glyphs, units.count))
+            let box = CTFontGetBoundingRectsForGlyphs(font, .horizontal, glyphs, nil, 1), pixel = CGFloat(scale)
+            let context = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.setAllowsFontSmoothing(false)
+            context.setFillColor(gray: 1, alpha: 1)
+            context.translateBy(x: 1 - floor(box.minX * pixel), y: 1 - floor(box.minY * pixel))
+            context.scaleBy(x: pixel, y: pixel)
+            CTFontDrawGlyphs(font, glyphs, &origin, 1, context)
+            let alone = Array(UnsafeRawBufferPointer(start: try #require(context.data), count: drawn.count))
+            #expect(drawn == alone && alone.contains { $0 > 0 }, "\(run.text) \(run.font.size)")
+        }
+    }
+
+    @Test func twoSetsOfLinesStayAndALargeDocumentDoesNot() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let atlas = GlyphAtlas()
+        func rows(_ range: Range<Int>) -> [TextRun] { range.map { TextRun(text: "Row \($0)", frame: Rect2D(width: 80, height: 14)) } }
+        for _ in 0..<4 {
+            _ = try atlas.prepare(rows(0..<256), scale: 1, device: device)
+            _ = try atlas.prepare(rows(256..<512), scale: 1, device: device)
+        }
+        #expect(atlas.shapeMissCount == 512)
+        _ = try atlas.prepare(rows(1000..<4000), scale: 1, device: device)
+        _ = try atlas.prepare(rows(0..<1), scale: 1, device: device)
+        #expect(atlas.keptLines <= 1024)
+    }
+
+    @Test func slotsShareTheAtlasOfTheirView() throws {
+        let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
+        let atlas = GlyphAtlas(), owner = ObjectIdentifier(atlas)
         let slots = (0..<3).map { _ in FrameBuffers() }
         var scene = motionScene
         for slot in slots {
-            _ = try slot.prepare(scene, serial: 1, context: context, owner: owner)
+            _ = try slot.prepare(scene, serial: 1, context: context, owner: owner, atlas: atlas)
         }
-        second.submit(scene: scene)
-        _ = try await second.measureSubmittedFrame()
-        #expect(slots.allSatisfy { $0.page === slots[0].page })
-        #expect(slots.reduce(0) { $0 + $1.shapeMissCount } == 1)
-        #expect(await second.metrics.shapedLineMisses == 0)
+        #expect(slots.allSatisfy { $0.page != nil && $0.page === slots[0].page })
+        #expect(atlas.shapeMissCount == 1)
         #expect(context.resourceSnapshot().atlasPageCount == 1)
-        #expect(context.resourceSnapshot().atlasBytes == 512 * 512)
+        #expect(context.resourceSnapshot().atlasBytes == 256 * 256)
+
+        // A command that still reads the old page keeps it in the count.
+        var lease = slots[0].page?.lease
         weak let old = slots[0].page
-        // Simulate a command retaining the old generation across repacking.
-        try withExtendedLifetime(try #require(old)) {
-            scene.textRuns[0].font = .init(size: 480)
-            _ = try slots[0].prepare(scene, serial: 2, context: context, owner: owner)
-            #expect(slots[0].page !== old)
-            #expect(context.resourceSnapshot().atlasPageCount == 2)
-        }
-        #expect(old == nil)
+        scene.textRuns[0].font = .init(size: 480)
+        _ = try slots[0].prepare(scene, serial: 2, context: context, owner: owner, atlas: atlas)
+        #expect(old == nil && slots[1].page == nil && slots[0].page != nil)
+        #expect(context.resourceSnapshot().atlasPageCount == 2)
+        #expect(lease?.bytes == 256 * 256)
+        lease = nil
         #expect(context.resourceSnapshot().atlasPageCount == 1)
         scene.scale = 1
-        _ = try slots[0].prepare(scene, serial: 3, context: context, owner: owner)
-        #expect(context.resourceSnapshot().atlasPageCount == 2)
-        context.clearScale(second.core.owner)
+        _ = try slots[0].prepare(scene, serial: 3, context: context, owner: owner, atlas: atlas)
         #expect(context.resourceSnapshot().atlasPageCount == 1)
+        scene.textRuns = []
+        _ = try slots[0].prepare(scene, serial: 4, context: context, owner: owner, atlas: atlas)
+        #expect(context.resourceSnapshot().atlasPageCount == 0)
+    }
+
+    /// Two sets of texts that do not fit on one 512 page take turns.
+    @Test(arguments: [(59, 1024), (60, 512), (61, 512)])
+    func atlasGrowsOnlyWhenItFillsUpWithin60Frames(frames: UInt64, side: Int) throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let atlas = GlyphAtlas()
+        func texts(_ letters: String) -> [TextRun] {
+            [TextRun(text: letters, frame: Rect2D(width: 4000, height: 120), font: .init(size: 80))]
+        }
+        let first = texts("ABCDEFGHIJKLM"), second = texts("NOPQRSTUVWXYZ")
+        func prepare(_ runs: [TextRun], frame: UInt64) throws -> Int {
+            atlas.frame = frame
+            _ = try atlas.prepare(runs, scale: 2, device: device)
+            return try #require(atlas.page).texture.width
+        }
+        #expect(try prepare(first, frame: 100) == 512)
+        #expect(try prepare(second, frame: 101) == 512)
+        #expect(try prepare(first, frame: 101 + frames) == side)
+        let misses = atlas.glyphRasterMissCount
+        _ = try prepare(second, frame: 102 + frames)
+        _ = try prepare(first, frame: 103 + frames)
+        // The larger page kept the glyphs of the smaller one, and it holds both sets.
+        if side == 1024 { #expect(atlas.glyphRasterMissCount == misses) }
+        // A page for another scale starts small again.
+        _ = try atlas.prepare(motionScene.textRuns, scale: 1, device: device)
+        #expect(atlas.page?.texture.width == 256)
+    }
+
+    @Test func digitsFollowThePageOfAnotherSlot() throws {
+        let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
+        let atlas = GlyphAtlas(), owner = ObjectIdentifier(atlas)
+        let slots = (0..<2).map { _ in FrameBuffers() }
+        let stream = GPUNumericStream(initial: "42%", maxSlots: 4)
+        let box = Rect2D(width: 200, height: 40)
+        var scene = RenderScene(viewport: box.size, scale: 2, textRuns: [.init(text: "CPU", frame: box)], numericTextSlots: [
+            .init(streamID: stream.id, frame: box, font: .readout, color: .white, maxSlots: 4)
+        ])
+        func update(_ slot: FrameBuffers) throws -> Int {
+            try slot.numeric.update(slot.numericSlots, tables: slot.numericTables, streams: [stream.id: stream], device: context.device)
+            return slot.numeric.uploadBytes
+        }
+        _ = try slots[0].prepare(scene, serial: 1, context: context, owner: owner, atlas: atlas)
+        #expect(try update(slots[0]) > 0)
+        #expect(try update(slots[0]) == 0)
+        scene.textRuns[0].font = .init(size: 480)
+        _ = try slots[1].prepare(scene, serial: 2, context: context, owner: owner, atlas: atlas)
+        #expect(try update(slots[1]) > 0)
+        // The slots of the scene did not change, but the digits moved.
+        _ = try slots[0].prepare(scene, serial: 2, context: context, owner: owner, atlas: atlas, sharing: slots[1])
+        #expect(slots[0].page === slots[1].page && slots[0].numericTables[0] === slots[1].numericTables[0])
+        #expect(try update(slots[0]) > 0)
     }
 
     @MainActor @Test func threeOutstandingCommandsRetireTheirAtlas() async throws {
@@ -1205,10 +1448,10 @@ extension SwiftalMetalTests {
             }
             #expect(await renderer.metrics.frameCounter == 0)
             #expect(context.resourceSnapshot().atlasPageCount == 1)
-            #expect(context.resourceSnapshot().atlasBytes == 262144)
+            #expect(context.resourceSnapshot().atlasBytes == 256 * 256)
             var runs = scene.textRuns
             runs[0].font = .init(size: 480)
-            _ = try context.prepare(runs, scale: scene.scale, owner: renderer.core.owner)
+            try await renderer.core.repack(runs, scale: scene.scale)
             #expect(context.resourceSnapshot().atlasPageCount == 2)
         }
         await renderer.releaseResources(.allRecreatable)
@@ -1470,16 +1713,16 @@ extension SwiftalMetalTests {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
         let renderer = try MetalBackgroundRenderer(context: context)
         let owner = renderer.core.owner
-        let first = FrameBuffers(), next = FrameBuffers()
+        let atlas = GlyphAtlas(), first = FrameBuffers(), next = FrameBuffers()
         var scene = motionScene
         scene.scrollViewport = Rect2D(origin: .zero, size: scene.viewport)
         scene.scrollContentHeight = scene.viewport.height * 3
-        _ = try first.prepare(scene, serial: 1, context: context, owner: owner)
-        let shared = try next.prepare(scene, serial: 1, context: context, owner: owner, sharing: first)
+        _ = try first.prepare(scene, serial: 1, context: context, owner: owner, atlas: atlas)
+        let shared = try next.prepare(scene, serial: 1, context: context, owner: owner, atlas: atlas, sharing: first)
         #expect(!shared.rebuilt)
         #expect(first.glyphs === next.glyphs && first.shapes === next.shapes)
         scene.textRuns[0].text = "Replaced"
-        _ = try first.prepare(scene, serial: 2, context: context, owner: owner)
+        _ = try first.prepare(scene, serial: 2, context: context, owner: owner, atlas: atlas)
         #expect(first.glyphs !== next.glyphs && first.shapes !== next.shapes)
         #expect(next.serial == 1)
     }
@@ -1723,4 +1966,9 @@ extension SwiftalMetalTests {
     #expect(atlas.page !== color)
     #expect(extended.quads[5].uv == mixed.quads[5].uv)
     #expect(extended.runEnds == [5, 6, 7])
+
+    // Plain text on a new page needs one channel only.
+    atlas.release()
+    _ = try atlas.prepare([label], scale: 2, device: device)
+    #expect(atlas.page?.texture.pixelFormat == .r8Unorm)
 }

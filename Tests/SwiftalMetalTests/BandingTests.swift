@@ -9,7 +9,7 @@ import Testing
     private func bands(_ scene: RenderScene) throws -> [DrawBand] {
         let renderer = try MetalBackgroundRenderer()
         let frame = FrameBuffers()
-        try frame.prepare(scene, serial: nil, context: renderer.context, owner: renderer.core.owner)
+        try frame.prepare(scene, serial: nil, context: renderer.context, owner: renderer.core.owner, atlas: GlyphAtlas())
         return frame.bands
     }
 

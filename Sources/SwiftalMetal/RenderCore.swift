@@ -43,6 +43,7 @@ actor RenderCore {
     private var lastPresentedClock = 0.0
 
     private var input = RenderInput()
+    private(set) var atlas = GlyphAtlas()
     /// Rings when something changes on another thread: a stream while this view rests, a texture, a preview.
     nonisolated let bell = ViewBell.take()
     private var isClosed = false
@@ -106,7 +107,7 @@ actor RenderCore {
         followStreams()
         isClosed = true
         bell.ring()
-        context.clearScale(owner)
+        atlas = GlyphAtlas()
         context.update(owner, resources: nil)
     }
 
@@ -343,8 +344,7 @@ actor RenderCore {
             reap()
         }
         frames = frames.map { _ in FrameBuffers() }
-        context.clearScale(owner)
-        if policy == .allRecreatable { context.purgeUnusedResources() }
+        if policy == .allRecreatable { atlas = GlyphAtlas() } else { atlas.release() }
         publishResources()
     }
 
@@ -638,8 +638,9 @@ actor RenderCore {
         let movable = scene.scrollOverflow > 0 || !scene.scrollRegions.isEmpty || !scene.transformRegions.isEmpty
             || scene.has3D
         let peer = needsSlot && movable ? frames.first { $0.serial == serial } : nil
+        atlas.frame = sequence
         let (rebuilt, page) = try frame.prepare(scene, serial: serial, context: context,
-                                                owner: owner, sharing: peer)
+                                                owner: owner, atlas: atlas, sharing: peer)
         var presentation = presentation
         if let transition = presentation.transition, transition.kind != .powerOff,
            animationClock >= transition.timeline.end {
@@ -1140,16 +1141,16 @@ actor RenderCore {
             || frame.layers.storage != nil {
             publishResources()
         }
-        stats.textBatchReuses = frames.reduce(0) { $0 &+ $1.batchReuseCount }
-        stats.shapedLineHits = frames.reduce(0) { $0 &+ $1.shapedHitCount }
-        stats.shapedLineMisses = frames.reduce(0) { $0 &+ $1.shapeMissCount }
-        stats.glyphRasterMisses = frames.reduce(0) { $0 &+ $1.glyphRasterMissCount }
+        stats.textBatchReuses = atlas.batchReuseCount
+        stats.shapedLineHits = atlas.shapedHitCount
+        stats.shapedLineMisses = atlas.shapeMissCount
+        stats.glyphRasterMisses = atlas.glyphRasterMissCount
         let gpuSignpost = SwiftalSignpost.begin("GPU")
         // Nobody waits for `done` during live rendering, so the end of a frame does not wake the thread of the view.
         let (done, end) = AsyncStream<Never>.makeStream()
-        command.addCompletedHandler { [context, page] command in
-            // The shared atlas can drop this page meanwhile.
-            withExtendedLifetime(page) {}
+        command.addCompletedHandler { [context, lease = page?.lease] command in
+            // The atlas can drop this page meanwhile.
+            withExtendedLifetime(lease) {}
             if command.status == .completed {
                 context.record(gpuUS: (command.gpuEndTime - command.gpuStartTime) * 1e6)
             } else {

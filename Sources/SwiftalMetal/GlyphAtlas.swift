@@ -23,7 +23,7 @@ struct NumericFontKey: Hashable, Sendable {
 }
 
 /// Immutable O(1) lookup table for pre-warmed numeric slot glyphs on a published `GlyphPage`.
-final class PrewarmedFontTable: @unchecked Sendable {
+final class PrewarmedFontTable {
     let scale: Float
     let cellAdvance: Float
     let baselineFromMidY: Float
@@ -38,18 +38,25 @@ final class PrewarmedFontTable: @unchecked Sendable {
 }
 
 /// Never mutated after publication. Flight slots keep only weak references.
-/// Each submitted command holds its page through GPU completion.
-final class GlyphPage: @unchecked Sendable {
+final class GlyphPage {
+    /// Lives as long as the page or a submitted command that reads its texture.
+    final class Lease: Sendable {
+        let bytes: Int
+        init(bytes: Int) { self.bytes = bytes }
+    }
+
     let texture: MTLTexture
     let scale: Float
+    let lease: Lease
 
     init(_ texture: MTLTexture, scale: Float) {
         self.texture = texture
         self.scale = scale
+        lease = Lease(bytes: texture.width * texture.height * (texture.pixelFormat == .rgba8Unorm ? 4 : 1))
     }
 }
 
-/// All packing and shaping is serialized by the owning context.
+/// The glyph page and the shaped lines of one view. Only the `RenderCore` of the view uses it.
 final class GlyphAtlas {
     private struct Key: Hashable {
         let font: CTFont
@@ -58,7 +65,7 @@ final class GlyphAtlas {
     private struct Entry {
         let offset, uv: SIMD4<Float>
     }
-    fileprivate struct ShapedKey: Hashable {
+    private struct ShapedKey: Hashable {
         let text: String
         let font: FontSpec
         let width: Float
@@ -66,37 +73,49 @@ final class GlyphAtlas {
         let mode: TextTruncationMode
         let spans: [Markdown.Span]
     }
-    fileprivate struct ShapedGlyph {
+    private struct ShapedGlyph {
         let font: CTFont
         let glyph: CGGlyph
         let intrinsicColor: Bool
         let x: CGFloat
         let y: CGFloat
     }
-    fileprivate struct ShapedLine {
+    private struct ShapedLine {
         let width: CGFloat
         let baseline: CGFloat
         let glyphs: [ShapedGlyph]
     }
     private enum Packing: Error { case full, needsColor }
     private var usesRGBA = false
-    private var stride: Int { side * (usesRGBA ? 4 : 1) }
 
-    private static let maxShapedEntries = 512
+    private static let minLines = 256
+    private static let firstSide = 256
 
     private(set) var texture: MTLTexture?
     private var entries = [Key: Entry]()
-    final class Lines {
-        fileprivate var cache = [ShapedKey: [ShapedLine]]()
-        fileprivate let text = TextCaches()
-    }
-    private let lines: Lines
+    /// A full table becomes `olderLines`, and a line that is used again comes back.
+    private var lines = [ShapedKey: [ShapedLine]](), olderLines = [ShapedKey: [ShapedLine]]()
+    private var maxLines = minLines
+    private let fonts = TextCaches()
     private(set) var page: GlyphPage?
-    private var side = 512
+    private var side = firstSide
+    /// The number of the frame that comes next, set by the owner.
+    var frame: UInt64 = 0
+    /// The frame that last cleared a full page.
+    private var lastOverflow: UInt64?
 
-    init(lines: Lines = Lines()) { self.lines = lines }
-
+    /// A glyph with a place on the page that `drawWaiting` still has to draw.
+    private struct Cell {
+        let key: Key
+        let left, bottom: CGFloat
+        let x, y, w, h: Int
+    }
+    private var waiting = [Cell]()
     private var x = 0, y = 0, shelf = 0
+    /// The part that a smaller page filled before it grew. Shelves beside it start at `oldSide`.
+    private var oldSide = 0, oldHeight = 0
+    /// The rows of the texture that have pixels. The glyphs in `waiting` can have places below them.
+    private var drawnHeight = 0
     private var scale: CGFloat = 0
     private var quads = [GlyphQuad]()
     private var runEnds = [Int]()
@@ -104,15 +123,17 @@ final class GlyphAtlas {
     private var prewarmed = [NumericFontKey: PrewarmedFontTable]()
     private var lastNumericKeys = [NumericFontKey]()
     private var lastNumericTables = [PrewarmedFontTable]()
-    private(set) var batchReuseCount: UInt64 = 0
+    var batchReuseCount: UInt64 = 0
     private(set) var shapedHitCount: UInt64 = 0
     private(set) var shapeMissCount: UInt64 = 0
     private(set) var glyphRasterMissCount: UInt64 = 0
+    private(set) var glyphDrawCallCount: UInt64 = 0
 
     private func clear() {
         page = nil
         texture = nil
         entries.removeAll(keepingCapacity: true)
+        waiting.removeAll(keepingCapacity: true)
         prewarmed.removeAll(keepingCapacity: true)
         lastRuns.removeAll(keepingCapacity: true)
         lastNumericKeys.removeAll(keepingCapacity: true)
@@ -120,23 +141,58 @@ final class GlyphAtlas {
         x = 0
         y = 0
         shelf = 0
+        oldSide = 0
+        oldHeight = 0
+        drawnHeight = 0
     }
 
-    /// Clone only on the first new visible glyph in a batch. Reads of the
-    /// published shared texture can overlap GPU reads, never GPU writes.
+    /// Frees everything but the shaped lines and the fonts.
+    func release() {
+        clear()
+        entries = [:]
+        waiting = []
+        prewarmed = [:]
+        lastRuns = []
+        quads = []
+        runEnds = []
+        side = Self.firstSide
+        usesRGBA = false
+        lastOverflow = nil
+    }
+
+    /// Doubles the page and keeps the places of its glyphs, so nothing is drawn twice.
+    private func grow() throws {
+        guard side < 8192 else { throw MetalRenderError.allocation }
+        side *= 2
+        guard !entries.isEmpty else { return }
+        // The largest page starts empty, because its shelves then leave the least space unused.
+        if side == 8192 { return clear() }
+        (oldSide, oldHeight) = (side / 2, max(oldHeight, y + shelf))
+        (x, y, shelf) = (oldSide, 0, 0)
+        entries = entries.mapValues { Entry(offset: $0.offset, uv: $0.uv / 2) }
+        prewarmed.removeAll(keepingCapacity: true)
+    }
+
+    /// The texture for new glyphs. The GPU can still read a published one, so the first new glyph after that and a new
+    /// size get a new texture with a copy of the drawn part.
     private func writableTexture(device: MTLDevice) throws -> MTLTexture {
-        if let texture, page == nil { return texture }
+        if let texture, page == nil, texture.width == side { return texture }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: usesRGBA ? .rgba8Unorm : .r8Unorm,
             width: side, height: side, mipmapped: false)
         desc.storageMode = .shared
         desc.usage = .shaderRead
         guard let next = device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
-        if let page {
-            let region = MTLRegionMake2D(0, 0, side, side)
-            try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: stride * side) { bytes in
+        if let texture {
+            // Small parts: each view copies on its own thread, and the heap keeps large blocks for a while.
+            let width = texture.width, stride = width * (usesRGBA ? 4 : 1)
+            let rows = max(8, 32768 / stride)
+            try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: stride * rows) { bytes in
                 guard let base = bytes.baseAddress else { throw MetalRenderError.allocation }
-                page.texture.getBytes(base, bytesPerRow: stride, from: region, mipmapLevel: 0)
-                next.replace(region: region, mipmapLevel: 0, withBytes: base, bytesPerRow: stride)
+                for top in Swift.stride(from: 0, to: drawnHeight, by: rows) {
+                    let region = MTLRegionMake2D(0, top, width, min(rows, drawnHeight - top))
+                    texture.getBytes(base, bytesPerRow: stride, from: region, mipmapLevel: 0)
+                    next.replace(region: region, mipmapLevel: 0, withBytes: base, bytesPerRow: stride)
+                }
             }
         }
         page = nil
@@ -158,10 +214,11 @@ final class GlyphAtlas {
         lastNumericKeys.removeAll(keepingCapacity: true)
         lastNumericTables.removeAll(keepingCapacity: true)
         if self.scale != CGFloat(scale) {
-            clear()
+            release()
             self.scale = CGFloat(scale)
         }
-        var retryEmpty = !entries.isEmpty
+        maxLines = max(Self.minLines, runs.count)
+        var hasOldGlyphs = !entries.isEmpty
         while true {
             quads.removeAll(keepingCapacity: true)
             runEnds.removeAll(keepingCapacity: true)
@@ -169,39 +226,50 @@ final class GlyphAtlas {
             tables.reserveCapacity(numericKeys.count)
             do {
                 for run in runs {
-                    try append(run, device: device)
+                    try append(run)
                     runEnds.append(quads.count)
                 }
                 for key in numericKeys {
-                    tables.append(try prewarm(key, scale: scale, device: device))
+                    tables.append(try prewarm(key, scale: scale))
                 }
+                try drawWaiting(device: device)
                 if page == nil { page = GlyphPage(try writableTexture(device: device), scale: scale) }
                 lastRuns = runs
                 lastNumericKeys = numericKeys
                 lastNumericTables = tables
+                // Do not keep the lines of a much larger document.
+                if keptLines > 4 * maxLines { (lines, olderLines) = ([:], [:]) }
                 return (quads, runEnds, tables, true)
             } catch Packing.needsColor {
                 // Repack once on the first color glyph. Plain-text pages stay single-channel.
                 clear()
                 usesRGBA = true
-                retryEmpty = false
+                hasOldGlyphs = false
             } catch Packing.full {
                 // Rebuild the entire batch so no previously emitted UVs become stale.
-                clear()
-                if !retryEmpty {
-                    guard side < 8192 else { throw MetalRenderError.allocation }
-                    side *= 2
-                    texture = nil
+                // A page that fills up again within 60 frames is too small for the texts that take turns in this view.
+                let isCrowded = side < 1024 && lastOverflow.map { frame &- $0 < 60 } == true
+                if side < 512 || !hasOldGlyphs || isCrowded {
+                    do { try grow() } catch {
+                        release()
+                        throw error
+                    }
+                } else {
+                    clear()
+                    lastOverflow = frame
+                    hasOldGlyphs = false
                 }
-                retryEmpty = false
+            } catch {
+                release()
+                throw error
             }
         }
     }
 
-    private func prewarm(_ key: NumericFontKey, scale: Float, device: MTLDevice) throws -> PrewarmedFontTable {
+    private func prewarm(_ key: NumericFontKey, scale: Float) throws -> PrewarmedFontTable {
         if let hit = prewarmed[key] { return hit }
-        let baseFont = lines.text.resolveFont(key.font).font
-        let metrics = lines.text.fixedCellMetrics(for: key.font)
+        let baseFont = fonts.resolveFont(key.font).font
+        let metrics = fonts.fixedCellMetrics(for: key.font)
         var table = [UInt16: PrewarmedGlyph]()
         var seen = Set<UInt16>()
         for codeUnit in key.charset.utf16 {
@@ -223,7 +291,7 @@ final class GlyphAtlas {
             if intrinsic && !usesRGBA { throw Packing.needsColor }
             var advance = CGSize.zero
             CTFontGetAdvancesForGlyphs(actualFont, .horizontal, &glyph, &advance, 1)
-            let entry = try rasterize(Key(font: actualFont, glyph: glyph), device: device)
+            let entry = try place(Key(font: actualFont, glyph: glyph))
             table[codeUnit] = PrewarmedGlyph(
                 offset: entry.offset,
                 uv: entry.uv,
@@ -237,56 +305,79 @@ final class GlyphAtlas {
             baselineFromMidY: metrics.baselineFromMidY,
             glyphs: table
         )
-        prewarmed[key] = result
+        // A font that is registered later must replace the fallback.
+        if fonts.resolveFont(key.font).cacheable {
+            if prewarmed.count >= 64 { prewarmed.removeAll(keepingCapacity: true) }
+            prewarmed[key] = result
+        }
         return result
     }
 
     private func shapedLines(for run: TextRun) -> [ShapedLine] {
         let key = ShapedKey(text: run.text, font: run.font, width: run.frame.width,
                             limit: run.lineLimit, mode: run.truncationMode, spans: run.spans)
-        if let hit = lines.cache[key] {
+        if let hit = lines[key] {
             shapedHitCount &+= 1
             return hit
         }
+        if let hit = olderLines[key] {
+            shapedHitCount &+= 1
+            keep(hit, for: key, limit: 2 * maxLines)
+            return hit
+        }
         shapeMissCount &+= 1
-        let layout = lines.text.layout(run.text, font: run.font, width: run.frame.width,
-                                       limit: run.lineLimit, mode: run.truncationMode, spans: run.spans)
+        let layout = fonts.layout(run.text, font: run.font, width: run.frame.width,
+                                  limit: run.lineLimit, mode: run.truncationMode, spans: run.spans)
         let result = layout.rows.map { row in
             let line = row.line
             var shapedGlyphs = [ShapedGlyph]()
-            for shaped in CTLineGetGlyphRuns(line) as! [CTRun] {
-                let attributes = CTRunGetAttributes(shaped) as NSDictionary
-                let actual = attributes[kCTFontAttributeName] as! CTFont
-                let intrinsic = CTFontGetSymbolicTraits(actual).contains(.traitColorGlyphs)
+            // Plain CF calls: the bridges to Swift arrays and dictionaries cost more than the rest of this loop.
+            let runs = CTLineGetGlyphRuns(line)
+            for index in 0..<CFArrayGetCount(runs) {
+                let shaped = Unmanaged<CTRun>.fromOpaque(CFArrayGetValueAtIndex(runs, index)!).takeUnretainedValue()
                 let count = CTRunGetGlyphCount(shaped)
                 guard count > 0 else { continue }
-                var glyphs = [CGGlyph](repeating: 0, count: count)
-                var positions = [CGPoint](repeating: .zero, count: count)
-                CTRunGetGlyphs(shaped, CFRange(), &glyphs)
-                CTRunGetPositions(shaped, CFRange(), &positions)
+                let key = Unmanaged.passUnretained(kCTFontAttributeName).toOpaque()
+                let actual = Unmanaged<CTFont>.fromOpaque(CFDictionaryGetValue(CTRunGetAttributes(shaped), key)!)
+                    .takeUnretainedValue()
+                let intrinsic = CTFontGetSymbolicTraits(actual).contains(.traitColorGlyphs)
                 shapedGlyphs.reserveCapacity(shapedGlyphs.count + count)
-                for i in glyphs.indices {
-                    shapedGlyphs.append(ShapedGlyph(font: actual, glyph: glyphs[i], intrinsicColor: intrinsic,
-                                                     x: positions[i].x, y: positions[i].y))
+                withUnsafeTemporaryAllocation(of: CGGlyph.self, capacity: count) { glyphs in
+                    withUnsafeTemporaryAllocation(of: CGPoint.self, capacity: count) { positions in
+                        CTRunGetGlyphs(shaped, CFRange(), glyphs.baseAddress!)
+                        CTRunGetPositions(shaped, CFRange(), positions.baseAddress!)
+                        for i in 0..<count {
+                            shapedGlyphs.append(ShapedGlyph(font: actual, glyph: glyphs[i], intrinsicColor: intrinsic,
+                                                            x: positions[i].x, y: positions[i].y))
+                        }
+                    }
                 }
             }
             return ShapedLine(width: row.width, baseline: row.baseline - CGFloat(layout.size.height) / 2,
                               glyphs: shapedGlyphs)
         }
-        if layout.cacheable {
-            if lines.cache.count >= Self.maxShapedEntries { lines.cache.removeAll(keepingCapacity: true) }
-            lines.cache[key] = result
-        }
+        if layout.cacheable { keep(result, for: key, limit: maxLines) }
         return result
     }
 
-    private func append(_ run: TextRun, device: MTLDevice) throws {
+    var keptLines: Int { lines.count + olderLines.count }
+
+    /// Lines that come back have the larger limit. So two sets of texts that take turns both stay.
+    private func keep(_ shaped: [ShapedLine], for key: ShapedKey, limit: Int) {
+        if lines.count >= limit {
+            olderLines = lines
+            lines = [:]
+        }
+        lines[key] = shaped
+    }
+
+    private func append(_ run: TextRun) throws {
         for shaped in shapedLines(for: run) {
-            try append(shaped, in: run, device: device)
+            try append(shaped, in: run)
         }
     }
 
-    private func append(_ shaped: ShapedLine, in run: TextRun, device: MTLDevice) throws {
+    private func append(_ shaped: ShapedLine, in run: TextRun) throws {
         let slack = CGFloat(run.frame.width) - shaped.width
         let alignment: CGFloat = switch run.alignment {
         case .leading: 0
@@ -301,7 +392,7 @@ final class GlyphAtlas {
         for item in shaped.glyphs {
             let intrinsic = item.intrinsicColor
             if intrinsic && !usesRGBA { throw Packing.needsColor }
-            let entry = try rasterize(Key(font: item.font, glyph: item.glyph), device: device)
+            let entry = try place(Key(font: item.font, glyph: item.glyph))
             guard entry.offset.z > 0 else { continue }
             let px = ((left + item.x) * scale).rounded()
             let py = ((baseline - item.y) * scale).rounded()
@@ -316,7 +407,7 @@ final class GlyphAtlas {
         }
     }
 
-    private func rasterize(_ key: Key, device: MTLDevice) throws -> Entry {
+    private func place(_ key: Key) throws -> Entry {
         if let hit = entries[key] { return hit }
         glyphRasterMissCount &+= 1
         var glyph = key.glyph
@@ -327,30 +418,63 @@ final class GlyphAtlas {
         let bottom = floor(box.minY * scale) - 1
         let w = Int(ceil(box.maxX * scale) + 1 - left), h = Int(top - bottom)
         if x + w > side {
-            x = 0
             y += shelf
+            x = y < oldHeight ? oldSide : 0
             shelf = 0
         }
+        // Too wide for the space beside the old part.
+        if x + w > side, y < oldHeight { (x, y) = (0, oldHeight) }
         guard w <= side, y + h <= side else { throw Packing.full }
-        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
-            bytesPerRow: usesRGBA ? 4 * w : w,
-            space: usesRGBA ? CGColorSpaceCreateDeviceRGB() : CGColorSpaceCreateDeviceGray(),
-            bitmapInfo: usesRGBA ? CGImageAlphaInfo.premultipliedLast.rawValue : 0),
-            let bytes = ctx.data else { throw MetalRenderError.allocation }
-        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
-        ctx.setAllowsFontSmoothing(false)
-        ctx.setFillColor(gray: 1, alpha: 1)
-        ctx.translateBy(x: -left, y: -bottom)
-        ctx.scaleBy(x: scale, y: scale)
-        var origin = CGPoint.zero
-        CTFontDrawGlyphs(key.font, &glyph, &origin, 1, ctx)
-        try writableTexture(device: device).replace(region: MTLRegionMake2D(x, y, w, h), mipmapLevel: 0,
-                         withBytes: bytes, bytesPerRow: ctx.bytesPerRow)
+        waiting.append(Cell(key: key, left: left, bottom: bottom, x: x, y: y, w: w, h: h))
         let entry = Entry(offset: SIMD4(Float(left), -Float(top), Float(w), Float(h)),
                           uv: SIMD4(Float(x), Float(y), Float(w), Float(h)) / Float(side))
         x += w
         shelf = max(h, shelf)
         entries[key] = entry
         return entry
+    }
+
+    /// Draws the new glyphs of a batch together: one Core Text call for many glyphs takes half the time of a call for each.
+    private func drawWaiting(device: MTLDevice) throws {
+        guard !waiting.isEmpty else { return }
+        let texture = try writableTexture(device: device), size = usesRGBA ? 4 : 1
+        var rest = waiting[...]
+        while let first = rest.first {
+            var (left, top, right, bottom) = (first.x, first.y, first.x + first.w, first.y + first.h), count = 1
+            for cell in rest.dropFirst() {
+                let next = (min(left, cell.x), min(top, cell.y), max(right, cell.x + cell.w), max(bottom, cell.y + cell.h))
+                // Small parts, as in `writableTexture`.
+                guard cell.key.font == first.key.font, (next.2 - next.0) * (next.3 - next.1) * size <= 65536 else { break }
+                (left, top, right, bottom) = next
+                count += 1
+            }
+            let cells = rest.prefix(count), height = bottom - top
+            rest = rest.dropFirst(count)
+            guard let ctx = CGContext(data: nil, width: right - left, height: height, bitsPerComponent: 8,
+                bytesPerRow: (right - left) * size,
+                space: usesRGBA ? CGColorSpaceCreateDeviceRGB() : CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: usesRGBA ? CGImageAlphaInfo.premultipliedLast.rawValue : 0),
+                let bytes = ctx.data else { throw MetalRenderError.allocation }
+            ctx.clear(CGRect(x: 0, y: 0, width: right - left, height: height))
+            ctx.setAllowsFontSmoothing(false)
+            ctx.setFillColor(gray: 1, alpha: 1)
+            // The first glyph is at the origin of the context, else an emoji can be a pixel lower.
+            func origin(_ cell: Cell) -> CGPoint {
+                CGPoint(x: CGFloat(cell.x - left) - cell.left, y: CGFloat(bottom - cell.y - cell.h) - cell.bottom)
+            }
+            let start = origin(first)
+            ctx.translateBy(x: start.x, y: start.y)
+            ctx.scaleBy(x: scale, y: scale)
+            let origins = cells.map { CGPoint(x: (origin($0).x - start.x) / scale, y: (origin($0).y - start.y) / scale) }
+            CTFontDrawGlyphs(first.key.font, cells.map(\.key.glyph), origins, count, ctx)
+            glyphDrawCallCount &+= 1
+            for cell in cells {
+                texture.replace(region: MTLRegionMake2D(cell.x, cell.y, cell.w, cell.h), mipmapLevel: 0,
+                                withBytes: bytes + (cell.y - top) * ctx.bytesPerRow + (cell.x - left) * size, bytesPerRow: ctx.bytesPerRow)
+            }
+        }
+        drawnHeight = max(oldHeight, y + shelf)
+        // The first batch of a large document has thousands of cells, and later ones only a few.
+        waiting = []
     }
 }

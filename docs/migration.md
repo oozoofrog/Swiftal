@@ -289,6 +289,20 @@ guard let device = MTLCreateSystemDefaultDevice() else { throw MetalRenderError.
 let context = try SwiftalMetalContext(device: device)
 ```
 
+### Each view has its own glyph page
+
+Views of one `SwiftalMetalContext` no longer share glyph pages. `atlasBytes` and `atlasPageCount` of a context are the sums of its
+views. The snapshot of one renderer now counts only its own pages. `SwiftalMetalContext.purgeUnusedResources()` is gone, because
+each view frees its own page and text caches.
+
+```swift
+// Before
+context.purgeUnusedResources()
+
+// After, for each view that is hidden: also frees its frame buffers and ends its preview
+await renderer.releaseResources(.allRecreatable)
+```
+
 ### Generated Xcode previews
 
 A `#Preview` from Swiftal Canvas calls `buildSceneSync`. Delete the generated `#if DEBUG` block and choose

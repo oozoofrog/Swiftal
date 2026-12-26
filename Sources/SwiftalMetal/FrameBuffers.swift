@@ -178,10 +178,6 @@ final class FrameBuffers {
     weak var page: GlyphPage?
     private var lastRuns = [TextRun]()
     private var lastNumericKeys = [NumericFontKey]()
-    var batchReuseCount: UInt64 = 0
-    var shapedHitCount: UInt64 = 0
-    var shapeMissCount: UInt64 = 0
-    var glyphRasterMissCount: UInt64 = 0
 
     func dropIntermediate() { intermediate = nil; backdrop = nil }
     func dropBackdrop() { backdrop = nil }
@@ -247,7 +243,7 @@ final class FrameBuffers {
 
     @discardableResult
     func prepare(_ scene: RenderScene, serial: UInt64?, context: SwiftalMetalContext,
-                 owner: ObjectIdentifier, sharing peer: FrameBuffers? = nil) throws -> (rebuilt: Bool, page: GlyphPage?) {
+                 owner: ObjectIdentifier, atlas: GlyphAtlas, sharing peer: FrameBuffers? = nil) throws -> (rebuilt: Bool, page: GlyphPage?) {
         let device = context.device
         var current = page
         if let serial, serial == self.serial, (glyphCount == 0 && numericSlots.isEmpty) || current != nil {
@@ -281,6 +277,8 @@ final class FrameBuffers {
                 lastRuns = peer.lastRuns
                 lastNumericKeys = peer.lastNumericKeys
                 numericTables = peer.numericTables
+                // The digits of this slot can lie elsewhere on another page.
+                if page !== sharedPage { numeric.invalidate() }
                 page = sharedPage
                 if sparkSlots != peer.sparkSlots {
                     sparkSlots = peer.sparkSlots
@@ -385,12 +383,17 @@ final class FrameBuffers {
             numericTables = []
             runGlyphEnds = []
             current = nil
-            context.clearScale(owner)
+            atlas.release()
         } else if let existing = current, existing.scale == scene.scale,
                   lastRuns == scene.textRuns, lastNumericKeys == numericKeys {
-            batchReuseCount &+= 1
+            atlas.batchReuseCount &+= 1
         } else {
-            let batch = try context.prepare(runs, numericSlots: numerics, scale: scene.scale, owner: owner)
+            // After an error this slot has no valid glyphs.
+            page = nil
+            weak let old = atlas.page
+            let batch = try atlas.prepare(runs, numericSlots: numerics, scale: scene.scale, device: device)
+            guard let next = atlas.page else { throw MetalRenderError.allocation }
+            if next !== old { context.add(next, owner: owner) }
             if !batch.quads.isEmpty {
                 if !isKnownUniquelyReferenced(&glyphs) { glyphs = DynamicBuffer() }
                 _ = try glyphs.upload(batch.quads, device: device)
@@ -400,12 +403,8 @@ final class FrameBuffers {
             lastRuns = scene.textRuns
             lastNumericKeys = numericKeys
             numericTables = batch.numericTables
-            if current !== batch.page { numeric.invalidate() }
-            current = batch.page
-            batchReuseCount &+= batch.reuses
-            shapedHitCount &+= batch.hits
-            shapeMissCount &+= batch.misses
-            glyphRasterMissCount &+= batch.rasters
+            if current !== next { numeric.invalidate() }
+            current = next
         }
         page = current
         self.serial = serial

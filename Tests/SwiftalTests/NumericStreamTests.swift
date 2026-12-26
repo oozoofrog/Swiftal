@@ -282,8 +282,8 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     let streamBaseline = await streamRenderer.metrics
     let streamLayoutsBefore = streamEngine.layoutPassCount
 
-    // Frame by frame in turn, so the load of other tests slows both paths.
-    var textElapsedMS = 0.0, streamElapsedMS = 0.0
+    // Frame by frame in turn, so the load of other tests slows both paths. The median leaves out frames that this load stops.
+    var textFrames = [Double](), streamFrames = [Double]()
     for i in 0..<iterations {
         let start = CFAbsoluteTimeGetCurrent()
         textValues.value = (0..<fieldCount).map { idx in
@@ -296,9 +296,10 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
             streams[idx].set(String(format: "%4.1f%%", Double((i * 13 + idx * 7) % 1000) / 10.0))
         }
         _ = try await streamRenderer.measureSubmittedFrame()
-        textElapsedMS += (middle - start) * 1000
-        streamElapsedMS += (CFAbsoluteTimeGetCurrent() - middle) * 1000
+        textFrames.append((middle - start) * 1000)
+        streamFrames.append((CFAbsoluteTimeGetCurrent() - middle) * 1000)
     }
+    let textMS = textFrames.sorted()[iterations / 2], streamMS = streamFrames.sorted()[iterations / 2]
     let textLayoutsDelta = textEngine.layoutPassCount - textLayoutsBefore
     let textShapeMissDelta = await textRenderer.metrics.shapedLineMisses - textBaseline.shapedLineMisses
     let streamAfter = await streamRenderer.metrics
@@ -308,11 +309,10 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     #expect(streamAfter.shapedLineMisses == streamBaseline.shapedLineMisses)
     #expect(streamAfter.glyphRasterMisses == streamBaseline.glyphRasterMisses)
     #expect(streamAfter.slotRebuilds == streamBaseline.slotRebuilds)
-    #expect(streamElapsedMS < textElapsedMS)
+    #expect(streamMS < textMS)
     print(String(
-        format: "[BENCH 12 fields x %d frames] Text(layout+shape): %.2f ms (%.3f ms/f, %d layouts, %llu shapeMiss) | GPUNumericStream: %.2f ms (%.3f ms/f, 0 layouts, 0 shapeMiss) | speedup: %.2fx",
-        iterations, textElapsedMS, textElapsedMS / Double(iterations), textLayoutsDelta,
-        textShapeMissDelta, streamElapsedMS, streamElapsedMS / Double(iterations),
-        textElapsedMS / max(0.001, streamElapsedMS)
+        format: "[BENCH 12 fields x %d frames, median] Text(layout+shape): %.3f ms (%d layouts, %llu shapeMiss) | GPUNumericStream: %.3f ms (0 layouts, 0 shapeMiss) | speedup: %.2fx | totals %.0f and %.0f ms",
+        iterations, textMS, textLayoutsDelta, textShapeMissDelta, streamMS, textMS / streamMS,
+        textFrames.reduce(0, +), streamFrames.reduce(0, +)
     ))
 }

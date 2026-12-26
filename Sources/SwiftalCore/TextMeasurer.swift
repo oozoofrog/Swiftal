@@ -270,13 +270,19 @@ package final class TextCaches {
     }
 
     package func attributedStringWithCacheability(_ text: String, font: FontSpec) -> (string: CFAttributedString, cacheable: Bool) {
+        if let hit = attributes[font] { return (CFAttributedStringCreate(nil, text as CFString, hit)!, true) }
         let resolved = resolveFont(font)
-        var attributes: [CFString: Any] = [kCTFontAttributeName: resolved.font]
-        if font.tracking != 0 {
-            attributes[kCTKernAttributeName] = CGFloat(font.tracking)
+        let made = NSMutableDictionary(object: resolved.font, forKey: kCTFontAttributeName as NSString)
+        if font.tracking != 0 { made[kCTKernAttributeName] = CGFloat(font.tracking) }
+        if resolved.cacheable {
+            if attributes.count >= Self.maxFontEntries { attributes.removeAll(keepingCapacity: true) }
+            attributes[font] = made
         }
-        return (CFAttributedStringCreate(nil, text as CFString, attributes as CFDictionary)!, resolved.cacheable)
+        return (CFAttributedStringCreate(nil, text as CFString, made)!, resolved.cacheable)
     }
+
+    /// Never changed after they are in the table. To make them for each text costs a tenth of the shaping.
+    private var attributes = [FontSpec: NSDictionary]()
 
     private struct FontCacheKey: Hashable {
         let family: String?

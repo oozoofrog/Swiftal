@@ -347,8 +347,8 @@ struct Draft: SwiftalView {
 It renders headings, strong and emphasized text, inline and fenced code, simple list markers and quotes.
 Links display their labels. This is a text preview with no network fetches, interactive links, HTML rendering
 or table layout. Styled runs use Core Text directly even when a custom plain-text measurer is installed.
-Font fallback depends on installed faces. Color glyphs upgrade the shared atlas for that scale from R8 to
-RGBA8 until the atlas is released. Ordinary glyphs retain the selected foreground color.
+Font fallback depends on installed faces. Color glyphs upgrade the glyph page of the view from R8 to
+RGBA8 until the page is released. Ordinary glyphs retain the selected foreground color.
 
 ![Multilingual text input and Markdown preview](docs/swiftal-text.png)
 

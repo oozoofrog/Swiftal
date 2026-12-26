@@ -6,17 +6,8 @@ public enum ResourceReleasePolicy: Sendable {
     case transient, allRecreatable
 }
 
-struct GlyphBatch {
-    let page: GlyphPage
-    let quads: [GlyphQuad]
-    let runEnds: [Int]
-    let numericTables: [PrewarmedFontTable]
-    let reuses, hits, misses, rasters: UInt64
-}
-
-/// Metal objects are immutable after initialization. Only cold text preparation
-/// takes the atlas lock. Frame telemetry never waits for CoreText.
-public final class SwiftalMetalContext: @unchecked Sendable {
+/// Metal objects are immutable after initialization. The views of a context share them.
+public final class SwiftalMetalContext: Sendable {
     private static let singleton = Result {
         guard let device = MTLCreateSystemDefaultDevice() else { throw MetalRenderError.noDevice }
         return try SwiftalMetalContext(device: device)
@@ -42,72 +33,33 @@ public final class SwiftalMetalContext: @unchecked Sendable {
         textures = SwiftalTextureRegistry(device: device)
     }
 
-    private struct Retired {
-        weak var page: GlyphPage?
-    }
-
-    private struct TextStorage {
-        var lines = GlyphAtlas.Lines()
-        var atlases = [Float: GlyphAtlas]()
-        var scales = [ObjectIdentifier: Float]()
-        var retired = [Retired]()
-
-        mutating func retire(_ page: GlyphPage?) {
-            retired.removeAll { $0.page == nil }
-            if let page { retired.append(Retired(page: page)) }
-        }
-
-        mutating func prune() {
-            for scale in atlases.keys where !scales.values.contains(scale) {
-                retire(atlases.removeValue(forKey: scale)?.page)
-            }
-        }
-    }
-    private let text = OSAllocatedUnfairLock(uncheckedState: TextStorage())
-
-    func prepare(_ runs: [TextRun], numericSlots: [NumericTextSlot] = [], scale: Float, owner: ObjectIdentifier) throws -> GlyphBatch {
-        try text.withLockUnchecked { storage in
-            if storage.scales.updateValue(scale, forKey: owner) != scale { storage.prune() }
-            let atlas = storage.atlases[scale] ?? GlyphAtlas(lines: storage.lines)
-            storage.atlases[scale] = atlas
-            let previous = atlas.page
-            let hits = atlas.shapedHitCount
-            let misses = atlas.shapeMissCount
-            let rasters = atlas.glyphRasterMissCount
-            defer {
-                if previous !== atlas.page { storage.retire(previous) }
-            }
-            let result = try atlas.prepare(runs, numericSlots: numericSlots, scale: scale, device: device)
-            guard let page = atlas.page else { throw MetalRenderError.allocation }
-            return GlyphBatch(page: page, quads: result.quads, runEnds: result.runEnds,
-                              numericTables: result.numericTables, reuses: result.changed ? 0 : 1,
-                              hits: atlas.shapedHitCount &- hits, misses: atlas.shapeMissCount &- misses,
-                              rasters: atlas.glyphRasterMissCount &- rasters)
-        }
-    }
-
-    func clearScale(_ owner: ObjectIdentifier) {
-        text.withLockUnchecked { storage in
-            if storage.scales.removeValue(forKey: owner) != nil { storage.prune() }
-        }
-    }
-
-    public func purgeUnusedResources() {
-        text.withLockUnchecked { storage in
-            storage.prune()
-            storage.retired.removeAll { $0.page == nil }
-            if storage.atlases.isEmpty { storage.lines = GlyphAtlas.Lines() }
-        }
+    private struct AtlasPage {
+        /// Nil after the view closed, because another view can get the same identifier.
+        var owner: ObjectIdentifier?
+        weak var lease: GlyphPage.Lease?
     }
 
     private struct Registry {
         var resources = [ObjectIdentifier: MetalResourceSnapshot]()
+        /// Also replaced pages, until the last command that reads them is complete.
+        var pages = [AtlasPage]()
         var timing = FrameTimingSnapshot()
     }
     private let registry = OSAllocatedUnfairLock(initialState: Registry())
 
     func update(_ id: ObjectIdentifier, resources: MetalResourceSnapshot?) {
-        registry.withLock { $0.resources[id] = resources }
+        registry.withLock {
+            $0.resources[id] = resources
+            guard resources == nil else { return }
+            for i in $0.pages.indices where $0.pages[i].owner == id { $0.pages[i].owner = nil }
+        }
+    }
+
+    func add(_ page: GlyphPage, owner: ObjectIdentifier) {
+        registry.withLock { [lease = page.lease] in
+            $0.pages.removeAll { $0.lease == nil }
+            $0.pages.append(AtlasPage(owner: owner, lease: lease))
+        }
     }
 
     func record(_ timing: FrameTimingSnapshot) {
@@ -148,21 +100,17 @@ public final class SwiftalMetalContext: @unchecked Sendable {
                 total.depthTextureBytes += local.depthTextureBytes
                 total.meshBufferBytes += local.meshBufferBytes
             }
+            for page in state.pages where owner == nil || owner == page.owner {
+                guard let lease = page.lease else { continue }
+                total.atlasPageCount += 1
+                total.atlasBytes += lease.bytes
+            }
             return total
         }
         // The image, morph and 3D pipelines compile on first use.
         total.pipelineCount = 5 + (shaders.image.isLoaded ? 1 : 0) + shaders.spatialPipelineCount
             + (shaders.morph.isLoaded ? 1 : 0) + (shaders.morphDepth.isLoaded ? 1 : 0)
         total.usedPrecompiledLibrary = shaders.usedPrecompiledLibrary
-        text.withLockUnchecked { storage in
-            func count(_ page: GlyphPage?) {
-                guard let page else { return }
-                total.atlasPageCount += 1
-                total.atlasBytes += page.texture.width * page.texture.height * (page.texture.pixelFormat == .rgba8Unorm ? 4 : 1)
-            }
-            for atlas in storage.atlases.values { count(atlas.page) }
-            for retired in storage.retired { count(retired.page) }
-        }
         return total
     }
 }

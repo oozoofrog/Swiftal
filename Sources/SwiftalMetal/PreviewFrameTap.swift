@@ -2,17 +2,71 @@ import CoreGraphics
 import Foundation
 import Metal
 import QuartzCore
-import os
 
-/// One opt-in consumer of a renderer's presented pixels. Only one draw, readback
-/// or client callback may be in flight. A slow consumer never stalls presentation.
-final class PreviewFrameTap: @unchecked Sendable {
-    typealias Handler = @Sendable (CGImage) -> Void
-    typealias Wake = @Sendable () -> Void
+/// Limits how often one client gets a frame, and remembers that it missed one.
+struct PreviewPacer {
+    let interval: Double
+    /// How much earlier than planned a frame can come.
+    let tolerance: Double
+    private var next = 0.0
+    private var missedFrame = false
 
-    /// Render-queue writes and read-queue reads are separated by command completion
-    /// and the busy flag. A CGImage owns a copy and can outlive the next frame.
-    final class Frame: @unchecked Sendable {
+    init(interval: Double, tolerance: Double = 0) {
+        self.interval = interval
+        self.tolerance = tolerance
+    }
+
+    mutating func accepts(at now: Double, isFree: Bool) -> Bool {
+        missedFrame = !isFree || now + tolerance < next
+        guard !missedFrame else { return false }
+        // Counting on from the plan keeps the rate when the frames of the display do not fit the interval.
+        next = now - next > interval ? now + interval : next + interval
+        return true
+    }
+
+    /// The time until the client can get the frame that it missed. Nil when it missed none. The answer 0 comes once: the
+    /// caller then draws a frame, which records a new miss if needed. So a scene that cannot be drawn does not ask for ever.
+    /// Nothing tells the caller when a busy client is free, so it asks again after at least 10 ms.
+    mutating func retry(at now: Double, isFree: Bool = true) -> Double? {
+        guard missedFrame else { return nil }
+        let wait = max(isFree ? 0 : 0.01, next - now)
+        missedFrame = wait > 0
+        return wait
+    }
+}
+
+/// The client of `setPreviewFrameHandler`. It gets one image at a time on the shared pool, so a slow client never delays
+/// a frame of the display. After `cancel()` no call comes, except one that begins at that moment.
+final class PreviewClient: Sendable {
+    fileprivate let frames: AsyncStream<(PreviewFrameTap.Frame, isComplete: Bool)>.Continuation
+    private let task: Task<Void, Never>
+
+    init(core: RenderCore, _ handler: @escaping @Sendable (CGImage) -> Void) {
+        let (stream, frames) = AsyncStream<(PreviewFrameTap.Frame, isComplete: Bool)>.makeStream()
+        self.frames = frames
+        task = Task.detached(priority: .utility) { [weak core] in
+            for await (frame, isComplete) in stream {
+                if isComplete { Self.show(frame, handler) }
+                await core?.takeBack(frame)
+            }
+        }
+    }
+
+    deinit { task.cancel() }
+    func cancel() { task.cancel() }
+
+    @inline(never) private static func show(_ frame: PreviewFrameTap.Frame, _ handler: (CGImage) -> Void) {
+        autoreleasepool {
+            if let image = frame.image(), !Task.isCancelled { handler(image) }
+        }
+    }
+}
+
+/// Copies presented pixels for a `PreviewClient`. It belongs to the render thread.
+final class PreviewFrameTap {
+    /// The render thread writes it and the client reads it, but never at the same time: the tap does not use it again
+    /// before `takeBack`. A CGImage owns a copy and can outlive the next frame.
+    struct Frame: @unchecked Sendable {
         let texture: MTLTexture
         let pipeline: MTLRenderPipelineState
         private let buffer: MTLBuffer
@@ -76,91 +130,35 @@ final class PreviewFrameTap: @unchecked Sendable {
         }
     }
 
-    private struct State {
-        var handler: Handler?
-        var frame: Frame?
-        var busy = false
-        var next = 0.0
-        var pending = false
-    }
-    private let state: OSAllocatedUnfairLock<State>
-    private let queue = DispatchQueue(label: "swiftal.metal.preview", qos: .utility, autoreleaseFrequency: .workItem)
-    private let wake: Wake
+    let client: PreviewClient
+    private var pacer = PreviewPacer(interval: 1.0 / 15)
+    private var frame: Frame?
+    private var isBusy = false
 
-    init(handler: @escaping Handler, wake: @escaping Wake) {
-        state = OSAllocatedUnfairLock(initialState: State(handler: handler))
-        self.wake = wake
-    }
+    init(_ client: PreviewClient) { self.client = client }
 
-    var bytes: Int { state.withLock { $0.frame?.bytes ?? 0 } }
+    var bytes: Int { frame?.bytes ?? 0 }
 
-    func cancel() {
-        let previous = state.withLock { state in
-            let previous = state
-            state = State(handler: nil)
-            return previous
-        }
-        withExtendedLifetime(previous) {}
-    }
+    func retry(at now: Double) -> Double? { isBusy ? nil : pacer.retry(at: now) }
 
+    /// Nil when the client must not get this frame.
     func reserve(_ target: MTLTexture, pipeline: () throws -> MTLRenderPipelineState) -> Frame? {
-        guard target.pixelFormat == .bgra8Unorm else { return nil }
-        let now = CACurrentMediaTime()
-        let accepted = state.withLock { state in
-            guard state.handler != nil else { return false }
-            guard !state.busy, now >= state.next else {
-                if !state.pending {
-                    state.pending = true
-                    if !state.busy { retry(after: state.next - now) }
-                }
-                return false
-            }
-            state.pending = false
-            state.busy = true
-            state.next = now + 1.0 / 15
-            return true
-        }
-        guard accepted else { return nil }
-        if let frame = state.withLock({ $0.frame }), frame.texture.width == target.width,
-           frame.texture.height == target.height { return frame }
-        guard let pipeline = try? pipeline(), let frame = Frame(matching: target, pipeline: pipeline) else {
-            finish()
-            return nil
-        }
-        return state.withLock { state in
-            guard state.handler != nil else { return nil }
-            state.frame = frame
-            return frame
+        guard target.pixelFormat == .bgra8Unorm,
+              pacer.accepts(at: CACurrentMediaTime(), isFree: !isBusy) else { return nil }
+        if let frame, frame.texture.width == target.width, frame.texture.height == target.height { return frame }
+        frame = (try? pipeline()).flatMap { Frame(matching: target, pipeline: $0) }
+        return frame
+    }
+
+    func deliver(_ frame: Frame, after command: MTLCommandBuffer) {
+        isBusy = true
+        command.addCompletedHandler { [frames = client.frames] in
+            frames.yield((frame, isComplete: $0.status == .completed))
         }
     }
 
-    /// Coalesce missed changes into one wake. This catches the last update of
-    /// a static scene without introducing a second animation clock.
-    private func retry(after delay: Double) {
-        queue.asyncAfter(deadline: .now() + max(0, delay)) { [weak self] in
-            guard let self, state.withLock({ $0.pending && !$0.busy && $0.handler != nil }) else { return }
-            wake()
-        }
-    }
-
-    func finish() {
-        state.withLock { state in
-            state.busy = false
-            if state.pending { retry(after: state.next - CACurrentMediaTime()) }
-        }
-    }
-
-    func deliver(after command: MTLCommandBuffer) {
-        command.addCompletedHandler { [weak self] completed in
-            guard let self else { return }
-            guard completed.status == .completed else { finish(); return }
-            queue.async { [weak self] in
-                guard let self else { return }
-                defer { finish() }
-                guard let image = state.withLock({ $0.frame })?.image() else { return }
-                let handler = state.withLock { $0.handler }
-                handler?(image)
-            }
-        }
+    /// A frame of an older client changes nothing.
+    func takeBack(_ old: Frame) {
+        if old.texture === frame?.texture { isBusy = false }
     }
 }

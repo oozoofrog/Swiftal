@@ -64,7 +64,6 @@ package final class ViewBell: Sendable {
     private let isTaken = Atomic<Bool>(false)
     /// Odd while the bell rests. Only the view starts a rest.
     private let rests = Atomic<UInt64>(0)
-    private let wantsFrame = Atomic<Bool>(false)
     /// Set once. `AtomicLazyReference` does the same, but the thread sanitizer cannot check it.
     private let next = Atomic<Unmanaged<ViewBell>?>(nil)
 
@@ -94,18 +93,11 @@ package final class ViewBell: Sendable {
 
     package func giveBack() {
         rise()
-        _ = takeFrameRequest()
         isTaken.store(false, ordering: .releasing)
     }
 
-    /// Asks the view for a frame.
-    package func ring() {
-        wantsFrame.store(true, ordering: .releasing)
-        sink.yield()
-    }
-
-    /// True once after `ring()`. A ring of a stream alone does not ask for a frame.
-    package func takeFrameRequest() -> Bool { wantsFrame.exchange(false, ordering: .acquiringAndReleasing) }
+    /// Wakes the view without a change of a stream.
+    package func ring() { sink.yield() }
 
     /// From now on a write to a stream of this view rings. After this call, add the bell to the streams and then look at
     /// their changes once more: a write that this look misses finds the bell.

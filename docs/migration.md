@@ -203,6 +203,11 @@ let before = await hostView.performanceSnapshot()
 
 **Runtime:** Outside `beginUpdate()` and `endUpdate()`, each renderer call may appear in a frame of its own.
 
+### Preview images arrive on the shared pool
+
+`setPreviewFrameHandler(_:)` calls its handler from a task of the shared pool instead of a private serial queue: still one call at a
+time, in order. Do not block in the handler. Give long work to an actor of your own.
+
 ### Streams have no observers
 
 `GPURingStream` and `GPUNumericStream` lose `setObserver(_:)`, `addObserver(_:)` and `removeObserver(_:)`. All other members stay

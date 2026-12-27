@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreVideo
 import Foundation
 import Metal
 import SwiftalCore
@@ -1091,8 +1092,17 @@ private struct Pixels {
     RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds))
 }
 
-/// Runs the main run loop for at most two seconds, until the view of `core` has the wanted resources. The main actor never
-/// suspends here, so the answer comes through a stream, which any thread can read.
+/// Runs the main run loop until `isDone`, for at most two seconds. The main actor never suspends here.
+@MainActor private func runMainLoop(until isDone: () -> Bool) -> Bool {
+    for _ in 0..<200 where !isDone() {
+        // The SwiftPM test runner has no NSApplication event loop to process occlusion changes.
+        _ = NSApp.nextEvent(matching: [], until: .distantPast, inMode: .default, dequeue: false)
+        runMainLoop(for: 0.01)
+    }
+    return isDone()
+}
+
+/// Waits until the view of `core` has the wanted resources. The answer comes through a stream, which any thread can read.
 @MainActor private func runMainLoop(until core: RenderCore, _ isReady: @escaping @Sendable (MetalResourceSnapshot) -> Bool) -> Bool {
     let answer = GPURingStream(capacity: 1)
     let watch = Task.detached(executorPreference: core.taskExecutor) {
@@ -1101,13 +1111,8 @@ private struct Pixels {
             try await Task.sleep(for: .milliseconds(5))
         }
     }
-    for _ in 0..<200 where answer.generation == 0 {
-        // The SwiftPM test runner has no NSApplication event loop to process occlusion changes.
-        _ = NSApp.nextEvent(matching: [], until: .distantPast, inMode: .default, dequeue: false)
-        runMainLoop(for: 0.01)
-    }
-    watch.cancel()
-    return answer.generation > 0
+    defer { watch.cancel() }
+    return runMainLoop { answer.generation > 0 }
 }
 
 extension RenderCore {
@@ -1490,6 +1495,109 @@ extension SwiftalMetalTests {
         #expect(try update(slots[0]) > 0)
     }
 
+    /// Times that are exact in binary, so the test compares them directly.
+    @Test func aPreviewKeepsItsRateAndRemembersAMissedFrame() {
+        /// For each time: nil when the client gets the frame, else the time until it can get the one it missed.
+        func waits(_ pacer: PreviewPacer, _ times: Double..., busyAt: Double? = nil) -> [Double?] {
+            var pacer = pacer
+            return times.map {
+                _ = pacer.accepts(at: $0, isFree: $0 != busyAt)
+                return pacer.retry(at: $0)
+            }
+        }
+        let quarter = PreviewPacer(interval: 0.25)
+        // The third frame is late and does not move the plan. After the pause the plan starts again, so no burst follows.
+        #expect(waits(quarter, 10, 10.125, 10.375, 10.4375, 10.5, 20, 20.125) == [nil, 0.125, nil, 0.0625, nil, nil, 0.125])
+        // A busy client waits for its own end, not for a time.
+        #expect(waits(quarter, 10, 20, 20.125, busyAt: 20) == [nil, 0, nil])
+        #expect(waits(PreviewPacer(interval: 0.25, tolerance: 0.0625), 10, 10.125, 10.1875, 10.375, 10.4375) == [nil, 0.125, nil, 0.125, nil])
+        #expect(waits(PreviewPacer(interval: 0), 10, 10) == [nil, nil])
+        var missed = quarter
+        for time in [10, 10.125] { _ = missed.accepts(at: time, isFree: true) }
+        let answers = [10.125, 11, 11].map { missed.retry(at: $0) }
+        #expect(answers == [0.125, 0, nil])
+    }
+
+    /// One image at a time reaches the client. A busy client misses frames, and nothing comes after nil.
+    @MainActor @Test(.timeLimit(.minutes(1))) func aPreviewClientGetsPresentedPixels() async throws {
+        let renderer = try MetalBackgroundRenderer()
+        let layer = CAMetalLayer()
+        layer.device = renderer.device
+        layer.drawableSize = CGSize(width: 8, height: 4)
+        func draw(_ color: ColorRGBA) async throws {
+            renderer.submit(scene: RenderScene(viewport: Size2D(width: 8, height: 4), scale: 1, clearColor: color))
+            for _ in 0..<200 {
+                if await renderer.render(to: layer) { return }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            Issue.record("No drawable")
+        }
+        func firstPixel(_ image: CGImage) throws -> [UInt8] {
+            let data = try #require(image.dataProvider?.data as Data?)
+            return Array(data.prefix(4))
+        }
+        let (images, sink) = AsyncStream<CGImage>.makeStream()
+        renderer.setPreviewFrameHandler { sink.yield($0) }
+        var next = images.makeAsyncIterator()
+        try await draw(.white)
+        let white = try #require(await next.next())
+        #expect(white.width == 8 && white.height == 4 && white.bytesPerRow == 32)
+        #expect(try firstPixel(white) == [255, 255, 255, 255])
+        #expect(await renderer.resourceSnapshot().intermediateTextureBytes > 0)
+        // 1/15 s after the last image the client can get the next one. The buffer is free again.
+        try await Task.sleep(for: .milliseconds(80))
+        try await draw(.black)
+        #expect(try firstPixel(#require(await next.next())) == [0, 0, 0, 255])
+
+        renderer.setPreviewFrameHandler(nil)
+        try await Task.sleep(for: .milliseconds(80))
+        try await draw(.white)
+        #expect(await renderer.resourceSnapshot().intermediateTextureBytes == 0)
+        try await Task.sleep(for: .milliseconds(50))
+        sink.finish()
+        #expect(await next.next() == nil)
+    }
+
+    /// The frame is on its way when the client leaves. No sleep before that, so the client gets it in most rounds without the cancel.
+    @MainActor @Test(.timeLimit(.minutes(1))) func noPreviewImageComesAfterNil() async throws {
+        let renderer = try MetalBackgroundRenderer()
+        let layer = CAMetalLayer()
+        layer.device = renderer.device
+        layer.drawableSize = CGSize(width: 800, height: 400)
+        renderer.submit(scene: RenderScene(viewport: Size2D(width: 800, height: 400), scale: 1, clearColor: .white))
+        let images = GPURingStream(capacity: 1)
+        for _ in 0..<10 {
+            renderer.setPreviewFrameHandler { _ in images.push(1) }
+            while await !renderer.render(to: layer) { try await Task.sleep(for: .milliseconds(5)) }
+            renderer.setPreviewFrameHandler(nil)
+            let count = images.generation
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(images.generation == count)
+        }
+    }
+
+    /// Nothing wakes the thread of the view when the GPU ends, so the tap asks again after a short time.
+    @Test(.timeLimit(.minutes(1))) func aBusyPixelBufferClientIsAskedAgain() async throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let context = try SwiftalMetalContext(device: device)
+        let pipeline = try SwiftalShaders.Extras(context.shaders).copyScene.get()
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 8, height: 8, mipmapped: false)
+        let target = try #require(device.makeTexture(descriptor: descriptor))
+        let tap = PreviewSurfaceTap(PreviewSurfaceClient(maxFPS: 0, inFlightLimit: 1) { _ in })
+        let command = try #require(context.commands.makeCommandBuffer())
+        tap.deliver(try #require(tap.reserve(target) { pipeline }), after: command, timestamp: 0)
+        #expect(tap.retry(at: CACurrentMediaTime()) == nil)
+        #expect(tap.reserve(target) { pipeline } == nil)
+        #expect(tap.retry(at: CACurrentMediaTime()) == 0.01)
+        #expect(tap.retry(at: 0) ?? 0 > 1)
+        let (ended, end) = AsyncStream<Never>.makeStream()
+        command.addCompletedHandler { _ in end.finish() }
+        command.commit()
+        for await _ in ended {}
+        #expect(tap.retry(at: CACurrentMediaTime()) == 0)
+        #expect(tap.reserve(target) { pipeline } != nil)
+    }
+
     @MainActor @Test func threeOutstandingCommandsRetireTheirAtlas() async throws {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
         let renderer = try MetalBackgroundRenderer(context: context)
@@ -1708,6 +1816,61 @@ extension SwiftalMetalTests {
         }
         // The process keeps each bell, so the same few come back.
         #expect(bells.count < 20)
+    }
+
+    /// The last change comes right after an image, so the client cannot get it yet. When the scene rests, the client still gets it.
+    /// After that, or when the last scene is empty, the view draws nothing more.
+    /// The main thread never suspends while the window is open, as in `displayDriverSurvivesMainActorStall`.
+    @MainActor @Test(arguments: [false, true], [false, true])
+    func aPreviewClientGetsTheLastChange(asPixelBuffer: Bool, endsEmpty: Bool) async throws {
+        _ = NSApplication.shared
+        let renderer = try MetalBackgroundRenderer(), core = renderer.core
+        let shades = GPURingStream(capacity: 64)
+        if asPixelBuffer {
+            renderer.setPreviewPixelBufferHandler(maxFPS: 15) { frame in
+                CVPixelBufferLockBaseAddress(frame.buffer, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(frame.buffer, .readOnly) }
+                guard let first = CVPixelBufferGetBaseAddress(frame.buffer) else { return }
+                shades.push(Float(first.load(as: UInt8.self)) / 255)
+            }
+        } else {
+            renderer.setPreviewFrameHandler { image in
+                guard let data = image.dataProvider?.data as Data?, let first = data.first else { return }
+                shades.push(Float(first) / 255)
+            }
+        }
+        let rect = NSRect(x: 340, y: 100, width: 100, height: 60)
+        let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        let view = SwiftalMetalView(frame: rect, renderer: renderer)
+        window.contentView = view
+        window.orderFrontRegardless()
+        func show(_ shade: Float, width: Float = 100) {
+            view.submit(scene: RenderScene(viewport: Size2D(width: width, height: 60), scale: 2,
+                                           clearColor: ColorRGBA(r: shade, g: shade, b: shade, a: 1)))
+            CATransaction.flush()
+        }
+        show(0)
+        let began = runMainLoop { shades.generation > 0 }
+        show(1)
+        if endsEmpty {
+            runMainLoop(for: 0.02)
+            show(0.5, width: 0)
+            runMainLoop(for: 0.1)
+        }
+        let arrived = endsEmpty || runMainLoop { shades.snapshotNormalized().values.last == 1 }
+        // The delay before a frame changes whenever a tick draws or tries to.
+        let rest = Task.detached(executorPreference: core.taskExecutor) {
+            try await Task.sleep(for: .milliseconds(100))
+            let before = (await core.currentTiming().schedulingDelayUS, shades.generation)
+            try await Task.sleep(for: .milliseconds(150))
+            return (await core.currentTiming().schedulingDelayUS, shades.generation) == before
+        }
+        usleep(300_000)
+        window.orderOut(nil)
+        window.contentView = nil
+        runMainLoop(for: 0.05)
+        #expect(began && arrived)
+        #expect(try await rest.value)
     }
 
     /// The main thread never suspends while the window is open, as in `displayDriverSurvivesMainActorStall`.

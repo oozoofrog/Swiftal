@@ -19,8 +19,6 @@ struct LockLintTests {
         existing: [
             "Sources/SwiftalBench/PreviewBench.swift": 1,
             "Sources/SwiftalBench/VideoBench.swift": 8,
-            "Sources/SwiftalMetal/PreviewFrameTap.swift": 2,
-            "Sources/SwiftalMetal/PreviewSurfaceTap.swift": 2,
             "Sources/SwiftalPreview/LiveVideoCodec.swift": 5,
             "Sources/SwiftalPreview/PreviewLiveSession.swift": 1,
             "Sources/SwiftalPreview/PreviewQUICLink.swift": 5,
@@ -36,7 +34,7 @@ struct LockLintTests {
         coversTests: true,
         existing: [
             // The one exception: any thread writes a stream without a wait, and an `AsyncStream` costs too much for each write.
-            "Sources/SwiftalCore/GPUDataStream.swift": 15
+            "Sources/SwiftalCore/GPUDataStream.swift": 14
         ])
 
     /// A call can pass a queue without naming its type (`targetQueue: .main`), so the labels `queue:` and
@@ -47,8 +45,6 @@ struct LockLintTests {
         coversTests: true,
         existing: [
             "Sources/SwiftalBench/VideoBench.swift": 12,
-            "Sources/SwiftalMetal/PreviewFrameTap.swift": 3,
-            "Sources/SwiftalMetal/PreviewSurfaceTap.swift": 3,
             "Sources/SwiftalPreview/LiveSurface.swift": 6,
             "Sources/SwiftalPreview/LiveVideoCodec.swift": 15,
             "Sources/SwiftalPreview/PreviewLiveLink.swift": 2,
@@ -78,8 +74,6 @@ struct LockLintTests {
         coversTests: false,
         existing: [
             "Sources/SwiftalCore/GPUDataStream.swift": 1,
-            "Sources/SwiftalMetal/PreviewFrameTap.swift": 2,
-            "Sources/SwiftalMetal/PreviewSurfaceTap.swift": 2,
             "Sources/SwiftalPreview/LiveVideoCodec.swift": 4,
             "Sources/SwiftalPreview/PreviewQUICLink.swift": 3,
             "Sources/SwiftalPreview/PreviewXPC.swift": 1

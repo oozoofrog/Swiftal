@@ -95,8 +95,8 @@ struct RenderInput: Sendable {
     var numericStreams = [UInt32: GPUNumericStream]()
     /// Increases when a stream comes or goes.
     var streamRevision: UInt64 = 0
-    var preview: PreviewFrameTap?
-    var surfacePreview: PreviewSurfaceTap?
+    var preview: PreviewClient?
+    var surfacePreview: PreviewSurfaceClient?
     var surface: RenderSurface?
     var visible = false
     /// Limit for continuous animation.

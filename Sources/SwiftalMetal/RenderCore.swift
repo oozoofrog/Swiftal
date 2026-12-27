@@ -46,7 +46,11 @@ actor RenderCore {
 
     private var input = RenderInput()
     private(set) var atlas = GlyphAtlas()
-    /// Rings when something changes on another thread: a stream while this view rests, a preview.
+    private var frameTap: PreviewFrameTap?
+    private var surfaceTap: PreviewSurfaceTap?
+    /// Waits until a preview client can get the last frame that it missed.
+    private var previewRetry: Task<Void, Never>?
+    /// Rings when a stream changes while this view rests.
     nonisolated let bell = ViewBell.take()
     private var isClosed = false
     /// The streams of `input`. While they change, each tick looks at them and no write wakes this thread.
@@ -99,7 +103,7 @@ actor RenderCore {
     @inline(never) private func wake() {
         rise()
         // A ring can also come late, or for another view that shares its place in a stream.
-        if bell.takeFrameRequest() || changesOfStreams() != seenChanges { dirty = true }
+        if changesOfStreams() != seenChanges { dirty = true }
         reconcile()
     }
 
@@ -107,6 +111,9 @@ actor RenderCore {
         input.surface?.link.invalidate()
         input = RenderInput()
         followStreams()
+        frameTap = nil
+        surfaceTap = nil
+        previewRetry?.cancel()
         isClosed = true
         bell.ring()
         atlas = GlyphAtlas()
@@ -125,6 +132,12 @@ actor RenderCore {
         }
         if old.effectEnds != next.effectEnds { dropIntermediates() }
         if old.streamRevision != next.streamRevision { followStreams() }
+        if old.preview !== next.preview || old.surfacePreview !== next.surfacePreview {
+            previewRetry?.cancel()
+            previewRetry = nil
+        }
+        if old.preview !== next.preview { frameTap = next.preview.map(PreviewFrameTap.init) }
+        if old.surfacePreview !== next.surfacePreview { surfaceTap = next.surfacePreview.map(PreviewSurfaceTap.init) }
         if old.visible != next.visible { rise() }
         reconcile()
     }
@@ -195,6 +208,7 @@ actor RenderCore {
             timing.schedulingDelayUS = max(0, start - due) * 1e6
             dirty = !render(to: surface.layer, at: GPUMotionClock.displayTime(target))
             pacer.drew(due: due, target: target, start: start, end: CACurrentMediaTime())
+            retryPreviews()
         }
         // An animation with a frame limit ticks less often than its streams can change, so there each write counts.
         if !live.isEmpty, !isResting, input.visible, quietTicks > 2 || (continuous && input.fps > 0 && input.fps < 120) { rest() }
@@ -226,8 +240,7 @@ actor RenderCore {
                                target: drawable.texture, drawable: drawable, serial: input.serial,
                                crtEnvelope: input.envelope, presentation: input.presentation,
                                screenEffect: input.screenEffect, animationClock: timestamp,
-                               drawableWaitMS: drawableWaitMS, slot: slot, animatedCount: input.animatedPrimitiveCount,
-                               preview: input.preview, surfacePreview: input.surfacePreview)
+                               drawableWaitMS: drawableWaitMS, slot: slot, animatedCount: input.animatedPrimitiveCount)
             } catch {
                 Logger(subsystem: "Swiftal", category: "Metal").error("Encoding failed: \(String(describing: error))")
             }
@@ -237,7 +250,37 @@ actor RenderCore {
 
     func render(to surface: RenderLayer, latest: RenderInput, at timestamp: CFTimeInterval) -> Bool {
         receive(latest)
+        defer { retryPreviews() }
         return releases == 0 && render(to: surface.layer, at: timestamp)
+    }
+
+    // MARK: Previews
+
+    /// The client has its image, so the next frame can use the buffer again.
+    func takeBack(_ frame: PreviewFrameTap.Frame) {
+        frameTap?.takeBack(frame)
+        retryPreviews()
+    }
+
+    /// Draws once more for a client that missed a frame, so it also sees the last change of a scene that then rests.
+    private func retryPreviews() {
+        guard frameTap != nil || surfaceTap != nil, previewRetry == nil, !isClosed else { return }
+        let now = CACurrentMediaTime()
+        guard let wait = [frameTap?.retry(at: now), surfaceTap?.retry(at: now)].compactMap(\.self).min() else { return }
+        guard wait > 0 else {
+            dirty = true
+            reconcile()
+            return
+        }
+        previewRetry = Task(executorPreference: taskExecutor) { [weak self] in
+            guard (try? await Task.sleep(for: .seconds(wait))) != nil else { return }
+            await self?.endPreviewRetry()
+        }
+    }
+
+    private func endPreviewRetry() {
+        previewRetry = nil
+        retryPreviews()
     }
 
     // MARK: Slots
@@ -327,7 +370,7 @@ actor RenderCore {
         resources.atlasBytes = pages.reduce(0) { $0 + $1.bytes }
         var counted = Set<ObjectIdentifier>()
         for frame in frames { frame.addResources(to: &resources, counted: &counted) }
-        resources.intermediateTextureBytes += input.preview?.bytes ?? 0
+        resources.intermediateTextureBytes += frameTap?.bytes ?? 0
         return resources
     }
 
@@ -631,9 +674,7 @@ actor RenderCore {
                         serial: UInt64? = nil, crtEnvelope: CRTEnvelope = .identity,
                         presentation: RenderPresentation = RenderPresentation(),
                         screenEffect: CRTScreenEffect = .off, animationClock: Double = 0,
-                        drawableWaitMS: Double = 0, slot index: Int, animatedCount: Int,
-                        preview: PreviewFrameTap? = nil,
-                        surfacePreview: PreviewSurfaceTap? = nil) throws -> Flight {
+                        drawableWaitMS: Double = 0, slot index: Int, animatedCount: Int) throws -> Flight {
         let frame = frames[index]
         var committed = false
         defer { if !committed { free.append(index) } }
@@ -695,14 +736,9 @@ actor RenderCore {
         let pass = MTLRenderPassDescriptor()
         let attachment = pass.colorAttachments[0]!
         let intermediate = (postProcess || frame.hasGlass) ? try frame.sceneTexture(for: target) : nil
-        let tapped = preview?.reserve(target) { try extras.copyScene.get() }
-        let tappedSurface = tapped == nil ? surfacePreview?.reserve(target) { try extras.copyScene.get() } : nil
-        defer {
-            if !committed {
-                if tapped != nil { preview?.finish() }
-                if tappedSurface != nil { surfacePreview?.finish() }
-            }
-        }
+        // A preview shows only what the display shows.
+        let tapped = drawable == nil ? nil : frameTap?.reserve(target) { try extras.copyScene.get() }
+        let tappedSurface = drawable == nil || tapped != nil ? nil : surfaceTap?.reserve(target) { try extras.copyScene.get() }
         let output = tapped?.texture ?? tappedSurface?.texture ?? target
         attachment.texture = intermediate ?? output
         // 3D: one depth attachment for Pass 1 (opaque meshes, depth write) and Pass 2 (layers, glyphs, VFX and
@@ -1121,11 +1157,11 @@ actor RenderCore {
         }
         if let tapped {
             try tapped.present(to: target, on: command)
-            preview?.deliver(after: command)
+            frameTap?.deliver(tapped, after: command)
             stats.drawCallCount += 1
         } else if let tappedSurface {
             try tappedSurface.present(to: target, on: command)
-            surfacePreview?.deliver(frame: tappedSurface, after: command, timestamp: CACurrentMediaTime())
+            surfaceTap?.deliver(tappedSurface, after: command, timestamp: CACurrentMediaTime())
             stats.drawCallCount += 1
         }
         if let drawable {

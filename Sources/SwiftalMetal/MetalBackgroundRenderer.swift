@@ -476,27 +476,28 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
     // MARK: Previews
 
     /// Delivers pixels from this renderer's live drawable path only, including
-    /// post-processing. The callback runs on a private serial queue at up to
-    /// 15 fps. Passing nil or releasing the surface ends delivery.
+    /// post-processing. The callback runs outside the main actor, one call at a
+    /// time and at up to 15 fps. Passing nil or releasing the surface ends delivery;
+    /// only a call that begins at that moment can still come. Do not block in it.
     public func setPreviewFrameHandler(_ handler: (@Sendable (CGImage) -> Void)?) {
         let old = input.preview
         guard handler != nil || old != nil else { return }
-        change { [bell = core.bell] in $0.preview = handler.map { PreviewFrameTap(handler: $0) { bell.ring() } } }
+        change { $0.preview = handler.map { PreviewClient(core: core, $0) } }
         old?.cancel()
     }
 
     /// Delivers zero-copy IOSurface-backed `CVPixelBuffer` frames from this renderer's live
     /// drawable path for hardware video encoders (e.g. VideoToolbox). No CPU pixel copy occurs.
+    /// The callback runs on a thread of Metal and must return at once. Frames that the GPU still draws come after nil too.
+    /// While an image handler is set, it gets a frame first and this one only the frames that the image handler leaves.
     package func setPreviewPixelBufferHandler(maxFPS: Double = 60, inFlightLimit: Int = 2,
                                               _ handler: (@Sendable (SendablePixelBuffer) -> Void)?) {
-        let old = input.surfacePreview
-        guard handler != nil || old != nil else { return }
-        change { [bell = core.bell] in
+        guard handler != nil || input.surfacePreview != nil else { return }
+        change {
             $0.surfacePreview = handler.map {
-                PreviewSurfaceTap(maxFPS: maxFPS, inFlightLimit: inFlightLimit, handler: $0) { bell.ring() }
+                PreviewSurfaceClient(maxFPS: maxFPS, inFlightLimit: inFlightLimit, handler: $0)
             }
         }
-        old?.cancel()
     }
 
     // MARK: Resources and timing

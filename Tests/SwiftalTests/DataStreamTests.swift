@@ -265,13 +265,10 @@ import Testing
         bell.rest()
         stream.push(1)
         #expect(!bell.rise())
-        #expect(!bell.takeFrameRequest())
         stream.removeViewer(bell)
         bell.rest()
         stream.push(1)
         #expect(bell.rise())
-        bell.ring()
-        #expect(bell.takeFrameRequest() && !bell.takeFrameRequest())
     }
 
     /// More than 64 views share places in a stream.

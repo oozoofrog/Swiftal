@@ -451,15 +451,16 @@ private func restSpaces(_ scene: RenderScene, spatial: [String: Transform3D] = [
         clear.styleFlags |= RenderPrimitive.windowGlassBit
         var soft = clear
         soft.param2 = 2
+        let ground = RenderPrimitive(frame: Rect2D(width: 30, height: 30), kind: .roundedRect, fill: .cyan)
         for (panels, expected) in [([small], ["patch", "quarter"]), ([large], ["levels"]), ([large, small], ["levels", "patch", "quarter"]),
                                    ([small], ["patch", "quarter"]), ([soft], ["patch"]), ([clear], []), ([large], ["levels"]), ([], [])] as [([RenderPrimitive], Set<String>)] {
-            let scene = RenderScene(viewport: Size2D(width: 300, height: 280), scale: 1, clearColor: .black, primitives: panels)
+            let scene = RenderScene(viewport: Size2D(width: 300, height: 280), scale: 1, clearColor: .black, primitives: [ground] + panels)
             _ = try await renderer.renderOffscreen(scene: scene)
             #expect(await copies(renderer.core) == expected)
         }
         // Large glass fills each slot. The frames after it all use one.
         func render(_ panels: [RenderPrimitive], effect: CRTScreenEffect = CRTScreenEffect(curvature: 0.035)) async throws {
-            let scene = RenderScene(viewport: Size2D(width: 300, height: 280), scale: 1, clearColor: .black, primitives: panels)
+            let scene = RenderScene(viewport: Size2D(width: 300, height: 280), scale: 1, clearColor: .black, primitives: [ground] + panels)
             _ = try await renderer.renderOffscreen(scene: scene, screenEffect: effect)
         }
         for (panels, expected) in [([small], ["patch", "quarter"]), ([], [])] as [([RenderPrimitive], Set<String>)] {
@@ -484,6 +485,68 @@ private func restSpaces(_ scene: RenderScene, spatial: [String: Transform3D] = [
         #expect(await hasBackdrop(renderer.core) == false)
         await give(back: busy, to: renderer.core)
     }
+
+    /// Behind the first item there is only the clear color. Glass there needs no copy of the picture and no texture for it.
+    @Test func glassThatIsTheFirstItemReadsOnePixel() async throws {
+        func panel(_ profile: GlassProfile, dark: Bool = false, window: Bool = false, group: UInt32 = 0,
+                   _ frame: Rect2D = Rect2D(x: 9, y: 9, width: 200, height: 160)) -> RenderPrimitive {
+            var panel = RenderPrimitive(frame: frame, kind: .glassPanel, cornerRadius: 12, param0: 1)
+            panel.glassProfile = profile
+            panel.glassAppearance = dark ? .dark : .light
+            panel.glassGroup = group
+            if window {
+                panel.styleFlags |= RenderPrimitive.windowGlassBit
+                (panel.param2, panel.param3) = (6, 1)
+            }
+            return panel
+        }
+        let box = RenderPrimitive(frame: Rect2D(x: 40, y: 30, width: 60, height: 50), kind: .roundedRect, fill: .cyan)
+        // Without a pixel of its own, but the glass after it is no longer the first item.
+        let nothing = RenderPrimitive(frame: Rect2D(width: 4, height: 4), kind: .roundedRect)
+        let view = Size2D(width: 220, height: 180)
+        let half = ColorRGBA(r: 0.31, g: 0.62, b: 0.93, a: 0.47)
+        func check(_ name: String, _ items: [RenderPrimitive], color: ColorRGBA = half, in space: Bool = false, copies expected: Set<String> = [],
+                   texture: Bool = false, effect: CRTScreenEffect = .off, envelope: CRTEnvelope = .identity, transition: CRTTransition? = nil) async throws {
+            var pictures = [Raster]()
+            for items in [items, [nothing] + items] {
+                let renderer = try privateRenderer(), isFirst = pictures.isEmpty
+                var scene = RenderScene(viewport: view, scale: 2, clearColor: color, primitives: items)
+                if space {
+                    scene.viewports3D = [Viewport3DInfo(id: "space", groupId: 1, frame: Rect2D(origin: .zero, size: view), depthBuffer: .automatic)]
+                    scene.spatialLayers = [SpatialLayerInfo(id: "layer", viewportID: "space", groupId: 2, frame: Rect2D(origin: .zero, size: view),
+                                                            declared: Transform3D(rotationEuler: SIMD3(0.2, 0.4, 0)), parentGroup: 1)]
+                    for index in scene.primitives.indices { scene.primitives[index].scrollGroup = 2 }
+                }
+                pictures.append(Raster(try await renderer.renderOffscreen(scene: scene, crtEnvelope: envelope, screenEffect: effect, transition: transition,
+                                                                          animationClock: 0.6, glassPointer: Point2D(x: 60, y: 50), glassPressed: true)))
+                if isFirst {
+                    #expect(await copies(renderer.core) == expected, "\(name)")
+                    #expect(await hasPicture(renderer.core) == texture, "\(name)")
+                } else {
+                    #expect(await hasPicture(renderer.core), "\(name)")
+                }
+            }
+            #expect(pictures[0].difference(pictures[1], threshold: 0).count == 0, "\(name)")
+        }
+        for profile in [GlassProfile.macOSRegular, .macOSClear, .iOSRegular, .iOSClear] {
+            for dark in [false, true] { try await check("\(profile) \(dark)", [panel(profile, dark: dark), box]) }
+        }
+        for color in [ColorRGBA.clear, .black, ColorRGBA(r: 2, g: -1, b: 0.5)] { try await check("\(color)", [panel(.macOSRegular)], color: color) }
+        try await check("window", [panel(.macOSRegular, window: true), box])
+        try await check("merged", [panel(.macOSRegular, group: 3, Rect2D(x: 9, y: 9, width: 90, height: 60)),
+                                   panel(.macOSRegular, group: 3, Rect2D(x: 104, y: 9, width: 90, height: 60)), box])
+        try await check("in a layer", [panel(.macOSRegular), box], in: true)
+        try await check("squashed", [panel(.macOSRegular), box], envelope: CRTEnvelope(scaleX: 0.6, scaleY: 0.5))
+        // The second panel reads the first one, and the effect reads the whole picture.
+        try await check("two panels", [panel(.macOSRegular), box, panel(.macOSClear, Rect2D(x: 14, y: 12, width: 180, height: 150))],
+                        copies: ["levels"], texture: true)
+        try await check("effect", [panel(.macOSRegular), box], texture: true, effect: CRTScreenEffect(curvature: 0.035, chromaticAberration: 0, bloom: 0))
+        // The transition draws the clear color as an item of its own.
+        try await check("power on", [panel(.macOSRegular), box], copies: ["levels"], texture: true,
+                        transition: CRTTransition(kind: .powerOn, timeline: GPUTimeline(startTime: 0, duration: 1)))
+    }
+
+    private func hasPicture(_ core: isolated RenderCore) -> Bool { core.frames.contains { $0.intermediate != nil } }
 
     /// Leaves one free slot.
     private func takeSlots(_ core: isolated RenderCore) -> ArraySlice<Int> {

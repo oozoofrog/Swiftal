@@ -2661,7 +2661,8 @@ float4 glassColor(Vertex in, device const Instance *items, constant Uniforms &ba
     if (windowGlass) lens *= s.params.w;
     float2 uv = (in.position.xy - lens) * texel;
     constexpr sampler linearSampler(address::clamp_to_edge, filter::linear);
-    float4 original = scene.read(uint2(in.position.xy));
+    // The picture is one pixel when nothing lies behind the glass.
+    float4 original = scene.read(min(uint2(in.position.xy), uint2(scene.get_width(), scene.get_height()) - 1));
     float4 blurred;
     if (windowGlass) {
         blurred = s.params.z > 0 ? glassBlur(scene, levels, copies, isPatch, uv, texel, s.params.z / px)

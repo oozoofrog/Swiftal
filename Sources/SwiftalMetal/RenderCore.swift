@@ -31,6 +31,8 @@ actor RenderCore {
     private let supportsMemorylessDepth: Bool
 
     private(set) var frames = (0..<3).map { _ in FrameBuffers() }
+    /// The picture behind glass that is the first item of the scene, while there is such glass.
+    private(set) var emptyPixel: (color: SIMD4<UInt8>, texture: MTLTexture)?
     var free = [0, 1, 2]
     private var flights = [Flight?](repeating: nil, count: 3)
     private var sequence: UInt64 = 0
@@ -277,6 +279,7 @@ actor RenderCore {
             frame.dropIntermediate()
             frame.dropDepth()
         }
+        emptyPixel = nil
     }
 
     private func resize(_ layer: CAMetalLayer, to size: CGSize) {
@@ -485,6 +488,7 @@ actor RenderCore {
         var counted = Set<ObjectIdentifier>()
         for frame in frames { frame.addResources(to: &resources, counted: &counted) }
         resources.intermediateTextureBytes += frameTap?.bytes ?? 0
+        resources.intermediateTextureBytes += emptyPixel?.texture.allocatedSize ?? 0
         return (resources, pages)
     }
 
@@ -512,6 +516,7 @@ actor RenderCore {
             reap()
         }
         frames = frames.map { _ in FrameBuffers() }
+        emptyPixel = nil
         if policy == .allRecreatable { atlas = GlyphAtlas() } else { atlas.release() }
     }
 
@@ -525,6 +530,23 @@ actor RenderCore {
             frame.dropIntermediate()
             frame.dropSpatial()
         }
+    }
+
+    /// One pixel with the clear color, rounded as in a pass that clears a texture.
+    private func emptyPicture(_ color: ColorRGBA) throws -> MTLTexture {
+        var values = SIMD4(color.b * color.a, color.g * color.a, color.r * color.a, color.a)
+        values.replace(with: 0, where: values .!= values)
+        let pixel = SIMD4<UInt8>((values.clamped(lowerBound: .zero, upperBound: .one) * 255).rounded(.toNearestOrEven))
+        if let emptyPixel, emptyPixel.color == pixel { return emptyPixel.texture }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
+        withUnsafeBytes(of: pixel) {
+            texture.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 4)
+        }
+        emptyPixel = (pixel, texture)
+        return texture
     }
 
     /// Per-frame: releases CRT intermediates once the post-process is off (3D resources stay).
@@ -847,24 +869,30 @@ actor RenderCore {
         // With a CRT post pass the whole raster is deflected there. Keep the
         // geometry envelope for standalone transitions without a screen effect.
         let tube = power && screenEffect.enabled && !screenEffect.reduceMotion
-        if !postProcess && !frame.hasGlass { dropIntermediateTextures() }
+        // 3D: one depth attachment for Pass 1 (opaque meshes, depth write) and Pass 2 (layers, glyphs, VFX and
+        // 3D lines, depth-tested without writes). 2D scenes keep the depth-free v0.7 pass and pipelines.
+        let spatialScene = scene.has3D
+        let meshes = spatialScene ? presentation.spatial.meshes(for: scene, spaces: spaces, at: animationClock) : []
+        // Behind glass that is the first item there is only the clear color. One pixel holds that picture, and no pass has to end.
+        let empty = !power && meshes.isEmpty && frame.glassBands.first == 0 && frame.linesBefore.first == 0
+            ? try emptyPicture(scene.clearColor) : nil
+        if empty == nil { emptyPixel = nil }
+        /// The number of times that glass reads what this frame has drawn so far.
+        let captures = frame.glassBands.count - (empty == nil ? 0 : 1)
+        if !postProcess && captures == 0 { dropIntermediateTextures() }
         let foregroundID = particles.orbit.x > 0 ? scene.particleAttraction?.foregroundMeshID : nil
         // In all slots, because some rest for long. Commands that the GPU still runs hold their textures.
-        if !frame.hasGlass && foregroundID == nil { for frame in frames { frame.dropBackdrop() } }
-        if !postProcess, frame.glassBands.count == 1 { for frame in frames { frame.setBackdrop(nil) } }
+        if captures == 0 && foregroundID == nil { for frame in frames { frame.dropBackdrop() } }
+        if !postProcess, captures == 1 { for frame in frames { frame.setBackdrop(nil) } }
         var foreground: MTLTexture?
         let pass = MTLRenderPassDescriptor()
         let attachment = pass.colorAttachments[0]!
-        var intermediate = (postProcess || frame.hasGlass) ? try frame.sceneTexture(for: target) : nil
+        var intermediate = (postProcess || captures > 0) ? try frame.sceneTexture(for: target) : nil
         // A preview shows only what the display shows.
         let tapped = drawable == nil ? nil : frameTap?.reserve(target) { try extras.copyScene.get() }
         let tappedSurface = drawable == nil || tapped != nil ? nil : surfaceTap?.reserve(target) { try extras.copyScene.get() }
         let output = tapped?.texture ?? tappedSurface?.texture ?? target
         attachment.texture = intermediate ?? output
-        // 3D: one depth attachment for Pass 1 (opaque meshes, depth write) and Pass 2 (layers, glyphs, VFX and
-        // 3D lines, depth-tested without writes). 2D scenes keep the depth-free v0.7 pass and pipelines.
-        let spatialScene = scene.has3D
-        let meshes = spatialScene ? presentation.spatial.meshes(for: scene, spaces: spaces, at: animationClock) : []
         let depthModes = spatialScene ? scene.viewports3D.map(\.depthBuffer).filter { $0 != .off } : []
         func isOverlay(_ mesh: ResolvedMesh3D) -> Bool {
             !mesh.debugDepth && mesh.reliefInk?.glyphOverlay == true
@@ -873,12 +901,12 @@ actor RenderCore {
         let spatial = useDepth ? try extras.spatial.get() : nil
         let flatSpatial = spatialScene && !useDepth && !meshes.isEmpty ? try extras.flatSpatial.get() : nil
         if useDepth {
-            let memoryless = !frame.hasGlass && supportsMemorylessDepth && !depthModes.contains(.enabled)
+            let memoryless = captures == 0 && supportsMemorylessDepth && !depthModes.contains(.enabled)
             let depth = pass.depthAttachment!
             depth.texture = try frame.depthTexture(for: intermediate ?? target, memoryless: memoryless)
             depth.loadAction = .clear
             depth.clearDepth = 1
-            depth.storeAction = frame.hasGlass ? .store : .dontCare
+            depth.storeAction = captures > 0 ? .store : .dontCare
         } else if frame.depth != nil {
             frame.dropDepth()
         }
@@ -1000,10 +1028,14 @@ actor RenderCore {
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 stats.drawCallCount += 1
                 try bindScene()
+                bindBackdrop(picture, copies: copies)
+                return glass
+            }
+            func bindBackdrop(_ picture: MTLTexture, copies: GlassCopies?) {
+                encoder.setFragmentTexture(picture, index: 0)
                 encoder.setFragmentTexture(copies?.texture ?? picture, index: 1)
                 let table = copies?.table ?? [.zero]
                 encoder.setFragmentBytes(table, length: table.count * MemoryLayout<SIMD4<Float>>.stride, index: 8)
-                return glass
             }
             // Follows the CRT envelope squash.
             func scissor(_ rect: Rect2D) -> MTLScissorRect? {
@@ -1148,8 +1180,13 @@ actor RenderCore {
                     particles.grid.z < Float(ParticleAttraction.absorptionDuration) { continue }
                 if !band.shapes.isEmpty, let shapes = frame.shapes.storage {
                     var state = shapeState
-                    if band.backdrop != .none, let picture = foreground ?? intermediate {
-                        state = try captureBackdrop(picture, for: b)
+                    if band.backdrop != .none, let picture = (b == 0 ? empty : nil) ?? foreground ?? intermediate {
+                        if picture === empty {
+                            state = try extras.glass(depth: useDepth).whole.get()
+                            bindBackdrop(picture, copies: nil)
+                        } else {
+                            state = try captureBackdrop(picture, for: b)
+                        }
                         let contours = frame.glassContours[band.shapes.lowerBound] ?? []
                         var controls = presentation.glassPointer
                         // xy in view points, z = inactive / hover / pressed, w = contour count.

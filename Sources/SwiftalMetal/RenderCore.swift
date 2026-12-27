@@ -31,7 +31,7 @@ actor RenderCore {
     private let supportsMemorylessDepth: Bool
 
     private(set) var frames = (0..<3).map { _ in FrameBuffers() }
-    private var free = [0, 1, 2]
+    var free = [0, 1, 2]
     private var flights = [Flight?](repeating: nil, count: 3)
     private var sequence: UInt64 = 0
     /// Newest frame in `metrics`. Slots do not end in the order of their numbers.
@@ -849,11 +849,13 @@ actor RenderCore {
         let tube = power && screenEffect.enabled && !screenEffect.reduceMotion
         if !postProcess && !frame.hasGlass { dropIntermediateTextures() }
         let foregroundID = particles.orbit.x > 0 ? scene.particleAttraction?.foregroundMeshID : nil
-        if !frame.hasGlass && foregroundID == nil { frame.dropBackdrop() }
+        // In all slots, because some rest for long. Commands that the GPU still runs hold their textures.
+        if !frame.hasGlass && foregroundID == nil { for frame in frames { frame.dropBackdrop() } }
+        if !postProcess, frame.glassBands.count == 1 { for frame in frames { frame.setBackdrop(nil) } }
         var foreground: MTLTexture?
         let pass = MTLRenderPassDescriptor()
         let attachment = pass.colorAttachments[0]!
-        let intermediate = (postProcess || frame.hasGlass) ? try frame.sceneTexture(for: target) : nil
+        var intermediate = (postProcess || frame.hasGlass) ? try frame.sceneTexture(for: target) : nil
         // A preview shows only what the display shows.
         let tapped = drawable == nil ? nil : frameTap?.reserve(target) { try extras.copyScene.get() }
         let tappedSurface = drawable == nil || tapped != nil ? nil : surfaceTap?.reserve(target) { try extras.copyScene.get() }
@@ -953,54 +955,55 @@ actor RenderCore {
                 if let spatial { encoder.setDepthStencilState(spatial.translucent) }
             }
             try bindScene()
-            func captureBackdrop(_ sceneTexture: MTLTexture, for kind: DrawBand.Backdrop) throws {
-                // A glass band above an isolated overlay needs a separate read target.
-                if let foreground, foreground === frame.backdrop { frame.dropBackdrop() }
-                let snapshot = try frame.backdropTexture(for: sceneTexture)
+            /// The copies that the glass of this frame reads.
+            var copyKinds = GlassCopies.Kinds()
+            /// Ends the pass and goes on in another texture, so that glass can read the picture so far.
+            /// Returns the pipeline for the glass.
+            func captureBackdrop(_ picture: MTLTexture, for band: Int) throws -> MTLRenderPipelineState {
+                // After the last glass panel nothing reads the picture again, unless an effect covers the screen.
+                let isLast = band == frame.glassBands.last && !postProcess
+                // Glass above an isolated overlay needs a third texture.
+                if let foreground, foreground === frame.backdrop { frame.setBackdrop(nil) }
+                let next = isLast ? output : try frame.backdropTexture(for: picture)
+                let shaders = extras.glass(depth: useDepth), copy = try shaders.copy.get()
                 encoder.endEncoding()
                 encoding = false
-                // Render passes only: after a blit or a compute pass the driver keeps about 70 MB more while frames are drawn.
-                func draw(_ level: Int, from source: MTLTexture, _ pipeline: SwiftalShaders.Extras.LazyPipeline, steps: Int = 0) throws {
-                    let state = try pipeline.get()
-                    guard let copy = command.makeRenderCommandEncoder(descriptor: frame.backdropLevels[level].pass) else {
-                        throw MetalRenderError.allocation
-                    }
-                    copy.setRenderPipelineState(state)
-                    copy.setFragmentTexture(source, index: 0)
-                    var steps = UInt32(steps)
-                    copy.setFragmentBytes(&steps, length: 4, index: 0)
-                    copy.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                    copy.endEncoding()
-                    stats.drawCallCount += 1
+                var copies: GlassCopies?
+                if case .pyramid(let blur) = frame.bands[band].backdrop {
+                    copies = try frame.drawCopies(of: picture, for: blur, in: blur.space < spaces.count ? spaces[blur.space] : nil,
+                                                  viewport: scene.viewport, viewScale: scene.scale, squash: uniforms.scale,
+                                                  isMoving: power && !tube, command: command, shaders: shaders)
                 }
-                try draw(0, from: sceneTexture, extras.copyScene)
-                let last = frame.backdropLevels.count - 1
-                if case .pyramid(let blur) = kind, last > 0 {
-                    // A pass costs more than its pixels, so draw only the levels that this glass reads.
-                    let space = blur.space < spaces.count ? spaces[blur.space] : nil
-                    // The shader squashes a 3D layer while the screen turns on or off. Then draw each level.
-                    let isMoving = space?.projection != nil && power && !tube
-                    let size = SIMD2(Float(sceneTexture.width), Float(sceneTexture.height)) * uniforms.scale
-                    let pixels = isMoving ? nil : space?.pixelsPerPoint(in: blur.frame, viewScale: scene.scale,
-                                                                        target: size)
-                    let levels = pixels.map { blur.levels(pixelsPerPoint: $0, last: last) } ?? 1...last
-                    var level = 0
-                    while level < levels.upperBound {
-                        // Two steps at once take the GPU as long as one after the other. Three take longer.
-                        let next = level < levels.lowerBound ? min(level + 2, levels.lowerBound) : level + 1
-                        try draw(next, from: frame.backdropLevels[level].view, extras.shrinkScene, steps: next - level)
-                        level = next
-                    }
+                stats.drawCallCount += copies?.drawCount ?? 0
+                copyKinds.formUnion(copies?.kinds ?? [])
+                let glass = try (copies?.kinds.contains(.patch) == true ? shaders.patch : shaders.whole).get()
+                if isLast {
+                    intermediate = nil
+                    if useDepth { pass.depthAttachment.storeAction = .dontCare }
+                } else if foreground != nil {
+                    frame.setBackdrop(picture)
+                    foreground = next
+                } else {
+                    frame.setBackdrop(picture, scene: next)
+                    intermediate = next
                 }
-                attachment.loadAction = .load
+                attachment.texture = next
+                attachment.loadAction = .dontCare
                 if useDepth { pass.depthAttachment.loadAction = .load }
-                guard let next = command.makeRenderCommandEncoder(descriptor: pass) else {
+                guard let resumed = command.makeRenderCommandEncoder(descriptor: pass) else {
                     throw MetalRenderError.allocation
                 }
-                encoder = next
+                encoder = resumed
                 encoding = true
+                encoder.setRenderPipelineState(copy)
+                encoder.setFragmentTexture(picture, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                stats.drawCallCount += 1
                 try bindScene()
-                encoder.setFragmentTexture(snapshot, index: 0)
+                encoder.setFragmentTexture(copies?.texture ?? picture, index: 1)
+                let table = copies?.table ?? [.zero]
+                encoder.setFragmentBytes(table, length: table.count * MemoryLayout<SIMD4<Float>>.stride, index: 8)
+                return glass
             }
             // Scissor of a viewport rect (view points) in device pixels, following the CRT envelope squash.
             func scissor(_ rect: Rect2D) -> MTLScissorRect? {
@@ -1153,9 +1156,8 @@ actor RenderCore {
                     particles.grid.z < Float(ParticleAttraction.absorptionDuration) { continue }
                 if !band.shapes.isEmpty, let shapes = frame.shapes.storage {
                     var state = shapeState
-                    if band.backdrop != .none, let intermediate {
-                        state = try (useDepth ? extras.glassDepth : extras.glass).get()
-                        try captureBackdrop(foreground ?? intermediate, for: band.backdrop)
+                    if band.backdrop != .none, let picture = foreground ?? intermediate {
+                        state = try captureBackdrop(picture, for: b)
                         let contours = frame.glassContours[band.shapes.lowerBound] ?? []
                         var controls = presentation.glassPointer
                         // xy in view points, z = inactive / hover / pressed, w = contour count.
@@ -1220,6 +1222,7 @@ actor RenderCore {
                                                               texture: page?.texture)
                 }
             }
+            for frame in frames { frame.keepCopies(copyKinds) }
             if !meshes.isEmpty { try drawOrderedMeshes(upTo: frame.lineOrder.count) }
             if let focus = presentation.focus {
                 drawOverlay(RenderPrimitive(frame: focus.frame, kind: .roundedRect, borderColor: .cyan,

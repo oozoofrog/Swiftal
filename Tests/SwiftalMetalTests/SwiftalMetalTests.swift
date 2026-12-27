@@ -687,7 +687,7 @@ private struct Pixels {
         panel.glassProfile = .iOSRegular
         scene.primitives.append(panel)
         _ = try await renderer.renderOffscreen(scene: scene)
-        let (copy, differences) = try await pyramid(renderer.core)
+        let (copy, last, differences) = try await pyramid(renderer.core)
         var wrong = 0, colors = Set<UInt32>()
         for y in 0..<height {
             for x in 0..<width {
@@ -698,9 +698,9 @@ private struct Pixels {
             }
         }
         #expect(wrong == 0 && colors.count > 3)
-        #expect(differences.count == min(7, Int.bitWidth - max(width, height).leadingZeroBitCount))
+        #expect(last == min(6, Int.bitWidth - max(width, height).leadingZeroBitCount - 1))
         // Blurs of 5.9 and 16.05 points at 1x are between the levels 2 and 3, and 4 and 5.
-        #expect((2...5).allSatisfy { differences[$0] <= 2 }, "\(differences)")
+        #expect((2...5).allSatisfy { differences[$0] ?? 9 <= 2 }, "\(differences)")
         // On the way to the first level that window glass reads, two steps are made at once.
         for first in 1...5 {
             var window = panel
@@ -709,45 +709,149 @@ private struct Pixels {
             scene.primitives[scene.primitives.count - 1] = window
             await renderer.releaseResources(.allRecreatable)
             _ = try await renderer.renderOffscreen(scene: scene)
-            let (_, differences) = try await pyramid(renderer.core)
-            for level in [first, first + 1] where level < differences.count {
-                #expect(differences[level] <= 2, "level \(level) of \(differences)")
+            let (_, _, differences) = try await pyramid(renderer.core)
+            for level in [first, first + 1] where level <= last {
+                #expect(differences[level] ?? 9 <= 2, "level \(level) of \(differences)")
             }
         }
     }
 
-    /// The bytes of the largest level of the backdrop, and the largest difference of a colour byte for each level.
-    private func pyramid(_ core: isolated RenderCore) throws -> (copy: [UInt8], differences: [Int]) {
-        let texture = try #require(core.frames.lazy.compactMap(\.backdrop).first)
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: texture.pixelFormat, width: texture.width,
-                                                            height: texture.height, mipmapped: true)
-        desc.mipmapLevelCount = texture.mipmapLevelCount
-        let expected = try #require(texture.device.makeTexture(descriptor: desc))
-        let command = try #require(texture.device.makeCommandQueue()?.makeCommandBuffer())
-        let blit = try #require(command.makeBlitCommandEncoder())
-        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, to: expected, destinationSlice: 0, destinationLevel: 0,
-                  sliceCount: 1, levelCount: 1)
-        if expected.mipmapLevelCount > 1 { blit.generateMipmaps(for: expected) }
-        let levels = try (0..<texture.mipmapLevelCount).map { level in
-            let size = MTLSize(width: max(1, texture.width >> level), height: max(1, texture.height >> level), depth: 1)
-            return try [texture, expected].map { source in
-                let bytes = size.width * 4
-                let buffer = try #require(texture.device.makeBuffer(length: bytes * size.height, options: .storageModeShared))
-                blit.copy(from: source, sourceSlice: 0, sourceLevel: level, sourceOrigin: .init(), sourceSize: size, to: buffer,
-                          destinationOffset: 0, destinationBytesPerRow: bytes, destinationBytesPerImage: bytes * size.height)
-                return buffer
+    /// A small panel reads its own parts of the levels. In a small picture the same panel reads whole levels.
+    @Test(arguments: GlassProfile.allCases) func aSmallPanelReadsTheSameLevels(_ profile: GlassProfile) async throws {
+        for (scale, appearance, corner, window, pointer) in [
+            (1, .dark, 50, nil, nil), (2, .light, 50, nil, nil), (2, .dark, 0, nil, nil), (3, .dark, 50, nil, nil),
+            (2, .dark, 40, 3, nil), (1, .dark, 40, 9, nil), (2, .dark, 40, 2, 160)
+        ] as [(Float, GlassAppearance, Float, Float?, Float?)] {
+            var primitives = mosaic(width: 390, height: 390)
+            var panel = RenderPrimitive(frame: Rect2D(x: corner, y: corner, width: 100, height: 44), kind: .glassPanel, cornerRadius: 9, param0: 1)
+            panel.glassProfile = profile
+            panel.glassAppearance = appearance
+            if let window {
+                panel.styleFlags |= RenderPrimitive.windowGlassBit
+                (panel.param2, panel.param3) = (window, 1.5)
+            }
+            primitives.append(panel)
+            var pictures = [Pixels](), patches = [Bool]()
+            for side: Float in [384, 192] {
+                let renderer = try MetalBackgroundRenderer()
+                let scene = RenderScene(viewport: .init(width: side, height: side), scale: scale, clearColor: .black, primitives: primitives)
+                let image = try await renderer.renderOffscreen(scene: scene, glassPointer: pointer.map { Point2D(x: $0, y: 60) }, glassPressed: true)
+                pictures.append(Pixels(image))
+                patches.append(await hasPatch(renderer.core))
+            }
+            // At 1x this profile reads the picture itself, too.
+            #expect(patches == [profile != .iOSClear || scale > 1 || window != nil, false])
+            var worst = 0
+            for y in 0..<Int(150 * scale) {
+                for x in 0..<Int(150 * scale) {
+                    let (a, b) = (pictures[0].rgba(x, y), pictures[1].rgba(x, y))
+                    for shift in [0, 8, 16, 24] { worst = max(worst, abs(Int(a >> shift & 255) - Int(b >> shift & 255))) }
+                }
+            }
+            #expect(worst <= 2, "\(appearance) at \(scale)x, window \(window ?? 0)")
+        }
+    }
+
+    /// Boxes with gaps in many colors.
+    private func mosaic(width: Int, height: Int) -> [RenderPrimitive] {
+        stride(from: 0, to: height, by: 13).flatMap { y in
+            stride(from: 0, to: width, by: 13).map { x in
+                let i = y / 13 * 30 + x / 13
+                return RenderPrimitive(frame: Rect2D(x: Float(x), y: Float(y), width: 12, height: 9), kind: .roundedRect,
+                                       fill: ColorRGBA(r: Float(i % 3) / 2, g: Float(i % 5) / 4, b: Float(i % 7) / 6))
+            }
+        }
+    }
+
+    private func hasPatch(_ core: isolated RenderCore) -> Bool { core.frames.contains { $0.glassPatch != nil } }
+
+    /// The parts of the levels are those of the picture that a blit and `generateMipmaps` give, also for odd sizes and at an edge.
+    @Test(arguments: [(384, 384), (385, 387), (511, 257), (257, 639)]) func partsOfLevelsMatchABlit(_ width: Int, _ height: Int) async throws {
+        for (x, y) in [(120, 90), (0, 0), (width - 30, height - 12)] {
+            for radius: Float in [2.4, 5, 10, 21, 45] {
+                let renderer = try MetalBackgroundRenderer()
+                var panel = RenderPrimitive(frame: Rect2D(x: Float(x), y: Float(y), width: 30, height: 12), kind: .glassPanel, param0: 1, param2: radius)
+                panel.glassProfile = .iOSRegular
+                panel.styleFlags |= RenderPrimitive.windowGlassBit
+                _ = try await renderer.renderOffscreen(scene: RenderScene(
+                    viewport: .init(width: Float(width), height: Float(height)), scale: 1, clearColor: .black,
+                    primitives: mosaic(width: width, height: height) + [panel]))
+                let blur = try #require(GlassBlur(panel)), size = SIMD2(width, height)
+                let part = try #require(blur.part(of: size, in: .identity, viewport: .init(width: Float(width), height: Float(height)),
+                                                  pixelsPerPoint: 1...1, viewScale: 1))
+                let patch = GlassPatch(part, of: size, levels: blur.levels(pixelsPerPoint: 1...1, last: 6), last: 6)
+                let differences = try await self.differences(of: patch, renderer.core)
+                #expect(differences.count >= 2 && differences.allSatisfy { $0 <= 2 }, "\(x) \(y) blur \(radius): \(differences)")
+            }
+        }
+    }
+
+    /// The largest difference of a colour byte for each part, and for the part of level 2 when there is one.
+    private func differences(of patch: GlassPatch, _ core: isolated RenderCore) throws -> [Int] {
+        let frame = try #require(core.frames.first { $0.glassPatch != nil })
+        let picture = try #require(frame.intermediate), device = picture.device
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: picture.pixelFormat, width: picture.width, height: picture.height, mipmapped: true)
+        let expected = try #require(device.makeTexture(descriptor: desc))
+        let command = try #require(device.makeCommandQueue()?.makeCommandBuffer()), blit = try #require(command.makeBlitCommandEncoder())
+        blit.copy(from: picture, sourceSlice: 0, sourceLevel: 0, to: expected, destinationSlice: 0, destinationLevel: 0, sliceCount: 1, levelCount: 1)
+        blit.generateMipmaps(for: expected)
+        func read(_ texture: MTLTexture, _ level: Int, at origin: SIMD2<Int>, _ size: SIMD2<Int>) throws -> MTLBuffer {
+            let buffer = try #require(device.makeBuffer(length: size.x * size.y * 4, options: .storageModeShared))
+            blit.copy(from: texture, sourceSlice: 0, sourceLevel: level, sourceOrigin: MTLOrigin(x: origin.x, y: origin.y, z: 0),
+                      sourceSize: MTLSize(width: size.x, height: size.y, depth: 1), to: buffer, destinationOffset: 0,
+                      destinationBytesPerRow: size.x * 4, destinationBytesPerImage: buffer.length)
+            return buffer
+        }
+        var pairs = [(MTLBuffer, MTLBuffer)]()
+        for (texture, parts) in [(frame.glassPatch, patch.parts), (frame.glassQuarter, patch.quarter.map { [$0] } ?? [])] {
+            for part in parts {
+                pairs.append((try read(try #require(texture), 0, at: part.place, part.size), try read(expected, part.level, at: part.origin, part.size)))
             }
         }
         blit.endEncoding()
         command.commit()
         command.waitUntilCompleted()
         #expect(command.status == .completed)
-        let copy = [UInt8](UnsafeRawBufferPointer(start: levels[0][0].contents(), count: levels[0][0].length))
-        return (copy, levels.map { pair in
-            zip(UnsafeRawBufferPointer(start: pair[0].contents(), count: pair[0].length),
-                UnsafeRawBufferPointer(start: pair[1].contents(), count: pair[1].length))
+        return pairs.map { drawn, expected in
+            zip(UnsafeRawBufferPointer(start: drawn.contents(), count: drawn.length), UnsafeRawBufferPointer(start: expected.contents(), count: expected.length))
                 .reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) }
-        })
+        }
+    }
+
+    /// The bytes of the picture behind the last glass, and the largest difference of a colour byte for each smaller level.
+    private func pyramid(_ core: isolated RenderCore) throws -> (picture: [UInt8], last: Int, differences: [Int: Int]) {
+        let frame = try #require(core.frames.first { $0.glassLevels != nil })
+        let texture = try #require(frame.intermediate), levels = try #require(frame.glassLevels)
+        let last = GlassLevels.last(for: texture)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: texture.pixelFormat, width: texture.width,
+                                                            height: texture.height, mipmapped: true)
+        desc.mipmapLevelCount = last + 1
+        let expected = try #require(texture.device.makeTexture(descriptor: desc))
+        let command = try #require(texture.device.makeCommandQueue()?.makeCommandBuffer())
+        let blit = try #require(command.makeBlitCommandEncoder())
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, to: expected, destinationSlice: 0, destinationLevel: 0,
+                  sliceCount: 1, levelCount: 1)
+        blit.generateMipmaps(for: expected)
+        func read(_ source: MTLTexture, _ level: Int) throws -> MTLBuffer {
+            let size = MTLSize(width: max(1, texture.width >> level), height: max(1, texture.height >> level), depth: 1)
+            let bytes = size.width * 4
+            let buffer = try #require(texture.device.makeBuffer(length: bytes * size.height, options: .storageModeShared))
+            blit.copy(from: source, sourceSlice: 0, sourceLevel: source === levels.texture ? level - levels.first : level, sourceOrigin: .init(), sourceSize: size,
+                      to: buffer, destinationOffset: 0, destinationBytesPerRow: bytes, destinationBytesPerImage: bytes * size.height)
+            return buffer
+        }
+        let picture = try read(texture, 0)
+        let pairs = try (levels.first...last).map { (level: $0, drawn: try read(levels.texture, $0), expected: try read(expected, $0)) }
+        blit.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        #expect(command.status == .completed)
+        return ([UInt8](UnsafeRawBufferPointer(start: picture.contents(), count: picture.length)), last,
+                Dictionary(uniqueKeysWithValues: pairs.map { level, drawn, expected in
+                    (level, zip(UnsafeRawBufferPointer(start: drawn.contents(), count: drawn.length),
+                                UnsafeRawBufferPointer(start: expected.contents(), count: expected.length))
+                        .reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) })
+                }))
     }
 
     @Test func glassBridgeRespondsToSpacingAndGroup() async throws {
@@ -2225,16 +2329,18 @@ extension SwiftalMetalTests {
         #expect(gone.size == small && gone.textures == 0)
         let (old, new) = await (began.value.textures, kept.value.textures)
         // Slow frames can use a second and a third set of buffers later, so those start without a texture.
-        #expect(old.contains { $0 != nil } && zip(old, new).allSatisfy { $0 == nil || $0 === $1 })
+        #expect(old.contains { !$0.isEmpty })
+        #expect(zip(old, new).allSatisfy { old, new in old.allSatisfy { texture in new.contains { $0 === texture } } })
     }
 
     /// Holds the textures, so a new one cannot get the address of an old one.
     private struct Backdrops: @unchecked Sendable {
-        let textures: [(any MTLTexture)?]
+        let textures: [[any MTLTexture]]
     }
 
+    /// Each glass panel but the last one swaps the first two.
     private func backdrops(_ core: isolated RenderCore) -> Backdrops {
-        Backdrops(textures: core.frames.map(\.backdrop))
+        Backdrops(textures: core.frames.map { [$0.intermediate, $0.backdrop, $0.glassLevels?.texture].compactMap { $0 } })
     }
 
     /// The main thread never suspends while the window is open, as in `displayDriverSurvivesMainActorStall`.

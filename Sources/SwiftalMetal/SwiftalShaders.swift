@@ -315,9 +315,20 @@ struct SwiftalShaders {
         }
         typealias LazyPipeline = Lazy<MTLRenderPipelineState>
 
-        let morph, morphDepth, glass, glassDepth, copyScene, shrinkScene, attraction, tileRays, glyphDepth, glyphSurface, image: LazyPipeline
+        /// The pipelines of glass panels.
+        struct Glass {
+            /// Glass that reads whole levels, and glass that reads the parts in a `GlassPatch`.
+            let whole, patch: LazyPipeline
+            /// `copy` begins the pass of the picture after a panel. The others draw smaller copies.
+            let copy, shrink, shrinkPatch: LazyPipeline
+        }
+
+        let morph, morphDepth, copyScene, attraction, tileRays, glyphDepth, glyphSurface, image: LazyPipeline
         let spatial: Lazy<Spatial>
         let flatSpatial: Lazy<FlatSpatial>
+        private let glass, glassDepth: Glass
+
+        func glass(depth: Bool) -> Glass { depth ? glassDepth : glass }
 
         /// Pipelines of images, morphs and 3D scenes that this view compiled.
         var count: Int {
@@ -330,22 +341,27 @@ struct SwiftalShaders {
             func pipeline(_ vertex: String, _ fragment: String?, blend: Bool = true, depth: Bool = false) throws -> MTLRenderPipelineState {
                 try Recipe(vertex, fragment, blend: blend, depth: depth).compile(from: library)
             }
-            // The first glass panel also needs the passes that copy the scene behind it.
-            let copy = Recipe("screenVertex", "copyScene", blend: false), shrink = Recipe("screenVertex", "shrinkScene", blend: false)
-            func glassPipeline(depth: Bool) throws -> MTLRenderPipelineState {
-                SwiftalShaders.prepare([copy, shrink], from: library)
-                return try pipeline("shapeVertex", "glassFragment", blend: false, depth: depth)
-            }
             morph = LazyPipeline { try pipeline("morphVertex", "morphFragment") }
             morphDepth = LazyPipeline { try pipeline("morphVertex", "morphFragment", depth: true) }
-            glass = LazyPipeline { try glassPipeline(depth: false) }
-            glassDepth = LazyPipeline { try glassPipeline(depth: true) }
+            let shrink = Recipe("screenVertex", "shrinkScene", blend: false), shrinkPatch = Recipe("screenVertex", "shrinkPatch", blend: false)
+            let (levels, parts) = (LazyPipeline { try shrink.compile(from: library) }, LazyPipeline { try shrinkPatch.compile(from: library) })
+            func glass(depth: Bool) -> Glass {
+                let whole = Recipe("shapeVertex", "glassFragment", blend: false, depth: depth), patch = Recipe("shapeVertex", "glassPatch", blend: false, depth: depth)
+                let copy = Recipe("screenVertex", "copyScene", blend: false, depth: depth)
+                return Glass(whole: LazyPipeline { try whole.compile(from: library) }, patch: LazyPipeline { try patch.compile(from: library) },
+                             copy: LazyPipeline {
+                                 // The first panel needs `copy` first. A task compiles the others at the same time, from the last one on.
+                                 SwiftalShaders.prepare([patch, shrinkPatch, whole, shrink], from: library)
+                                 return try copy.compile(from: library)
+                             }, shrink: levels, shrinkPatch: parts)
+            }
+            self.glass = glass(depth: false)
+            glassDepth = glass(depth: true)
             glyphDepth = LazyPipeline { try pipeline("mesh3DVertex", nil, blend: false, depth: true) }
             glyphSurface = LazyPipeline { try pipeline("mesh3DVertex", "mesh3DFragment", depth: true) }
             attraction = LazyPipeline { try pipeline("particleVertex", "particleInk") }
             tileRays = LazyPipeline { try pipeline("tileRayVertex", "tileRayInk") }
-            copyScene = LazyPipeline { try copy.compile(from: library) }
-            shrinkScene = LazyPipeline { try shrink.compile(from: library) }
+            copyScene = LazyPipeline { try pipeline("screenVertex", "copyScene", blend: false) }
             image = LazyPipeline { try pipeline("shapeVertex", "image") }
             spatial = Lazy {
                 func depthState(write: Bool) throws -> MTLDepthStencilState {

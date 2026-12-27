@@ -337,12 +337,177 @@ private func restSpaces(_ scene: RenderScene, spatial: [String: Transform3D] = [
         #expect(draws[1] - draws[0] == 4)
     }
 
+    /// A small panel reads parts of the levels. With whole levels the picture is the same.
+    @Test func partsOfLevelsGiveTheSamePicture() async throws {
+        func panel(_ frame: Rect2D, window blur: Float? = nil, lens: Float = 0) -> RenderPrimitive {
+            var panel = RenderPrimitive(frame: frame, kind: .glassPanel, cornerRadius: min(4, frame.height / 4), param0: 1)
+            panel.glassProfile = .macOSRegular
+            panel.glassAppearance = .dark
+            if let blur {
+                panel.styleFlags |= RenderPrimitive.windowGlassBit
+                (panel.param2, panel.param3) = (blur, lens)
+            }
+            return panel
+        }
+        func scene(_ width: Float, _ height: Float, scale: Float = 1, step: Float = 9, _ panels: RenderPrimitive...) -> RenderScene {
+            let boxes = stride(from: 0, to: width * height / (step * step), by: 1).map { i in
+                RenderPrimitive(frame: Rect2D(x: i.truncatingRemainder(dividingBy: (width / step).rounded(.up)) * step,
+                                              y: (i / (width / step).rounded(.up)).rounded(.down) * step, width: 0.8 * step, height: 0.6 * step),
+                                kind: .roundedRect, fill: ColorRGBA(r: Float(Int(i) % 3) / 2, g: Float(Int(i) % 5) / 4, b: Float(Int(i) % 7) / 6))
+            }
+            return RenderScene(viewport: Size2D(width: width, height: height), scale: scale, clearColor: .black, primitives: boxes + panels)
+        }
+        @discardableResult
+        func check(_ name: String, _ scene: RenderScene, usesPatch: Bool, envelope: CRTEnvelope = .identity, transition: CRTTransition? = nil,
+                   effect: CRTScreenEffect = .off, pointer: Point2D? = nil) async throws -> Raster {
+            var pictures = [Raster](), patches = [Bool]()
+            for allowed in [true, false] {
+                let renderer = try privateRenderer()
+                await allowPatches(renderer.core, allowed)
+                pictures.append(Raster(try await renderer.renderOffscreen(scene: scene, crtEnvelope: envelope, screenEffect: effect,
+                                                                          transition: transition, animationClock: 0.6,
+                                                                          glassPointer: pointer, glassPressed: pointer != nil)))
+                patches.append(await copies(renderer.core).contains("patch"))
+            }
+            #expect(patches == [usesPatch, false], "\(name)")
+            #expect(pictures[0].difference(pictures[1], threshold: 2).count == 0, "\(name)")
+            return pictures[0]
+        }
+        let small = panel(Rect2D(x: 90, y: 70, width: 44, height: 18))
+        try await check("flat", scene(300, 280, small), usesPatch: true)
+        // `quarter` and the part of level 2 are the same 3 by 3 pixels.
+        try await check("tiny picture", scene(15, 15, step: 3, panel(Rect2D(width: 0.6, height: 0.6), window: 3.45)), usesPatch: true)
+        // The border of a pixel around the panel is 32 pixels wide on the screen.
+        var wide = panel(Rect2D(x: 199, y: 140, width: 2, height: 20), window: 2)
+        wide.scrollGroup = 2
+        var layer = scene(400, 300, wide)
+        layer.viewports3D = [Viewport3DInfo(id: "space", groupId: 1, frame: Rect2D(width: 400, height: 300))]
+        layer.spatialLayers = [SpatialLayerInfo(id: "layer", viewportID: "space", groupId: 2, frame: Rect2D(x: 190, y: 100, width: 20, height: 100),
+                                                declared: Transform3D(scale: SIMD3(32, 1, 1)), parentGroup: 1)]
+        try await check("a layer 32 times as wide", layer, usesPatch: true)
+        // The view of a projection is never narrower than a point.
+        var narrow = panel(Rect2D(x: 0.375, y: 1, width: 0.125, height: 0.25), window: 0.03125)
+        narrow.scrollGroup = 1
+        var view = scene(0.5, 4, scale: 128, step: 0.03, narrow)
+        view.viewports3D = [Viewport3DInfo(id: "space", groupId: 1, frame: Rect2D(width: 1, height: 4))]
+        try await check("a view narrower than a point", view, usesPatch: true)
+        // For the lens this panel is a pixel wide.
+        var thin = panel(Rect2D(x: 512.375, y: 496, width: 0.125, height: 32), window: 2, lens: 32)
+        thin.glassProfile = .macOSClear
+        try await check("a panel thinner than a pixel", scene(1024, 1024, thin), usesPatch: true, pointer: Point2D(x: 466.5, y: 512.5))
+        // No pixel shows this panel.
+        try await check("far away", scene(300, 280, panel(Rect2D(x: 1e20, y: -1e20, width: 44, height: 18))), usesPatch: true)
+        // The shader changes the size of the picture.
+        try await check("squashed", scene(300, 280, small), usesPatch: false, envelope: CRTEnvelope(scaleX: 0.6, scaleY: 0.5))
+        for kind in [CRTTransitionKind.powerOn, .powerOff] {
+            try await check("\(kind)", scene(300, 280, small), usesPatch: false,
+                            transition: CRTTransition(kind: kind, timeline: GPUTimeline(startTime: 0, duration: 1)))
+        }
+        // The effect draws the last picture, also when a glass panel is the last one before it.
+        let effect = CRTScreenEffect(curvature: 0.035, chromaticAberration: 0, bloom: 0)
+        let curved = try await check("effect", scene(300, 280, small), usesPatch: true, effect: effect)
+        let plain = Raster(try await privateRenderer().renderOffscreen(scene: scene(300, 280), screenEffect: effect))
+        #expect((160..<280).allSatisfy { y in (0..<300).allSatisfy { x in curved.rgb(x, y) == plain.rgb(x, y) } })
+    }
+
+    /// The view can have another size than its target while a window changes its size.
+    @Test func aPartFollowsTheSizeOfTheTarget() throws {
+        var panel = RenderPrimitive(frame: Rect2D(x: 40, y: 30, width: 20, height: 10), kind: .glassPanel, param0: 1)
+        panel.glassProfile = .iOSClear
+        let blur = try #require(GlassBlur(panel)), view = Size2D(width: 100, height: 100)
+        func part(_ width: Int, _ height: Int) throws -> Rect2D {
+            try #require(blur.part(of: SIMD2(width, height), in: .identity, viewport: view, pixelsPerPoint: 1...1, viewScale: 1))
+        }
+        let same = try part(100, 100), other = try part(400, 200)
+        // The same reach, around a panel that is 4 times as wide and 2 times as high. The border of a point grows with it.
+        let reach = 39 - same.x
+        #expect(abs(other.x - (4 * 39 - reach)) < 0.01 && abs(other.width - (4 * 22 + 2 * reach)) < 0.01)
+        #expect(abs(other.y - (2 * 29 - reach)) < 0.01 && abs(other.height - (2 * 12 + 2 * reach)) < 0.01)
+    }
+
+    /// A frame keeps only the copies that its own panels read.
+    @Test func copiesOfAnotherKindAreReleased() async throws {
+        let renderer = try privateRenderer()
+        func panel(_ width: Float, _ height: Float) -> RenderPrimitive {
+            var panel = RenderPrimitive(frame: Rect2D(x: 9, y: 9, width: width, height: height), kind: .glassPanel, param0: 1)
+            panel.glassProfile = .macOSRegular
+            return panel
+        }
+        let small = panel(40, 20), large = panel(280, 260)
+        var clear = small
+        clear.styleFlags |= RenderPrimitive.windowGlassBit
+        var soft = clear
+        soft.param2 = 2
+        for (panels, expected) in [([small], ["patch", "quarter"]), ([large], ["levels"]), ([large, small], ["levels", "patch", "quarter"]),
+                                   ([small], ["patch", "quarter"]), ([soft], ["patch"]), ([clear], []), ([large], ["levels"]), ([], [])] as [([RenderPrimitive], Set<String>)] {
+            let scene = RenderScene(viewport: Size2D(width: 300, height: 280), scale: 1, clearColor: .black, primitives: panels)
+            _ = try await renderer.renderOffscreen(scene: scene)
+            #expect(await copies(renderer.core) == expected)
+        }
+        // Large glass fills each slot. The frames after it all use one.
+        func render(_ panels: [RenderPrimitive], effect: CRTScreenEffect = CRTScreenEffect(curvature: 0.035)) async throws {
+            let scene = RenderScene(viewport: Size2D(width: 300, height: 280), scale: 1, clearColor: .black, primitives: panels)
+            _ = try await renderer.renderOffscreen(scene: scene, screenEffect: effect)
+        }
+        for (panels, expected) in [([small], ["patch", "quarter"]), ([], [])] as [([RenderPrimitive], Set<String>)] {
+            for count in 1...3 {
+                try await render([large, small])
+                #expect(await turnSlots(renderer.core) == count)
+            }
+            try await render(panels)
+            #expect(await copies(renderer.core) == expected)
+        }
+        #expect(await hasBackdrop(renderer.core) == false)
+        // The GPU still reads two of the slots. They let go too, because no other frame has to follow.
+        for _ in 1...3 {
+            try await render([large, small])
+            _ = await turnSlots(renderer.core)
+        }
+        #expect(await hasBackdrop(renderer.core))
+        let busy = await takeSlots(renderer.core)
+        // Without an effect the last panel goes straight to the screen, and nothing reads the picture again.
+        try await render([small], effect: .off)
+        #expect(await copies(renderer.core) == ["patch", "quarter"])
+        #expect(await hasBackdrop(renderer.core) == false)
+        await give(back: busy, to: renderer.core)
+    }
+
+    /// Leaves one free slot.
+    private func takeSlots(_ core: isolated RenderCore) -> ArraySlice<Int> {
+        defer { core.free = [core.free[0]] }
+        return core.free.dropFirst()
+    }
+
+    private func give(back slots: ArraySlice<Int>, to core: isolated RenderCore) { core.free += slots }
+
+    private func hasBackdrop(_ core: isolated RenderCore) -> Bool { core.frames.contains { $0.backdrop != nil } }
+
+    /// The next frame takes another slot. Returns the number of slots with levels.
+    private func turnSlots(_ core: isolated RenderCore) -> Int {
+        core.free.insert(core.free.removeLast(), at: 0)
+        return core.frames.count { $0.glassLevels != nil }
+    }
+
+    private func allowPatches(_ core: isolated RenderCore, _ allowed: Bool) { for frame in core.frames { frame.allowsPatches = allowed } }
+
+    private func copies(_ core: isolated RenderCore) -> Set<String> {
+        core.frames.reduce(into: []) { names, frame in
+            if frame.glassLevels != nil { names.insert("levels") }
+            if frame.glassPatch != nil { names.insert("patch") }
+            if frame.glassQuarter != nil { names.insert("quarter") }
+        }
+    }
+
     private func fillBackdrops(_ core: isolated RenderCore, gray: Double) throws {
-        let levels = core.frames.filter { $0.backdrop != nil }.map(\.backdropLevels)
-        #expect(levels.count == 1)
+        var passes = core.frames.compactMap(\.glassLevels).flatMap(\.passes).map(\.pass)
+        for patch in core.frames.flatMap({ [$0.glassPatch, $0.glassQuarter].compactMap { $0 } }) {
+            passes.append(MTLRenderPassDescriptor())
+            passes.last?.colorAttachments[0].texture = patch
+            passes.last?.colorAttachments[0].storeAction = .store
+        }
         let command = try #require(core.context.device.makeCommandQueue()?.makeCommandBuffer())
-        for level in levels.joined() {
-            let pass = try #require(level.pass.copy() as? MTLRenderPassDescriptor)
+        for original in passes {
+            let pass = try #require(original.copy() as? MTLRenderPassDescriptor)
             pass.colorAttachments[0].loadAction = .clear
             pass.colorAttachments[0].clearColor = MTLClearColorMake(gray, gray, gray, gray)
             try #require(command.makeRenderCommandEncoder(descriptor: pass)).endEncoding()

@@ -2479,6 +2479,41 @@ fragment float4 shrinkScene(float4 pixel [[position]], texture2d<float> larger [
     return sum;
 }
 
+// A part of a level, up to 4 levels below the source, which holds the picture or a part of another level (`GlassPatch`).
+// It reads the pixels that the steps above read one after the other.
+struct Shrink { uint2 size; uint level, from; float2 back, shift; float4 box; };
+fragment float4 shrinkPatch(float4 pixel [[position]], texture2d<float> source [[texture(0)]],
+                            constant Shrink &to [[buffer(0)]]) {
+    constexpr sampler linear(coord::pixel, filter::linear, address::clamp_to_edge);
+    float2 at[8], share[8], size = float2(max(to.size >> to.level, 1u));
+    at[0] = pixel.xy + to.back;
+    share[0] = 1;
+    uint count = 1;
+    for (uint level = to.level; level > to.from; --level) {
+        float2 next = float2(max(to.size >> (level - 1), 1u));
+        if (level - 1 == to.from) {
+            for (uint i = 0; i < count; ++i) at[i] *= next / size;
+            break;
+        }
+        for (uint i = count; i-- > 0;) {
+            float2 middle = at[i] / size * next - .5f, low = floor(middle), part = middle - low;
+            at[2*i+1] = min(low + 1, next - 1) + .5f;
+            share[2*i+1] = share[i] * part;
+            at[2*i] = max(low, 0.f) + .5f;
+            share[2*i] = share[i] * (1 - part);
+        }
+        count *= 2;
+        size = next;
+    }
+    float4 sum = 0;
+    for (uint y = 0; y < count; ++y) {
+        for (uint x = 0; x < count; ++x) {
+            sum += share[x].x * share[y].y * source.sample(linear, clamp(float2(at[x].x, at[y].y) + to.shift, to.box.xy, to.box.zw));
+        }
+    }
+    return sum;
+}
+
 // Independent fits to phase and contrast probes. All distances are local points.
 // SwiftalCore.GlassProfile: 0 explicit, 1/2 macOS regular/clear, 3/4 iOS regular/clear.
 float glassCap(float inset, float width) {
@@ -2510,36 +2545,63 @@ float glassDisplacement(uint profile, bool dark, float inset, float side, float 
 
 // Filter around the displaced coordinate, never around the glyphs above it.
 // A tent across adjacent mip texels avoids sparse rings at large radii.
-float4 glassBlur(texture2d<float> scene, float2 uv, float2 texel, float sigmaPixels) {
+float4 glassTent(texture2d<float> picture, float2 uv, float2 step, float lod) {
     constexpr sampler pyramid(address::clamp_to_edge, filter::linear, mip_filter::linear);
-    float lod = log2(max(1.f, 1.2f * sigmaPixels));
-    float2 step = texel * (1.1f * sigmaPixels);
     float4 sum = 0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             float weight = (x == 0 ? .5f : .25f) * (y == 0 ? .5f : .25f);
-            sum += weight * scene.sample(pyramid, uv + float2(x,y) * step, level(lod));
+            sum += weight * picture.sample(pyramid, uv + float2(x,y) * step, level(lod));
         }
     }
     return sum;
 }
+// The same for a level of which `levels` holds a part.
+float4 glassTent(texture2d<float> levels, constant float4 *part, float2 uv, float2 step) {
+    constexpr sampler linear(coord::pixel, address::clamp_to_edge, filter::linear);
+    float2 middle = uv * part[0].xy + part[0].zw;
+    step *= part[0].xy;
+    float4 sum = 0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float weight = (x == 0 ? .5f : .25f) * (y == 0 ? .5f : .25f);
+            sum += weight * levels.sample(linear, clamp(middle + float2(x,y) * step, part[1].xy, part[1].zw));
+        }
+    }
+    return sum;
+}
+float4 glassBlur(texture2d<float> scene, texture2d<float> levels, constant float4 *copies, bool isPatch,
+                 float2 uv, float2 texel, float sigmaPixels) {
+    float lod = log2(max(1.f, 1.2f * sigmaPixels)), first = copies[0].x;
+    float2 step = texel * (1.1f * sigmaPixels);
+    if (isPatch) {
+        // Here the first entry is the last level of the scene.
+        lod = min(lod, first);
+        uint level = clamp(uint(lod), 1u, 5u);
+        return mix(glassTent(levels, copies + 2*level, uv, step), glassTent(levels, copies + 2*level + 2, uv, step), saturate(lod - level));
+    }
+    if (first > 0 && lod >= 1) return glassTent(levels, uv, step, lod - first);
+    // Below level 1 the scene itself is a part of the mix.
+    float4 sharp = glassTent(scene, uv, step, 0);
+    return first > 0 ? mix(sharp, glassTent(levels, uv, step, 0), lod) : sharp;
+}
 
-float4 glassFace(texture2d<float> scene, float2 uv, float2 texel, uint profile,
-                 bool dark, float side, float px) {
+float4 glassFace(texture2d<float> scene, texture2d<float> levels, constant float4 *copies, bool isPatch, float2 uv, float2 texel,
+                 uint profile, bool dark, float side, float px) {
     float4 face;
     float gain, bias;
     if (profile == 2 || profile == 4) {
         float sigma = profile == 2 ? clamp(side * .19f, 9.3f, 18.7f) : 1.35f;
-        face = glassBlur(scene, uv, texel, sigma / px);
+        face = glassBlur(scene, levels, copies, isPatch, uv, texel, sigma / px);
         // The clear UIKit probe was unchanged between light and dark.
         gain = profile == 2 ? (dark ? .71f : .68f) : .948f;
         bias = profile == 2 ? (dark ? .098f : .277f) : .128f;
     } else {
         // Regular retains some fine contrast even at its broadest diffusion.
         bool mobile = profile == 3;
-        float4 fine = glassBlur(scene, uv, texel, (mobile ? 5.9f : 4.f) / px);
+        float4 fine = glassBlur(scene, levels, copies, isPatch, uv, texel, (mobile ? 5.9f : 4.f) / px);
         float sigma = mobile ? 16.05f : (dark ? 10.f : min(13.5f, 10 + .025f * side));
-        float4 broad = glassBlur(scene, uv, texel, sigma / px);
+        float4 broad = glassBlur(scene, levels, copies, isPatch, uv, texel, sigma / px);
         face = mix(fine, broad, mobile ? .71f : .64f);
         gain = mobile ? (dark ? .355f : .457f) : (dark ? .707f : .525f);
         bias = mobile ? (dark ? .265f : .565f) : (dark ? .113f : .405f);
@@ -2554,12 +2616,9 @@ float4 glassFace(texture2d<float> scene, float2 uv, float2 texel, uint profile,
 }
 
 // Replace the covered backdrop, including its alpha. Source-over would composite it twice.
-fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
-                              constant Uniforms &base [[buffer(2)]], constant Presentation &anim [[buffer(3)]],
-                              constant Space *spaces [[buffer(4)]], constant SpatialLayer *layers [[buffer(5)]],
-                              constant float4 &pointer [[buffer(6)]],
-                              device const float4 *contours [[buffer(7)]],
-                              texture2d<float> scene [[texture(0)]]) {
+float4 glassColor(Vertex in, device const Instance *items, constant Uniforms &base, constant Presentation &anim,
+                  constant Space *spaces, constant SpatialLayer *layers, float4 pointer, device const float4 *contours,
+                  constant float4 *copies, bool isPatch, texture2d<float> scene, texture2d<float> levels) {
     Instance s = items[in.index];
     Uniforms u = envelope(base,anim);
     float2 dx = dfdx(in.point), dy = dfdy(in.point);
@@ -2605,10 +2664,10 @@ fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *ite
     float4 original = scene.read(uint2(in.position.xy));
     float4 blurred;
     if (windowGlass) {
-        blurred = s.params.z > 0 ? glassBlur(scene, uv, texel, s.params.z / px)
+        blurred = s.params.z > 0 ? glassBlur(scene, levels, copies, isPatch, uv, texel, s.params.z / px)
                                  : scene.sample(linearSampler, uv, level(0));
     } else if (profile != 0) {
-        blurred = glassFace(scene, uv, texel, profile, dark, side, px);
+        blurred = glassFace(scene, levels, copies, isPatch, uv, texel, profile, dark, side, px);
     } else {
         blurred = scene.sample(linearSampler, uv, level(0));
     }
@@ -2660,6 +2719,25 @@ fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *ite
     float glint = hover * (.15f + .55f * edge) + press * (.23f + .27f * exp(-abs(distanceToPointer - 23.f)*.35f));
     float shine = saturate(glint * strength * saturate(s.params.x) * u.alpha);
     return mix(result, float4(.88f,.96f,1,1), shine);
+}
+
+// `copies[0].x` is the first level that `levels` holds, or 0 when it holds none.
+fragment float4 glassFragment(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
+                              constant Uniforms &base [[buffer(2)]], constant Presentation &anim [[buffer(3)]],
+                              constant Space *spaces [[buffer(4)]], constant SpatialLayer *layers [[buffer(5)]],
+                              constant float4 &pointer [[buffer(6)]], device const float4 *contours [[buffer(7)]],
+                              constant float4 *copies [[buffer(8)]],
+                              texture2d<float> scene [[texture(0)]], texture2d<float> levels [[texture(1)]]) {
+    return glassColor(in, items, base, anim, spaces, layers, pointer, contours, copies, false, scene, levels);
+}
+// Glass on a small panel: `levels` holds only parts of the levels, as `copies` tells (`GlassPatch.table`).
+fragment float4 glassPatch(Vertex in [[stage_in]], device const Instance *items [[buffer(0)]],
+                           constant Uniforms &base [[buffer(2)]], constant Presentation &anim [[buffer(3)]],
+                           constant Space *spaces [[buffer(4)]], constant SpatialLayer *layers [[buffer(5)]],
+                           constant float4 &pointer [[buffer(6)]], device const float4 *contours [[buffer(7)]],
+                           constant float4 *copies [[buffer(8)]],
+                           texture2d<float> scene [[texture(0)]], texture2d<float> levels [[texture(1)]]) {
+    return glassColor(in, items, base, anim, spaces, layers, pointer, contours, copies, true, scene, levels);
 }
 
 struct Glyph { float4 frame, clip, color, uv; uint scrollGroup, intrinsicColor; };

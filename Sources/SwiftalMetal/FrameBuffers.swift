@@ -24,83 +24,6 @@ final class DynamicBuffer {
     }
 }
 
-/// The blur of one glass shape with a profile, and the smaller copies of the scene that it reads.
-struct GlassBlur: Equatable {
-    /// The smallest and the largest radius in points, as in `glassFace` of SwiftalShaders.metal.
-    private let radii: ClosedRange<Float>
-    let frame: Rect2D
-    /// Index into the spaces of the scene.
-    let space: Int
-
-    /// Nil when the shape reads only the scene in its full size.
-    init?(_ item: RenderPrimitive) {
-        guard let profile = item.glassProfile else { return nil }
-        if item.isWindowGlass {
-            guard item.param2 > 0 else { return nil }
-            radii = item.param2...item.param2
-        } else {
-            radii = switch profile {
-            case .macOSRegular: 4...(item.glassAppearance == .dark ? 10 : 13.5)
-            case .macOSClear: 9.3...18.7
-            case .iOSRegular: 5.9...16.05
-            case .iOSClear: 1.35...1.35
-            }
-        }
-        // The glow makes the quad of the shader larger.
-        let glow = 3 * max(0, item.glowRadius), box = item.frame
-        frame = Rect2D(x: box.x - glow, y: box.y - glow, width: box.width + 2 * glow, height: box.height + 2 * glow)
-        space = Int(min(item.scrollGroup, 0xFFFF))
-    }
-
-    /// The levels that `glassBlur` mixes, of a pyramid that ends at `last`. The GPU rounds a level to a small fraction.
-    func levels(pixelsPerPoint: ClosedRange<Float>, last: Int) -> ClosedRange<Int> {
-        func level(_ pixels: Float) -> Float { min(Float(last), log2(max(1, 1.2 * pixels))) }
-        let first = Int(max(0, level(radii.lowerBound * pixelsPerPoint.lowerBound) - 1 / 32))
-        let end = Int((level(radii.upperBound * pixelsPerPoint.upperBound) + 1 / 32).rounded(.up))
-        return first...max(first, min(last, end))
-    }
-}
-
-extension SpaceTransform {
-    /// The smallest and the largest number of pixels that a point of a shape can have in the shader. Nil when nothing bounds them.
-    /// `target` is the size of the target in pixels. While a view changes its size it differs from the view times `viewScale`.
-    func pixelsPerPoint(in frame: Rect2D, viewScale: Float, target: SIMD2<Float>) -> ClosedRange<Float>? {
-        guard scale > 0, scale * viewScale > 0, (scale * viewScale).isFinite else { return nil }
-        guard let projection else { return scale * viewScale...scale * viewScale }
-        // `v = inverse * (x, y, 1)` gives the flat point `v.xy / v.z`. Two pixels side by side differ by
-        // `(inverse.x.xy * v.z - v.xy * inverse.x.z) / (v.z * next.z)`. The part above the line and `v.z` are linear,
-        // so their values at the corners bound them for the whole shape, and their slopes for two pixels around it.
-        // The quad of the shader is larger by `border` on each side.
-        let border = 1 / (scale * viewScale * max(projection.minScale, 1e-3))
-        let quad = Rect2D(x: frame.x - border, y: frame.y - border, width: frame.width + 2 * border, height: frame.height + 2 * border)
-        let flat = toFlat(quad), inverse = projection.invHomography
-        let x = inverse.columns.0 * projection.viewport.width / target.x, y = inverse.columns.1 * projection.viewport.height / target.y
-        var corners = [SIMD3<Float>]()
-        for corner in [Point2D(x: flat.minX, y: flat.minY), Point2D(x: flat.maxX, y: flat.minY),
-                       Point2D(x: flat.minX, y: flat.maxY), Point2D(x: flat.maxX, y: flat.maxY)] {
-            guard let point = projection.project(flat: corner)?.point else { return nil }
-            corners.append(inverse * SIMD3(point.x, point.y, 1))
-        }
-        let slope = 2 * (abs(x.z) + abs(y.z))
-        let far = corners.map(\.z).min()! - slope, near = corners.map(\.z).max()! + slope
-        let turn = 2 * simd_length(SIMD2(x.x, x.y) * y.z - SIMD2(y.x, y.y) * x.z)
-        var least: Float = 0, most: Float = 0
-        for axis in [x, y] {
-            let steps = corners.map { SIMD2(axis.x, axis.y) * $0.z - SIMD2($0.x, $0.y) * axis.z }
-            let middle = steps.reduce(.zero, +) / 4
-            let spread = steps.map { simd_distance($0, middle) }.max()! + turn
-            least = max(least, (simd_length(middle) - spread) / (near * near))
-            most = max(most, (simd_length(middle) + spread) / (far * far))
-        }
-        guard far > 0, least > 0, most.isFinite else { return nil }
-        // Far from the origin the rounding of a coordinate is no longer small next to a pixel.
-        let reach = [quad.minX, quad.maxX, quad.minY, quad.maxY].map(abs).max()!
-        guard least / scale > 64 * reach.ulp else { return nil }
-        // `spatialPixel` in SwiftalShaders.metal has the same limit.
-        return min(1e6, scale / most)...min(1e6, scale / least)
-    }
-}
-
 /// One z band of a frame. Inside a band the renderer draws shapes, then images, then sparklines, then glyphs.
 /// A new band starts only when an item must paint *under* a pipeline already used by the current band
 /// (e.g. a shape with a higher zIndex than a text run), so single-band scenes keep their v0.6 draw calls.
@@ -121,11 +44,15 @@ struct DrawBand: Equatable {
 final class FrameBuffers {
     private(set) var intermediate: MTLTexture?
 
-    private(set) var backdrop: MTLTexture? { didSet { if backdrop == nil { backdropLevels = [] } } }
-    /// The levels of `backdrop`: the pass that draws one, and the texture to read it.
-    private(set) var backdropLevels = [(pass: MTLRenderPassDescriptor, view: MTLTexture)]()
+    /// The picture behind a glass panel, while another panel follows.
+    private(set) var backdrop: MTLTexture?
+    private(set) var glassLevels: GlassLevels?
+    /// Tests draw the same scene without patches.
+    var allowsPatches = true
+    /// The two textures of `GlassPatch`.
+    private(set) var glassPatch: MTLTexture?
+    private(set) var glassQuarter: MTLTexture?
     private(set) var hasGlass = false
-    private(set) var needsGlassMips = false
     // Shape index -> pairs of vectors (rect, radius) for the merged distance field.
     private(set) var glassContours = [Int: [SIMD4<Float>]]()
 
@@ -164,30 +91,10 @@ final class FrameBuffers {
         return result
     }
 
+    /// The texture for the picture from one glass panel to the next. The panel reads the picture before it.
     func backdropTexture(for target: MTLTexture) throws -> MTLTexture {
-        // Only measured profiles use a pyramid. Share the same allocation with explicit glass
-        // bands, which copy and sample level zero only. Six reductions cover 3x displays.
-        let levels = needsGlassMips ? min(7, Int.bitWidth - max(target.width, target.height).leadingZeroBitCount) : 1
-        if let backdrop, backdrop.width == target.width, backdrop.height == target.height,
-           backdrop.mipmapLevelCount == levels { return backdrop }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: target.pixelFormat, width: target.width,
-                                                            height: target.height, mipmapped: false)
-        desc.storageMode = .private
-        desc.mipmapLevelCount = levels
-        desc.usage = [.shaderRead, .renderTarget]
-        guard let texture = target.device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
-        backdropLevels = try (0..<levels).map { level in
-            let pass = MTLRenderPassDescriptor()
-            let output = pass.colorAttachments[0]!
-            output.texture = texture
-            output.level = level
-            output.loadAction = .dontCare
-            output.storeAction = .store
-            guard let view = texture.makeTextureView(pixelFormat: desc.pixelFormat, textureType: .type2D,
-                                                     levels: level..<level + 1, slices: 0..<1)
-            else { throw MetalRenderError.allocation }
-            return (pass, view)
-        }
+        if let backdrop, backdrop.width == target.width, backdrop.height == target.height { return backdrop }
+        let texture = try target.device.makeSceneTexture(width: target.width, height: target.height)
         backdrop = texture
         return texture
     }
@@ -196,13 +103,34 @@ final class FrameBuffers {
         if let intermediate, intermediate.width == target.width, intermediate.height == target.height {
             return intermediate
         }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: target.width,
-                                                            height: target.height, mipmapped: false)
-        desc.storageMode = .private
-        desc.usage = [.renderTarget, .shaderRead]
-        guard let texture = target.device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
+        let texture = try target.device.makeSceneTexture(width: target.width, height: target.height)
         intermediate = texture
         return texture
+    }
+
+    /// Keeps the picture behind a glass panel, to draw into it after the next one. `scene` replaces it.
+    func setBackdrop(_ picture: MTLTexture?, scene: MTLTexture? = nil) {
+        backdrop = picture
+        if let scene { intermediate = scene }
+    }
+
+    func glassLevels(for scene: MTLTexture, from first: Int) throws -> GlassLevels {
+        if let glassLevels, glassLevels.size == SIMD2(scene.width, scene.height), glassLevels.first <= first { return glassLevels }
+        let made = try GlassLevels(for: scene, from: first)
+        glassLevels = made
+        return made
+    }
+
+    /// Textures that hold the parts of `patch`. They only grow, so a panel that changes its size does not need new ones each frame.
+    func glassTextures(for patch: GlassPatch, device: MTLDevice) throws -> (patch: MTLTexture, quarter: MTLTexture?) {
+        func grow(_ texture: inout MTLTexture?, to size: SIMD2<Int>) throws -> MTLTexture {
+            if let texture, texture.width >= size.x, texture.height >= size.y { return texture }
+            func round(_ length: Int, _ old: Int?) -> Int { max((length + 63) / 64 * 64, old ?? 0) }
+            let made = try device.makeSceneTexture(width: round(size.x, texture?.width), height: round(size.y, texture?.height))
+            texture = made
+            return made
+        }
+        return (try grow(&glassPatch, to: patch.size), try patch.quarter.map { try grow(&glassQuarter, to: $0.size) })
     }
 
     /// Depth attachment of 3D scenes (nil for 2D scenes and after a release).
@@ -271,8 +199,15 @@ final class FrameBuffers {
     private var lastRuns = [TextRun]()
     private var lastNumericKeys = [NumericFontKey]()
 
-    func dropIntermediate() { intermediate = nil; backdrop = nil }
-    func dropBackdrop() { backdrop = nil }
+    func dropIntermediate() { intermediate = nil; dropBackdrop() }
+    func dropBackdrop() { backdrop = nil; keepCopies([]) }
+
+    /// Releases the copies of all other kinds.
+    func keepCopies(_ kinds: GlassCopies.Kinds) {
+        if !kinds.contains(.levels) { glassLevels = nil }
+        if !kinds.contains(.patch) { glassPatch = nil }
+        if !kinds.contains(.quarter) { glassQuarter = nil }
+    }
 
     func addResources(to total: inout MetalResourceSnapshot, counted: inout Set<ObjectIdentifier>) {
         if counted.insert(ObjectIdentifier(shapes)).inserted {
@@ -296,6 +231,7 @@ final class FrameBuffers {
         total.geometryBufferBytes += spaces.storage?.length ?? 0
         total.streamBufferBytes += spark.bufferBytes
         total.intermediateTextureBytes += backdrop?.allocatedSize ?? 0
+        total.intermediateTextureBytes += [glassLevels?.texture, glassPatch, glassQuarter].reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
         total.intermediateTextureBytes += intermediate?.allocatedSize ?? 0
         if !depthIsMemoryless { total.depthTextureBytes += depth?.allocatedSize ?? 0 }
         for buffer in [meshVertices, meshIndices, meshLines] where counted.insert(ObjectIdentifier(buffer)).inserted {
@@ -317,6 +253,8 @@ final class FrameBuffers {
     var numericSlots = [NumericTextSlot]()
     var numericTables = [PrewarmedFontTable]()
     private(set) var bands = [DrawBand]()
+    /// The bands that begin with glass. The picture from the last one on goes straight to the screen when no effect follows.
+    private(set) var glassBands = [Int]()
     /// `linesBefore[b]` = 3D line draws (in `lineOrder`) painted before `bands[b]`. Lines paint at their
     /// declaration position (zIndex, paint segment), so a link declared between two surfaces sits between them.
     private(set) var linesBefore = [Int]()
@@ -353,8 +291,8 @@ final class FrameBuffers {
                 imageCount = peer.imageCount
                 glyphCount = peer.glyphCount
                 bands = peer.bands
+                glassBands = peer.glassBands
                 hasGlass = peer.hasGlass
-                needsGlassMips = peer.needsGlassMips
                 glassContours = peer.glassContours
                 linesBefore = peer.linesBefore
                 lineOrder = peer.lineOrder
@@ -391,7 +329,6 @@ final class FrameBuffers {
         defer { SwiftalSignpost.end("Prepare", signpost) }
         self.serial = nil
         hasGlass = false
-        needsGlassMips = false
         shapeCount = 0
         imageCount = 0
         imageTextures.removeAll(keepingCapacity: true)
@@ -450,6 +387,7 @@ final class FrameBuffers {
         } else {
             computeBands(items, runs, numerics, lines: lineKeys)
         }
+        glassBands = bands.indices.filter { bands[$0].backdrop != .none }
         imageCount = imageInstances.count
         if !imageInstances.isEmpty {
             if !isKnownUniquelyReferenced(&images) { images = DynamicBuffer() }
@@ -624,12 +562,7 @@ final class FrameBuffers {
                 let capture = items[i].requiresBackdrop
                 if next < stage || backdrop != .none || capture { close() }
                 if capture {
-                    if let blur = GlassBlur(items[i]) {
-                        backdrop = .pyramid(blur)
-                        needsGlassMips = true
-                    } else {
-                        backdrop = .base
-                    }
+                    backdrop = GlassBlur(items[i]).map { .pyramid($0) } ?? .base
                 }
                 stage = next
                 switch next {

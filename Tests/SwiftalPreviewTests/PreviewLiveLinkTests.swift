@@ -141,5 +141,14 @@ struct PreviewLiveLinkTests {
         let next = try viewer.open(header: second.prefix(4), sealed: second.dropFirst(4))
         #expect(next == Data([2]))
     }
+
+    /// Nothing takes the commands here, as if the shared pool were full. An event after a lost one would be wrong.
+    @Test(.timeLimit(.minutes(1))) func aSessionThatCannotRunKeepsTheFirstCommandsAndEnds() async {
+        let (commands, outbox) = AsyncStream<LiveCommand>.outbox()
+        for index in 0..<1000 { outbox.submit(.message(Data([UInt8(index >> 8), UInt8(index & 255)]))) }
+        var kept: [Int] = []
+        for await case .message(let data) in commands { kept.append(Int(data[0]) << 8 | Int(data[1])) }
+        #expect(kept == Array(0..<256))
+    }
 }
 #endif

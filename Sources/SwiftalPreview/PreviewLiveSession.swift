@@ -7,7 +7,6 @@ import UIKit
 import CryptoKit
 import Network
 import Swiftal
-import os
 
 /// One session owns one explicitly selected Swiftal surface. There is no
 /// fallback to window capture, global input, app menus or first-responder keys.
@@ -59,7 +58,6 @@ import os
     private let tcpLink: PreviewLiveLink
     private var quicLink: PreviewQUICLink?
     private var senderPipeline: LiveVideoSenderPipeline?
-    private let sourceVisibleBox = OSAllocatedUnfairLock(initialState: false)
     private var visibilityTask: Task<Void, Never>?
     private var tcpFallbackTask: Task<Void, Never>?
     private var active = false
@@ -196,7 +194,7 @@ import os
         let quic = PreviewQUICLink(loopbackOnly: loopbackOnly, mode: .perGOP)
         quicLink = quic
         try await quic.listen(
-            onReady: onReady,
+            onReady: { [weak self] in if self?.token == id { onReady($0, $1) } },
             onConnect: { [weak self, weak host] in
                 guard let self, let host, host.window != nil, self.token == id else { self?.stop(); return }
                 self.activeTransport = .quicVideo
@@ -204,11 +202,7 @@ import os
                 onConnect()
             },
             onEvent: { [weak self] data in
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        self?.handleIncomingEventData(data, id: id)
-                    }
-                }
+                self?.handleIncomingEventData(data, id: id)
             }
         )
     }
@@ -301,7 +295,7 @@ import os
                                     tcpReadyWriter.finish()
                                 }
                                 dual.tcpTask = Task { @MainActor [weak self, weak host] in
-                                    guard let self, let host else {
+                                    guard let self, let host, self.token == id else {
                                         signalTCPReady()
                                         dual.tcpFinished = true
                                         dual.checkCompletion()
@@ -369,14 +363,10 @@ import os
                                 }
                             },
                             onPeerAttempt: { [weak self] in
-                                DispatchQueue.main.async { [weak self] in
-                                    MainActor.assumeIsolated {
-                                        guard let self, self.token == id, dual.winner == nil else { return }
-                                        dual.winner = .quicVideo
-                                        self.activeTransport = .quicVideo
-                                        self.tcpLink.stop()
-                                    }
-                                }
+                                guard let self, self.token == id, dual.winner == nil else { return }
+                                dual.winner = .quicVideo
+                                self.activeTransport = .quicVideo
+                                self.tcpLink.stop()
                             },
                             onConnect: { [weak self, weak host] in
                                 guard let self, let host, host.window != nil, self.token == id, dual.winner == .quicVideo else {
@@ -387,11 +377,7 @@ import os
                                 onConnect()
                             },
                             onEvent: { [weak self] data in
-                                DispatchQueue.main.async { [weak self] in
-                                    MainActor.assumeIsolated {
-                                        self?.handleIncomingEventData(data, id: id)
-                                    }
-                                }
+                                self?.handleIncomingEventData(data, id: id)
                             }
                         )
                         result = .success(())
@@ -415,6 +401,9 @@ import os
         quic.stop()
         tcpLink.stop()
         dual.cancelAll()
+        // The next session needs both links free. The QUIC task starts the other one.
+        _ = await dual.quicTask?.value
+        _ = await dual.tcpTask?.value
         try outcome.get()
     }
 
@@ -423,7 +412,7 @@ import os
         host.metalView.renderer.setPreviewFrameHandler { [weak self] image in
             let encoded = LiveFrame.encode(image)
             Task { @MainActor [weak self] in
-                guard let self, self.token == id, let host = self.source,
+                guard let self, self.token == id, self.activeTransport == .tcpLossless, let host = self.source,
                       host.window != nil, self.isVisible(host) else { return }
                 guard let encoded else { self.failure = .invalidFrame; self.stop(); return }
                 self.tcpLink.send(encoded)
@@ -439,16 +428,12 @@ import os
     ) {
         source = host
         host.metalView.renderer.setPreviewFrameHandler(nil)
-        let initiallyVisible = isVisible(host)
-        let visibleBox = sourceVisibleBox
-        visibleBox.withLock { $0 = initiallyVisible }
-
         let pipeline = LiveVideoSenderPipeline(
             codec: .hevc,
             maxFPS: 60,
             keyFrameInterval: 120,
             maxInFlight: 2,
-            settleDelay: 0.150,
+            settleDelay: .milliseconds(150),
             enableLosslessSettle: true,
             onVideoFrame: onVideoFrame,
             onSettleFrame: onSettleFrame
@@ -458,31 +443,36 @@ import os
         // Pause frame submission on transient occlusion without dropping the session,
         // matching `startTCPPublisher`. Window detach ends the session.
         visibilityTask?.cancel()
-        visibilityTask = Task { @MainActor [weak self, weak host] in
+        visibilityTask = Task { [weak self, weak host, weak pipeline] in
+            var isPublishing = false
             while !Task.isCancelled {
                 guard let self, self.token == id, let host else { return }
                 if host.window == nil {
                     self.stop()
                     return
                 }
-                let visible = self.isVisible(host)
-                visibleBox.withLock { $0 = visible }
+                let isVisible = self.isVisible(host)
+                if isVisible != isPublishing {
+                    isPublishing = isVisible
+                    let renderer = host.metalView.renderer
+                    if isVisible, let pipeline {
+                        renderer.setPreviewPixelBufferHandler(maxFPS: 60, inFlightLimit: 2) { [weak pipeline] in pipeline?.submit($0) }
+                    } else {
+                        renderer.setPreviewPixelBufferHandler(nil)
+                    }
+                }
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
             }
-        }
-
-        host.metalView.renderer.setPreviewPixelBufferHandler(maxFPS: 60, inFlightLimit: 2) { [weak pipeline] surface in
-            guard visibleBox.withLock({ $0 }) else { return }
-            pipeline?.submit(surface)
         }
     }
 
     private func startQUICPublisher(host: SwiftalHostView, id: UUID, quic: PreviewQUICLink) {
+        let onDrop = keyframeRequest(id)
         startVideoPublisher(
             host: host,
             id: id,
             onVideoFrame: { [weak quic] packet, isKeyframe in
-                quic?.sendFrame(packet, isKeyframe: isKeyframe)
+                quic?.sendFrame(packet, isKeyframe: isKeyframe, onDrop: onDrop)
             },
             onSettleFrame: { [weak quic] packet in
                 quic?.sendAuxiliaryFrame(packet)
@@ -494,28 +484,24 @@ import os
         tcpFallbackTask?.cancel()
         tcpFallbackTask = nil
         activeTransport = .tcpVideo
+        guard let video = tcpLink.video else { return }
+        let onDrop = keyframeRequest(id)
         startVideoPublisher(
             host: host,
             id: id,
-            onVideoFrame: { [weak self] packet, isKeyframe in
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.token == id else { return }
-                        self.tcpLink.sendVideoFrame(packet, isKeyframe: isKeyframe) { [weak self] in
-                            self?.senderPipeline?.requestKeyframe()
-                        }
-                    }
-                }
-            },
-            onSettleFrame: { [weak self] packet in
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.token == id else { return }
-                        self.tcpLink.sendAuxiliaryFrame(packet)
-                    }
-                }
-            }
+            onVideoFrame: { video.send($0, isKeyframe: $1, onDrop: onDrop) },
+            onSettleFrame: { video.sendAuxiliary($0) }
         )
+    }
+
+    /// For a sender that lost a frame.
+    private func keyframeRequest(_ id: UUID) -> @Sendable () -> Void {
+        { [weak self] in
+            Task { @MainActor in
+                guard let self, self.token == id else { return }
+                self.senderPipeline?.requestKeyframe()
+            }
+        }
     }
 
     private func handleIncomingEventData(_ data: Data, id: UUID) {
@@ -696,7 +682,6 @@ import os
         for observer in inactivityObservers { NotificationCenter.default.removeObserver(observer) }
         inactivityObservers.removeAll()
         #endif
-        sourceVisibleBox.withLock { $0 = false }
         tcpFallbackTask?.cancel()
         tcpFallbackTask = nil
         visibilityTask?.cancel()

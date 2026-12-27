@@ -7,11 +7,11 @@ import Metal
 import QuartzCore
 import Swiftal
 import Testing
-import os
 @testable import SwiftalPreview
 
 @MainActor struct LiveVideoCodecTests {
-    nonisolated private func makeTestPixelBuffer(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8, barX: Int) throws -> SendablePixelBuffer {
+    nonisolated private func makeTestPixelBuffer(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8, barX: Int,
+                                                 timestamp: Double = 0) throws -> SendablePixelBuffer {
         let attrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey: width,
@@ -37,7 +37,7 @@ import os
                 row[x * 4 + 3] = 255
             }
         }
-        return SendablePixelBuffer(buffer: pb, timestamp: 0)
+        return SendablePixelBuffer(buffer: pb, timestamp: timestamp)
     }
 
     @Test func surfaceTapDeliversIOSurfacePixelBufferWithoutCorruption() async throws {
@@ -99,8 +99,8 @@ import os
         // 10 frames at 640x480
         for i in 0..<10 {
             let ts = Double(i) * (1.0 / 60.0)
-            let pb = try makeTestPixelBuffer(width: 640, height: 480, r: 40, g: 120, b: 220, barX: 60 + i * 40)
-            let encoded = try await encoder.encodeAsync(pb.buffer, timestamp: ts, forceKeyframe: i == 0)
+            let pb = try makeTestPixelBuffer(width: 640, height: 480, r: 40, g: 120, b: 220, barX: 60 + i * 40, timestamp: ts)
+            let encoded = try await encoder.encode(pb, forceKeyframe: i == 0)
             if i == 0 {
                 #expect(encoded.isKeyframe)
                 #expect(LiveVideoWire.isKeyframe(encoded.data))
@@ -108,7 +108,7 @@ import os
             } else if !encoded.isKeyframe {
                 sawPFrame = true
             }
-            let decoded = try decoder.decode(encoded.data)
+            let decoded = try await decoder.decode(encoded.data)
             #expect(decoded.width == 640)
             #expect(decoded.height == 480)
             #expect(CVPixelBufferGetIOSurface(decoded.pixelBuffer) != nil)
@@ -118,10 +118,10 @@ import os
         // 5 frames at 800x600 (dynamic resolution switch)
         for i in 0..<5 {
             let ts = 1.0 + Double(i) * (1.0 / 60.0)
-            let pb = try makeTestPixelBuffer(width: 800, height: 600, r: 200, g: 80, b: 60, barX: 80 + i * 60)
-            let encoded = try await encoder.encodeAsync(pb.buffer, timestamp: ts, forceKeyframe: i == 0)
+            let pb = try makeTestPixelBuffer(width: 800, height: 600, r: 200, g: 80, b: 60, barX: 80 + i * 60, timestamp: ts)
+            let encoded = try await encoder.encode(pb, forceKeyframe: i == 0)
             #expect(encoded.isKeyframe == (i == 0))
-            let decoded = try decoder.decode(encoded.data)
+            let decoded = try await decoder.decode(encoded.data)
             #expect(decoded.width == 800)
             #expect(decoded.height == 600)
             #expect(CVPixelBufferGetIOSurface(decoded.pixelBuffer) != nil)
@@ -144,10 +144,8 @@ import os
         let (inviteStream, inviteWriter) = AsyncStream<(UInt16, String)>.makeStream()
         let (hostReadyStream, hostReadyWriter) = AsyncStream<Void>.makeStream()
         let (clientReadyStream, clientReadyWriter) = AsyncStream<Void>.makeStream()
-        let (frameAckStream, frameAckWriter) = AsyncStream<(Int, Int)>.makeStream()
-        let receivedFrames = OSAllocatedUnfairLock(initialState: 0)
-        let receivedEvents = OSAllocatedUnfairLock(initialState: [Data]())
-        let decodeError = OSAllocatedUnfairLock<(any Error)?>(initialState: nil)
+        let (frameStream, frameWriter) = AsyncStream<Data>.makeStream()
+        var receivedEvents: [Data] = []
 
         let serverTask = Task {
             defer { inviteWriter.finish(); hostReadyWriter.finish() }
@@ -157,11 +155,8 @@ import os
                 onReady: { inviteWriter.yield(($0, $1)) },
                 onConnect: { hostReadyWriter.yield(()); hostReadyWriter.finish() },
                 onEvent: { data in
-                    let count = receivedEvents.withLock { list -> Int in
-                        list.append(data)
-                        return list.count
-                    }
-                    if count == events.count { server.stop() }
+                    receivedEvents.append(data)
+                    if receivedEvents.count == events.count { server.stop() }
                 }
             )
         }
@@ -171,26 +166,11 @@ import os
         let (port, key) = try #require(await inviteIter.next())
 
         let clientTask = Task {
-            defer { clientReadyWriter.finish(); frameAckWriter.finish() }
+            defer { clientReadyWriter.finish(); frameWriter.finish() }
             try await client.connect(
                 host: "127.0.0.1", port: port, key: key,
                 onConnect: { clientReadyWriter.yield(()); clientReadyWriter.finish() },
-                onFrame: { data in
-                    do {
-                        let decoded = try decoder.decode(data)
-                        frameAckWriter.yield((decoded.width, decoded.height))
-                    } catch {
-                        decodeError.withLock { if $0 == nil { $0 = error } }
-                        frameAckWriter.finish()
-                    }
-                    let count = receivedFrames.withLock { c -> Int in
-                        c += 1
-                        return c
-                    }
-                    if count == totalFrames {
-                        for event in events { client.send(event) }
-                    }
-                }
+                onFrame: { frameWriter.yield($0) }
             )
         }
         defer { clientTask.cancel() }
@@ -200,87 +180,164 @@ import os
         var clientReadyIter = clientReadyStream.makeAsyncIterator()
         _ = await clientReadyIter.next()
 
-        var ackIter = frameAckStream.makeAsyncIterator()
+        var frameIter = frameStream.makeAsyncIterator()
         for i in 0..<totalFrames {
-            let pb = try makeTestPixelBuffer(width: 640, height: 480, r: 30, g: 140, b: 200, barX: 40 + (i * 18) % 560)
-            let isForcedKey = (i == 0 || i == 15)
-            let encoded = try await encoder.encodeAsync(pb.buffer, timestamp: Double(i) / 60.0, forceKeyframe: isForcedKey)
+            let pb = try makeTestPixelBuffer(width: 640, height: 480, r: 30, g: 140, b: 200, barX: 40 + (i * 18) % 560,
+                                             timestamp: Double(i) / 60.0)
+            let encoded = try await encoder.encode(pb, forceKeyframe: i == 0 || i == 15)
             server.sendFrame(encoded.data, isKeyframe: encoded.isKeyframe)
-            let dims = try #require(await ackIter.next())
-            #expect(dims.0 == 640 && dims.1 == 480)
+            let decoded = try await decoder.decode(try #require(await frameIter.next()))
+            #expect(decoded.width == 640 && decoded.height == 480)
         }
+        for event in events { client.send(event) }
 
         try await serverTask.value
         try await clientTask.value
-        #expect(decodeError.withLock { $0 } == nil)
-        #expect(receivedFrames.withLock { $0 } == totalFrames)
-        #expect(receivedEvents.withLock { $0 } == events)
+        #expect(await frameIter.next() == nil)
+        #expect(receivedEvents == events)
     }
 
-    @Test nonisolated func senderPipelineDropsStaleLosslessSettleWhenMotionResumes() async throws {
-        let videoCount = OSAllocatedUnfairLock(initialState: 0)
-        let settleCount = OSAllocatedUnfairLock(initialState: 0)
+    /// The frames come faster than the settle delay, so only the last one settles.
+    @Test(.timeLimit(.minutes(1))) nonisolated func senderPipelineSettlesOnlyTheLastFrameOfAMotion() async throws {
+        let (packets, writer) = AsyncStream<LiveMediaEnvelope.Packet?>.makeStream()
         let pipeline = LiveVideoSenderPipeline(
-            codec: .hevc,
             bitRate: 4_000_000,
-            maxFPS: 60,
-            keyFrameInterval: 60,
-            maxInFlight: 2,
-            settleDelay: 0.300,
-            enableLosslessSettle: true,
-            onVideoFrame: { data, _ in
-                if case .video = LiveMediaEnvelope.unwrap(data) {
-                    videoCount.withLock { $0 += 1 }
-                }
-            },
-            onSettleFrame: { data in
-                if case .settle = LiveMediaEnvelope.unwrap(data) {
-                    settleCount.withLock { $0 += 1 }
-                }
-            }
+            settleDelay: .seconds(1),
+            onVideoFrame: { data, _ in writer.yield(LiveMediaEnvelope.unwrap(data)) },
+            onSettleFrame: { data in writer.yield(LiveMediaEnvelope.unwrap(data)) }
         )
         defer { pipeline.cancel() }
+        var iterator = packets.makeAsyncIterator()
+        // One frame after the other, so the encoder is never busy and each frame has exactly one packet.
+        func send(_ index: UInt64) async throws -> SendablePixelBuffer {
+            let frame = try makeTestPixelBuffer(width: 320, height: 240, r: 40, g: 160, b: 220, barX: 30 + Int(index) * 40,
+                                                timestamp: Double(index) / 60)
+            pipeline.submit(frame)
+            guard case .video(index, _)?? = await iterator.next() else { throw CocoaError(.coderInvalidValue) }
+            return frame
+        }
+        for index in 1..<UInt64(5) { _ = try await send(index) }
+        let last = try await send(5)
+        guard case .settle(5, let image)?? = await iterator.next() else { throw CocoaError(.coderInvalidValue) }
+        #expect(image == LiveFrame.encode(last.buffer))
+        // The next packet is the next frame, so there was one settled image.
+        _ = try await send(6)
+    }
 
-        // Keep submitting frames well faster than settleDelay (every 15 ms < 300 ms): zero settle frames should fire.
-        for i in 0..<5 {
-            let pb = try makeTestPixelBuffer(width: 320, height: 240, r: 40, g: 160, b: 220, barX: 30 + i * 40)
-            _ = pipeline.submit(pb, forceKeyframe: i == 0)
-            if i < 4 {
-                try await Task.sleep(for: .milliseconds(15))
+    /// A new size needs a new encoder session. Each frame that the pipeline takes must still arrive, and the viewer must be able to decode it.
+    @Test(.timeLimit(.minutes(1))) nonisolated func aNewSizeLosesNoAcceptedFrame() async throws {
+        let (packets, writer) = AsyncStream<LiveMediaEnvelope.Packet?>.makeStream()
+        let pipeline = LiveVideoSenderPipeline(
+            settleDelay: .milliseconds(200),
+            onVideoFrame: { data, _ in writer.yield(LiveMediaEnvelope.unwrap(data)) },
+            onSettleFrame: { data in writer.yield(LiveMediaEnvelope.unwrap(data)) }
+        )
+        defer { pipeline.cancel() }
+        var last: SendablePixelBuffer?
+        for index in 0..<24 {
+            let frame = try makeTestPixelBuffer(width: 320 + index / 3 * 64, height: 240, r: 40, g: 160, b: 220, barX: 30,
+                                                timestamp: Double(index) / 60)
+            pipeline.submit(frame)
+            last = frame
+            try await Task.sleep(for: .milliseconds(4))
+        }
+        let decoder = LiveVideoDecoder(), lastImage = LiveFrame.encode(try #require(last).buffer)
+        var newest: UInt64 = 0, sizes: Set<Int> = []
+        for await packet in packets {
+            if case .video(let generation, let payload) = packet {
+                #expect(generation > newest)
+                newest = generation
+                sizes.insert(try await decoder.decode(payload).width)
             }
+            // On a busy Mac an earlier frame can settle too.
+            if case .settle(_, let image) = packet, image == lastImage { break }
         }
-        #expect(settleCount.withLock { $0 } == 0)
-
-        // Now pause longer than settleDelay: exactly one lossless settle frame should arrive.
-        for _ in 0..<60 where settleCount.withLock({ $0 }) == 0 {
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        #expect(videoCount.withLock { $0 } >= 1)
-        #expect(settleCount.withLock { $0 } == 1)
+        #expect(sizes.count > 1)
     }
 
     /// Opening the encoder session takes far longer than this settle delay.
     @Test(.timeLimit(.minutes(1))) nonisolated func settleFollowsEveryAcceptedVideoFrame() async throws {
         let (packets, writer) = AsyncStream<LiveMediaEnvelope.Packet?>.makeStream()
         let pipeline = LiveVideoSenderPipeline(
-            settleDelay: 0.020,
+            settleDelay: .milliseconds(20),
             onVideoFrame: { data, _ in writer.yield(LiveMediaEnvelope.unwrap(data)) },
             onSettleFrame: { data in writer.yield(LiveMediaEnvelope.unwrap(data)) }
         )
         defer { pipeline.cancel() }
-        let frames = try (0..<3).map {
-            try makeTestPixelBuffer(width: 320, height: 240, r: 40, g: 160, b: 220, barX: 30 + $0 * 40)
+        let frames = try (0..<4).map {
+            try makeTestPixelBuffer(width: 320, height: 240, r: 40, g: 160, b: 220, barX: 30 + $0 * 40, timestamp: Double($0) / 60)
         }
-        var accepted = 0
-        for frame in frames where pipeline.submit(frame) { accepted += 1 }
+        for frame in frames.prefix(3) { pipeline.submit(frame) }
 
-        var video = 0
+        var newest: UInt64 = 0
         for await packet in packets {
-            if case .video = packet { video += 1 }
-            if case .settle(generation: 3, _) = packet { break }
+            if case .video(let generation, _) = packet { newest = generation }
+            if case .settle(let generation, let image) = packet {
+                #expect(newest > 0 && generation >= newest)
+                #expect(image == LiveFrame.encode(frames[2].buffer))
+                newest = generation
+                break
+            }
         }
-        #expect(accepted >= 1)
-        #expect(video == accepted)
+        // The next frame marks the end. No older frame may come between it and the settled image.
+        pipeline.submit(frames[3])
+        for await packet in packets {
+            guard case .video(let generation, _) = packet else { Issue.record("Another settled image"); break }
+            #expect(generation > newest)
+            break
+        }
+    }
+
+    /// Without a settled image, only the video can show the last frame. The encoder is busy with the old size when it comes.
+    @Test(.timeLimit(.minutes(1)), arguments: [320, 384]) nonisolated func theLastFrameWaitsForABusyEncoder(width: Int) async throws {
+        let (packets, writer) = AsyncStream<LiveMediaEnvelope.Packet?>.makeStream()
+        let pipeline = LiveVideoSenderPipeline(
+            maxInFlight: 1, enableLosslessSettle: false,
+            onVideoFrame: { data, _ in writer.yield(LiveMediaEnvelope.unwrap(data)) }, onSettleFrame: { _ in }
+        )
+        defer { pipeline.cancel() }
+        let decoder = LiveVideoDecoder()
+        var iterator = packets.makeAsyncIterator()
+        for round in 0..<10 {
+            var last = 0.0
+            for index in 0..<4 {
+                last = Double(round * 4 + index) / 60
+                pipeline.submit(try makeTestPixelBuffer(width: index == 3 ? width : 320, height: 240, r: 40, g: 160, b: 220,
+                                                        barX: 30 + index * 40, timestamp: last))
+                // Long enough for the pipeline to take the frame, not for the encoder to end it.
+                try await Task.sleep(for: .microseconds(500))
+            }
+            while let packet = await iterator.next() {
+                guard case .video(_, let payload)? = packet else { throw CocoaError(.coderInvalidValue) }
+                let frame = try await decoder.decode(payload)
+                guard abs(frame.timestamp - last) < 1e-4 else { continue }
+                #expect(frame.width == width)
+                break
+            }
+        }
+    }
+
+    /// The old image is large, so the settled one that comes after it is decoded first.
+    @Test(.timeLimit(.minutes(1))) nonisolated func aLateLegacyImageDoesNotCoverTheSettledOne() async throws {
+        let large = try makeTestPixelBuffer(width: 2880, height: 1800, r: 40, g: 160, b: 220, barX: 300)
+        let small = try makeTestPixelBuffer(width: 64, height: 64, r: 40, g: 160, b: 220, barX: 30)
+        let (shown, writer) = AsyncStream<String>.makeStream()
+        let receiver = LiveMediaReceiver(
+            onPixelBuffer: { _, _ in writer.yield("video") },
+            onImage: { _, isSettled in writer.yield(isSettled ? "settle" : "legacy") },
+            onInvalidFrame: { writer.yield("end") }
+        )
+        defer { receiver.clear() }
+        receiver.accept(try #require(LiveFrame.encode(large.buffer)))
+        receiver.accept(LiveMediaEnvelope.wrapSettle(try #require(LiveFrame.encode(small.buffer)), generation: 1))
+        // An invalid image is decoded after the large one and marks the end.
+        receiver.accept(Data([0, 0, 0, 1]))
+        var order: [String] = []
+        for await item in shown {
+            order.append(item)
+            if order.contains("end"), order.contains("settle") { break }
+        }
+        #expect(order.firstIndex(of: "legacy") ?? -1 < order.firstIndex(of: "settle") ?? -1)
     }
 
     /// The settled image stays on screen whether its video frame arrives before or after it.
@@ -288,8 +345,8 @@ import os
     nonisolated func settledImageIsNeverReplacedByAnOlderFrame(videoFirst: Bool) async throws {
         let frame = try makeTestPixelBuffer(width: 1280, height: 800, r: 40, g: 160, b: 220, barX: 300)
         let encoder = LiveVideoEncoder()
-        let first = try await encoder.encodeAsync(frame.buffer, timestamp: 0, forceKeyframe: true)
-        let second = try await encoder.encodeAsync(frame.buffer, timestamp: 1.0 / 60)
+        let first = try await encoder.encode(frame, forceKeyframe: true)
+        let second = try await encoder.encode(SendablePixelBuffer(buffer: frame.buffer, timestamp: 1.0 / 60))
         let settle = LiveMediaEnvelope.wrapSettle(try #require(LiveFrame.encode(frame.buffer)), generation: 1)
         let video = LiveMediaEnvelope.wrapVideo(first.data, generation: 1)
 

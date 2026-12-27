@@ -7,7 +7,6 @@ import QuartzCore
 import Swiftal
 import SwiftalDSL
 import SwiftalPreview
-import os
 
 private struct VideoStats {
     let median: Double
@@ -326,7 +325,7 @@ func runVideoStandaloneBench() async throws {
             r.submit(scene: wl.buildScene(i))
             _ = await r.render(to: layer)
             guard let pb = await pbIter.next() else { break }
-            _ = try await encoder.encodeAsync(pb.buffer, timestamp: Double(i) / 60.0, forceKeyframe: i == 0)
+            _ = try await encoder.encode(pb, forceKeyframe: i == 0)
         }
 
         var tapSamples: [Double] = []
@@ -349,11 +348,7 @@ func runVideoStandaloneBench() async throws {
             tapSamples.append((tTap - tRender) * 1000)
 
             let tEnc0 = CACurrentMediaTime()
-            let encoded = try await encoder.encodeAsync(
-                wrapped.buffer,
-                timestamp: Double(i) / 60.0,
-                forceKeyframe: i == 0
-            )
+            let encoded = try await encoder.encode(wrapped, forceKeyframe: i == 0)
             let tEnc1 = CACurrentMediaTime()
             totalEncodedBytes += encoded.data.count
 
@@ -366,7 +361,7 @@ func runVideoStandaloneBench() async throws {
             }
 
             let tDec0 = CACurrentMediaTime()
-            let decoded = try decoder.decode(encoded.data)
+            let decoded = try await decoder.decode(encoded.data)
             if let surface = CVPixelBufferGetIOSurface(decoded.pixelBuffer)?.takeUnretainedValue() {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -539,7 +534,7 @@ private func measureQUICVideoReverseEvents(
                 r.submit(scene: workload.buildScene(i))
                 _ = await r.render(to: layer)
                 if let pb = await pbIter.next() {
-                    preencoded.append(try await encoder.encodeAsync(pb.buffer, timestamp: Double(i) / 60.0, forceKeyframe: i == 0))
+                    preencoded.append(try await encoder.encode(pb, forceKeyframe: i == 0))
                 }
             }
             r.setPreviewPixelBufferHandler(nil)
@@ -615,7 +610,7 @@ func runVideoOverQUICBench() async throws {
             r.submit(scene: wl.buildScene(i))
             _ = await r.render(to: layer)
             if let pb = await probeIter.next() {
-                wirePackets.append(try await probeEncoder.encodeAsync(pb.buffer, timestamp: Double(i) / 60.0, forceKeyframe: i == 0))
+                wirePackets.append(try await probeEncoder.encode(pb, forceKeyframe: i == 0))
             }
         }
         r.setPreviewPixelBufferHandler(nil)
@@ -637,8 +632,7 @@ func runVideoOverQUICBench() async throws {
         let (inviteStream, inviteWriter) = AsyncStream<(UInt16, String)>.makeStream()
         let (hostReadyStream, hostReadyWriter) = AsyncStream<Void>.makeStream()
         let (clientReadyStream, clientReadyWriter) = AsyncStream<Void>.makeStream()
-        let (doneStream, doneWriter) = AsyncStream<(LiveVideoDecoder.DecodedFrame, Int)>.makeStream()
-        let renderStartLock = OSAllocatedUnfairLock(initialState: 0.0)
+        let (doneStream, doneWriter) = AsyncStream<Data>.makeStream()
 
         let serverTask = Task {
             defer { inviteWriter.finish(); hostReadyWriter.finish() }
@@ -659,10 +653,7 @@ func runVideoOverQUICBench() async throws {
             try await client.connect(
                 host: "127.0.0.1", port: port, key: key,
                 onConnect: { clientReadyWriter.yield(()); clientReadyWriter.finish() },
-                onFrame: { data in
-                    guard let decoded = try? decoder.decode(data) else { return }
-                    doneWriter.yield((decoded, data.count))
-                }
+                onFrame: { doneWriter.yield($0) }
             )
         }
         defer { clientTask.cancel() }
@@ -683,13 +674,12 @@ func runVideoOverQUICBench() async throws {
         for i in 0..<5 {
             r.submit(scene: wl.buildScene(i))
             let t0 = CACurrentMediaTime()
-            renderStartLock.withLock { $0 = t0 }
             _ = await r.render(to: layer)
             if let pb = await pbIter.next() {
-                let enc = try await encoder.encodeAsync(pb.buffer, timestamp: t0, forceKeyframe: i == 0)
+                let enc = try await encoder.encode(SendablePixelBuffer(buffer: pb.buffer, timestamp: t0), forceKeyframe: i == 0)
                 server.sendFrame(enc.data, isKeyframe: enc.isKeyframe)
-                if let (decoded, _) = await doneIter.next(),
-                   let surface = CVPixelBufferGetIOSurface(decoded.pixelBuffer)?.takeUnretainedValue() {
+                if let data = await doneIter.next(),
+                   let surface = CVPixelBufferGetIOSurface(try await decoder.decode(data).pixelBuffer)?.takeUnretainedValue() {
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
                     presentLayer.contents = surface
@@ -707,9 +697,10 @@ func runVideoOverQUICBench() async throws {
             let t0 = CACurrentMediaTime()
             _ = await r.render(to: layer)
             guard let pb = await pbIter.next() else { break }
-            let enc = try await encoder.encodeAsync(pb.buffer, timestamp: t0, forceKeyframe: false)
+            let enc = try await encoder.encode(SendablePixelBuffer(buffer: pb.buffer, timestamp: t0))
             server.sendFrame(enc.data, isKeyframe: enc.isKeyframe)
-            guard let (decoded, bytes) = await doneIter.next() else { break }
+            guard let data = await doneIter.next() else { break }
+            let decoded = try await decoder.decode(data)
             if let surface = CVPixelBufferGetIOSurface(decoded.pixelBuffer)?.takeUnretainedValue() {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -718,7 +709,7 @@ func runVideoOverQUICBench() async throws {
             }
             let presentedAt = CACurrentMediaTime()
             e2eSamples.append((presentedAt - decoded.timestamp) * 1000)
-            totalBytes += bytes
+            totalBytes += data.count
         }
         let wallElapsed = CACurrentMediaTime() - wallStart
         let fps = 45.0 / max(wallElapsed, 1e-6)
@@ -745,6 +736,74 @@ func runVideoOverQUICBench() async throws {
     }
 }
 
+/// What the live path reports from any thread. A pass reads it after its last frame.
+private enum LiveBenchEvent: Sendable {
+    case sent(at: Double)
+    case received(bytes: Int, at: Double)
+    case shown(rendered: Double, at: Double)
+    case settled(at: Double)
+}
+
+private struct LiveBenchPass {
+    let fps: Double
+    let accepted: Int
+    let e2e: VideoStats
+    let mbps: Double
+    let settleMS: Double?
+}
+
+@MainActor
+private func makeBenchReceiver(layer: CALayer, report: AsyncStream<LiveBenchEvent>.Continuation) -> LiveMediaReceiver {
+    let show: @MainActor @Sendable (Any) -> Void = { [layer] contents in
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.contents = contents
+        CATransaction.commit()
+    }
+    return LiveMediaReceiver(
+        onPixelBuffer: { frame, _ in
+            report.yield(.shown(rendered: frame.timestamp, at: CACurrentMediaTime()))
+            Task { @MainActor in
+                if let surface = CVPixelBufferGetIOSurface(frame.pixelBuffer)?.takeUnretainedValue() { show(surface) }
+            }
+        },
+        onImage: { image, isSettled in
+            if isSettled { report.yield(.settled(at: CACurrentMediaTime())) }
+            Task { @MainActor in show(image) }
+        },
+        onInvalidFrame: {}
+    )
+}
+
+/// Counts the events of the frames that a pass rendered from `start` on. Waits up to 3 s for the last ones.
+@MainActor
+private func summarize(_ events: AsyncStream<LiveBenchEvent>, from start: Double, lastRender: Double, waitsForSettle: Bool,
+                       finish: @escaping @Sendable () -> Void) async -> LiveBenchPass {
+    let timeout = Task {
+        // Without a settled image nothing marks the end.
+        try? await Task.sleep(for: waitsForSettle ? .seconds(3) : .milliseconds(300))
+        finish()
+    }
+    defer { timeout.cancel() }
+    var samples: [Double] = [], accepted = 0, bytes = 0, lastShown = start, settleMS: Double?
+    loop: for await event in events {
+        switch event {
+        case .sent(let at) where at >= start: accepted += 1
+        case .received(let count, let at) where at >= start: bytes += count
+        case .shown(let rendered, let at) where rendered >= start:
+            samples.append((at - rendered) * 1000)
+            lastShown = at
+        case .settled(let at) where at >= lastRender:
+            settleMS = (at - lastRender) * 1000
+            break loop
+        default: break
+        }
+    }
+    let elapsed = max(lastShown - start, 1e-6)
+    return LiveBenchPass(fps: Double(samples.count) / elapsed, accepted: accepted, e2e: VideoStats(samples),
+                         mbps: Double(bytes) * 8 / 1_000_000 / elapsed, settleMS: settleMS)
+}
+
 @MainActor
 func runVideoPipelinedQUICBench() async throws {
     _ = NSApplication.shared
@@ -760,7 +819,7 @@ func runVideoPipelinedQUICBench() async throws {
     for wl in workloads {
         let pw = Int(wl.viewport.width * wl.scale)
         let ph = Int(wl.viewport.height * wl.scale)
-        func runPass(pacedMaxFPS: Double, frames: Int, measureSettle: Bool) async throws -> (fps: Double, accepted: Int, e2e: VideoStats, mbps: Double, settleMS: Double?) {
+        func runPass(pacedMaxFPS: Double, frames: Int, measureSettle: Bool) async throws -> LiveBenchPass {
             let r = try MetalBackgroundRenderer()
             if wl.needsGlassTexture {
                 try r.textures.register(makeVideoGlassBackdrop(width: pw, height: ph), for: "preview.video.glass")
@@ -768,55 +827,14 @@ func runVideoPipelinedQUICBench() async throws {
             let layer = makeVideoMetalLayer(device: r.device, viewport: wl.viewport, scale: wl.scale)
             let presentLayer = CALayer()
             presentLayer.contentsGravity = .resizeAspect
-            struct LayerBox: @unchecked Sendable { let layer: CALayer }
-            let layerBox = LayerBox(layer: presentLayer)
-            struct SurfaceBox: @unchecked Sendable { let value: Any }
 
             let server = PreviewQUICLink(loopbackOnly: true, mode: .perGOP)
             let client = PreviewQUICLink(loopbackOnly: true, mode: .perGOP)
             let (inviteStream, inviteWriter) = AsyncStream<(UInt16, String)>.makeStream()
             let (hostReadyStream, hostReadyWriter) = AsyncStream<Void>.makeStream()
             let (clientReadyStream, clientReadyWriter) = AsyncStream<Void>.makeStream()
-            let (videoDoneStream, videoDoneWriter) = AsyncStream<(Double, Double)>.makeStream()
-            let (settleDoneStream, settleDoneWriter) = AsyncStream<Double>.makeStream()
-            let totalBytesBox = OSAllocatedUnfairLock(initialState: 0)
-            let receivedCountBox = OSAllocatedUnfairLock(initialState: 0)
-            let acceptedCountBox = OSAllocatedUnfairLock(initialState: 0)
-            let measuringBox = OSAllocatedUnfairLock(initialState: false)
-
-            let receiver = LiveMediaReceiver(
-                onPixelBuffer: { frame, _ in
-                    let presented = CACurrentMediaTime()
-                    let ts = frame.timestamp
-                    if let surface = CVPixelBufferGetIOSurface(frame.pixelBuffer)?.takeUnretainedValue() {
-                        let content = SurfaceBox(value: surface)
-                        DispatchQueue.main.async {
-                            CATransaction.begin()
-                            CATransaction.setDisableActions(true)
-                            layerBox.layer.contents = content.value
-                            CATransaction.commit()
-                        }
-                    }
-                    if measuringBox.withLock({ $0 }) {
-                        receivedCountBox.withLock { $0 += 1 }
-                        videoDoneWriter.yield((ts, presented))
-                    }
-                },
-                onImage: { image, isSettle in
-                    let done = CACurrentMediaTime()
-                    let content = SurfaceBox(value: image)
-                    DispatchQueue.main.async {
-                        CATransaction.begin()
-                        CATransaction.setDisableActions(true)
-                        layerBox.layer.contents = content.value
-                        CATransaction.commit()
-                    }
-                    if isSettle {
-                        settleDoneWriter.yield(done)
-                    }
-                },
-                onInvalidFrame: {}
-            )
+            let (events, report) = AsyncStream<LiveBenchEvent>.makeStream()
+            let receiver = makeBenchReceiver(layer: presentLayer, report: report)
 
             let serverTask = Task {
                 defer { inviteWriter.finish(); hostReadyWriter.finish() }
@@ -832,14 +850,12 @@ func runVideoPipelinedQUICBench() async throws {
             var inviteIter = inviteStream.makeAsyncIterator()
             let (port, key) = await inviteIter.next()!
             let clientTask = Task {
-                defer { clientReadyWriter.finish(); videoDoneWriter.finish(); settleDoneWriter.finish() }
+                defer { clientReadyWriter.finish(); report.finish() }
                 try await client.connect(
                     host: "127.0.0.1", port: port, key: key,
                     onConnect: { clientReadyWriter.yield(()); clientReadyWriter.finish() },
                     onFrame: { data in
-                        if measuringBox.withLock({ $0 }) {
-                            totalBytesBox.withLock { $0 += data.count }
-                        }
+                        report.yield(.received(bytes: data.first == LiveMediaEnvelope.settleTag ? 0 : data.count, at: CACurrentMediaTime()))
                         receiver.accept(data)
                     }
                 )
@@ -856,9 +872,10 @@ func runVideoPipelinedQUICBench() async throws {
                 maxFPS: 60,
                 keyFrameInterval: 120,
                 maxInFlight: 2,
-                settleDelay: 0.150,
+                settleDelay: .milliseconds(150),
                 enableLosslessSettle: measureSettle,
                 onVideoFrame: { [weak server] packet, isKey in
+                    report.yield(.sent(at: CACurrentMediaTime()))
                     server?.sendFrame(packet, isKeyframe: isKey)
                 },
                 onSettleFrame: { [weak server] packet in
@@ -867,13 +884,7 @@ func runVideoPipelinedQUICBench() async throws {
             )
             defer { pipeline.cancel() }
 
-            r.setPreviewPixelBufferHandler(maxFPS: pacedMaxFPS, inFlightLimit: 2) { surface in
-                if pipeline.submit(surface) {
-                    if measuringBox.withLock({ $0 }) {
-                        acceptedCountBox.withLock { $0 += 1 }
-                    }
-                }
-            }
+            r.setPreviewPixelBufferHandler(maxFPS: pacedMaxFPS, inFlightLimit: 2) { pipeline.submit($0) }
 
             // Warmup 10 frames (force pipeline prime)
             for i in 0..<10 {
@@ -882,12 +893,6 @@ func runVideoPipelinedQUICBench() async throws {
                 try await Task.sleep(for: .milliseconds(16))
             }
             try await Task.sleep(for: .milliseconds(50))
-
-            // Start measured window
-            totalBytesBox.withLock { $0 = 0 }
-            receivedCountBox.withLock { $0 = 0 }
-            acceptedCountBox.withLock { $0 = 0 }
-            measuringBox.withLock { $0 = true }
 
             let wallStart = CACurrentMediaTime()
             var nextDeadline = wallStart
@@ -907,42 +912,13 @@ func runVideoPipelinedQUICBench() async throws {
                     try await Task.sleep(for: .milliseconds(4))
                 }
             }
-            let accepted = acceptedCountBox.withLock { $0 }
-            // Drain up to accepted frames (bounded timeout)
-            var e2eSamples: [Double] = []
-            var vIter = videoDoneStream.makeAsyncIterator()
-            let drainTask = Task {
-                try? await Task.sleep(for: .seconds(3))
-                videoDoneWriter.finish()
-            }
-            while e2eSamples.count < max(1, accepted) {
-                guard let (sentTS, presented) = await vIter.next() else { break }
-                e2eSamples.append((presented - sentTS) * 1000)
-            }
-            drainTask.cancel()
-            let wallElapsed = CACurrentMediaTime() - wallStart
-            let totalBytes = totalBytesBox.withLock { $0 }
-            let fps = Double(e2eSamples.count) / max(wallElapsed, 1e-6)
-            let mbps = (Double(totalBytes) * 8.0 / 1_000_000.0) / max(wallElapsed, 1e-6)
-
-            var settleMS: Double?
-            if measureSettle {
-                let sTimeout = Task {
-                    try? await Task.sleep(for: .seconds(3))
-                    settleDoneWriter.finish()
-                }
-                var sIter = settleDoneStream.makeAsyncIterator()
-                if let settledAt = await sIter.next() {
-                    settleMS = (settledAt - lastRenderAt) * 1000
-                }
-                sTimeout.cancel()
-            }
+            let pass = await summarize(events, from: wallStart, lastRender: lastRenderAt, waitsForSettle: measureSettle) { report.finish() }
 
             r.setPreviewPixelBufferHandler(nil)
             server.stop()
             try? await serverTask.value
             try? await clientTask.value
-            return (fps, accepted, VideoStats(e2eSamples), mbps, settleMS)
+            return pass
         }
 
         let uncapped = try await runPass(pacedMaxFPS: 0, frames: 90, measureSettle: false)
@@ -976,53 +952,14 @@ func runVideoTCPRelayBench() async throws {
         let layer = makeVideoMetalLayer(device: r.device, viewport: wl.viewport, scale: wl.scale)
         let presentLayer = CALayer()
         presentLayer.contentsGravity = .resizeAspect
-        struct LayerBox: @unchecked Sendable { let layer: CALayer }
-        let layerBox = LayerBox(layer: presentLayer)
-        struct SurfaceBox: @unchecked Sendable { let value: Any }
 
         let server = PreviewLiveLink(loopbackOnly: true)
         let client = PreviewLiveLink(loopbackOnly: true)
         let (inviteStream, inviteWriter) = AsyncStream<(UInt16, String)>.makeStream()
         let (hostReadyStream, hostReadyWriter) = AsyncStream<Void>.makeStream()
         let (clientReadyStream, clientReadyWriter) = AsyncStream<Void>.makeStream()
-        let (videoDoneStream, videoDoneWriter) = AsyncStream<(Double, Double)>.makeStream()
-        let (settleDoneStream, settleDoneWriter) = AsyncStream<Double>.makeStream()
-        let totalBytesBox = OSAllocatedUnfairLock(initialState: 0)
-        let acceptedCountBox = OSAllocatedUnfairLock(initialState: 0)
-        let measuringBox = OSAllocatedUnfairLock(initialState: false)
-
-        let receiver = LiveMediaReceiver(
-            onPixelBuffer: { frame, _ in
-                let presented = CACurrentMediaTime()
-                let ts = frame.timestamp
-                if let surface = CVPixelBufferGetIOSurface(frame.pixelBuffer)?.takeUnretainedValue() {
-                    let content = SurfaceBox(value: surface)
-                    DispatchQueue.main.async {
-                        CATransaction.begin()
-                        CATransaction.setDisableActions(true)
-                        layerBox.layer.contents = content.value
-                        CATransaction.commit()
-                    }
-                }
-                if measuringBox.withLock({ $0 }) {
-                    videoDoneWriter.yield((ts, presented))
-                }
-            },
-            onImage: { image, isSettle in
-                let done = CACurrentMediaTime()
-                let content = SurfaceBox(value: image)
-                DispatchQueue.main.async {
-                    CATransaction.begin()
-                    CATransaction.setDisableActions(true)
-                    layerBox.layer.contents = content.value
-                    CATransaction.commit()
-                }
-                if isSettle {
-                    settleDoneWriter.yield(done)
-                }
-            },
-            onInvalidFrame: {}
-        )
+        let (events, report) = AsyncStream<LiveBenchEvent>.makeStream()
+        let receiver = makeBenchReceiver(layer: presentLayer, report: report)
 
         let serverTask = Task { @MainActor in
             defer { inviteWriter.finish(); hostReadyWriter.finish() }
@@ -1039,14 +976,12 @@ func runVideoTCPRelayBench() async throws {
         var inviteIter = inviteStream.makeAsyncIterator()
         let (port, key) = await inviteIter.next()!
         let clientTask = Task { @MainActor in
-            defer { clientReadyWriter.finish(); videoDoneWriter.finish(); settleDoneWriter.finish() }
+            defer { clientReadyWriter.finish(); report.finish() }
             try await client.connect(
                 host: "127.0.0.1", port: port, key: key,
                 onConnect: { clientReadyWriter.yield(()); clientReadyWriter.finish() },
                 onMessage: { data in
-                    if measuringBox.withLock({ $0 }) {
-                        totalBytesBox.withLock { $0 += data.count }
-                    }
+                    report.yield(.received(bytes: data.first == LiveMediaEnvelope.settleTag ? 0 : data.count, at: CACurrentMediaTime()))
                     receiver.accept(data)
                 }
             )
@@ -1058,37 +993,23 @@ func runVideoTCPRelayBench() async throws {
         var clientReadyIter = clientReadyStream.makeAsyncIterator()
         _ = await clientReadyIter.next()
 
+        guard let video = server.video else { continue }
         let pipeline = LiveVideoSenderPipeline(
             codec: .hevc,
             maxFPS: 60,
             keyFrameInterval: 120,
             maxInFlight: 2,
-            settleDelay: 0.150,
+            settleDelay: .milliseconds(150),
             enableLosslessSettle: true,
-            onVideoFrame: { [weak server] packet, isKey in
-                DispatchQueue.main.async { [weak server] in
-                    MainActor.assumeIsolated {
-                        server?.sendVideoFrame(packet, isKeyframe: isKey)
-                    }
-                }
+            onVideoFrame: { packet, isKey in
+                report.yield(.sent(at: CACurrentMediaTime()))
+                video.send(packet, isKeyframe: isKey)
             },
-            onSettleFrame: { [weak server] packet in
-                DispatchQueue.main.async { [weak server] in
-                    MainActor.assumeIsolated {
-                        server?.sendAuxiliaryFrame(packet)
-                    }
-                }
-            }
+            onSettleFrame: { video.sendAuxiliary($0) }
         )
         defer { pipeline.cancel() }
 
-        r.setPreviewPixelBufferHandler(maxFPS: 60, inFlightLimit: 2) { surface in
-            if pipeline.submit(surface) {
-                if measuringBox.withLock({ $0 }) {
-                    acceptedCountBox.withLock { $0 += 1 }
-                }
-            }
-        }
+        r.setPreviewPixelBufferHandler(maxFPS: 60, inFlightLimit: 2) { pipeline.submit($0) }
 
         // Warmup 5 frames
         for i in 0..<5 {
@@ -1097,10 +1018,6 @@ func runVideoTCPRelayBench() async throws {
             try await Task.sleep(for: .milliseconds(16))
         }
         try await Task.sleep(for: .milliseconds(50))
-
-        totalBytesBox.withLock { $0 = 0 }
-        acceptedCountBox.withLock { $0 = 0 }
-        measuringBox.withLock { $0 = true }
 
         let frames = 45
         let wallStart = CACurrentMediaTime()
@@ -1118,41 +1035,15 @@ func runVideoTCPRelayBench() async throws {
             }
         }
 
-        let accepted = acceptedCountBox.withLock { $0 }
-        var e2eSamples: [Double] = []
-        var vIter = videoDoneStream.makeAsyncIterator()
-        let drainTask = Task {
-            try? await Task.sleep(for: .seconds(3))
-            videoDoneWriter.finish()
-        }
-        while e2eSamples.count < max(1, accepted) {
-            guard let (sentTS, presented) = await vIter.next() else { break }
-            e2eSamples.append((presented - sentTS) * 1000)
-        }
-        drainTask.cancel()
-        let wallElapsed = CACurrentMediaTime() - wallStart
-        let totalBytes = totalBytesBox.withLock { $0 }
-        let fps = Double(e2eSamples.count) / max(wallElapsed, 1e-6)
-        let mbps = (Double(totalBytes) * 8.0 / 1_000_000.0) / max(wallElapsed, 1e-6)
-
-        var settleMS: Double?
-        let sTimeout = Task {
-            try? await Task.sleep(for: .seconds(3))
-            settleDoneWriter.finish()
-        }
-        var sIter = settleDoneStream.makeAsyncIterator()
-        if let settledAt = await sIter.next() {
-            settleMS = (settledAt - lastRenderAt) * 1000
-        }
-        sTimeout.cancel()
+        let pass = await summarize(events, from: wallStart, lastRender: lastRenderAt, waitsForSettle: true) { report.finish() }
 
         r.setPreviewPixelBufferHandler(nil)
         server.stop()
         try? await serverTask.value
         try? await clientTask.value
 
-        let e2e = VideoStats(e2eSamples)
-        let settleStr = settleMS.map { "\(vfmt($0, digits: 0)) ms" } ?? ">4 MiB / skip"
-        print("| \(wl.name) | \(pw)×\(ph) | **\(vfmt(fps, digits: 1)) fps** | \(accepted) / \(frames) | **\(vfmt(e2e.median)) / \(vfmt(e2e.p95)) / \(vfmt(e2e.p99))** | \(vfmt(mbps, digits: 1)) Mbps | \(settleStr) |")
+        let settleStr = pass.settleMS.map { "\(vfmt($0, digits: 0)) ms" } ?? ">4 MiB / skip"
+        let e2e = pass.e2e
+        print("| \(wl.name) | \(pw)×\(ph) | **\(vfmt(pass.fps, digits: 1)) fps** | \(pass.accepted) / \(frames) | **\(vfmt(e2e.median)) / \(vfmt(e2e.p95)) / \(vfmt(e2e.p99))** | \(vfmt(pass.mbps, digits: 1)) Mbps | \(settleStr) |")
     }
 }

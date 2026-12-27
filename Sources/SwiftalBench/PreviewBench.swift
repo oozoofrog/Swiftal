@@ -2,7 +2,6 @@ import AppKit
 import CryptoKit
 import Foundation
 import Metal
-import os
 import QuartzCore
 import Swiftal
 import SwiftalDSL
@@ -445,13 +444,13 @@ private func measureReverseEventContention(framePayload: Data, eventCount: Int) 
 @MainActor
 private func measureSessionMotionToPhoton(rounds: Int) async throws -> (inputMS: BenchStats, returnMS: BenchStats, totalMS: BenchStats) {
     let step = Signal(0)
-    let hostInputAt = OSAllocatedUnfairLock(initialState: 0.0)
+    let hostInputAt = Signal(0.0)
     let host = try SwiftalHostView(clearColor: .ground, context: SwiftalMetalContext.shared()) {
         let count = step.value
         SwiftalDSL.VStack(alignment: .leading, spacing: 12) {
             Text("Motion-to-Photon Step: \(count)")
             Button("Toggle \(count)") {
-                hostInputAt.withLock { $0 = CACurrentMediaTime() }
+                hostInputAt.update { $0 = CACurrentMediaTime() }
                 step.update { $0 += 1 }
             }
         }.padding(24)
@@ -522,7 +521,7 @@ private func measureSessionMotionToPhoton(rounds: Int) async throws -> (inputMS:
         while step.peek() == prevStep {
             try await Task.sleep(for: .microseconds(250))
         }
-        let tHost = hostInputAt.withLock { $0 }
+        let tHost = hostInputAt.peek()
         await host.engine.buildScene()
         _ = await renderer.render(to: layer)
 

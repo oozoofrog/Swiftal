@@ -16,17 +16,7 @@ struct LockLintTests {
         name: "lock",
         pattern: #"\b(?:OSAllocatedUnfairLock|os_unfair_lock\w*|OSSpinLock\w*|OSAtomic\w*|NSLock|NSRecursiveLock|NSConditionLock|NSDistributedLock|NSCondition|NSLocking|pthread_(?:mutex|rwlock|cond|spin)\w*|objc_sync_(?:enter|exit)|os_sync_w\w+|sem_(?:init|open|wait|trywait|post)|semaphore_(?:create|wait|signal|timedwait)\w*|Mutex)\b"#,
         coversTests: true,
-        existing: [
-            "Sources/SwiftalBench/PreviewBench.swift": 1,
-            "Sources/SwiftalBench/VideoBench.swift": 8,
-            "Sources/SwiftalPreview/LiveVideoCodec.swift": 5,
-            "Sources/SwiftalPreview/PreviewLiveSession.swift": 1,
-            "Sources/SwiftalPreview/PreviewQUICLink.swift": 5,
-            "Sources/SwiftalPreview/PreviewXPC.swift": 1,
-            "Tests/SwiftalPreviewTests/LiveSessionTests.swift": 2,
-            "Tests/SwiftalPreviewTests/LiveVideoCodecTests.swift": 5,
-            "Tests/SwiftalPreviewTests/PreviewQUICLinkTests.swift": 2
-        ])
+        existing: [:])
 
     private static let atomics = Rule(
         name: "atomic",
@@ -43,17 +33,7 @@ struct LockLintTests {
         name: "Dispatch",
         pattern: #"\b(?:Dispatch[A-Z]\w*|dispatch(?:_\w+|Main|Precondition)|\w+SetDispatchQueue|\w+_queue|OperationQueue|NSOperationQueue|BlockOperation|delegateQueue|concurrentPerform|asyncAfter|asyncAndWait|sec_protocol_options_set_\w+_block)\b|\bimport[ \t]+(?:\w+[ \t]+)?Dispatch\b|\bDispatch\s*(?:\.|::)|\.(?:async|sync)\s*[({]|\b(?:q|\w+Q)ueue\s*:(?!\s*(?:nil\b|\[|\(?(?:any\s+)?MTL))|[:(,]\s*\.global\s*\("#,
         coversTests: true,
-        existing: [
-            "Sources/SwiftalBench/VideoBench.swift": 12,
-            "Sources/SwiftalPreview/LiveSurface.swift": 6,
-            "Sources/SwiftalPreview/LiveVideoCodec.swift": 15,
-            "Sources/SwiftalPreview/PreviewLiveLink.swift": 2,
-            "Sources/SwiftalPreview/PreviewLiveSession.swift": 10,
-            "Sources/SwiftalPreview/PreviewQUICLink.swift": 18,
-            "Sources/SwiftalPreview/PreviewTransfer.swift": 2,
-            "Sources/SwiftalPreview/UIKitLiveSurface.swift": 6,
-            "Tests/SwiftalPreviewTests/LiveSessionTests.swift": 4
-        ])
+        existing: [:])
 
     /// Timers, display links and delayed selectors run on a run loop without naming it.
     private static let threads = Rule(
@@ -73,10 +53,7 @@ struct LockLintTests {
         pattern: #"\b(?:class|extension)\b[^{}]*@unchecked\s+(?:@\w+\s+)?Sendable|\bnonisolated\s*\(\s*unsafe\s*\)"#,
         coversTests: false,
         existing: [
-            "Sources/SwiftalCore/GPUDataStream.swift": 1,
-            "Sources/SwiftalPreview/LiveVideoCodec.swift": 4,
-            "Sources/SwiftalPreview/PreviewQUICLink.swift": 3,
-            "Sources/SwiftalPreview/PreviewXPC.swift": 1
+            "Sources/SwiftalCore/GPUDataStream.swift": 1
         ])
 
     private static let rules = [locks, atomics, dispatch, threads, unchecked]

@@ -352,6 +352,11 @@ scenes need (images, morphs, 3D) count once for each view that uses them. A clos
 still reads its last glyph page. The context asks one view after the other, so views that change meanwhile can give a sum that was
 not true at any one moment.
 
+### `PreviewTransfer.share` waits for the receiver
+
+**Runtime:** `share(source:onReady:)` returns when the receiver has the whole document and closes the connection. Before, it returned
+when the last byte left the sender. The formats of all preview connections are the same, so 0.25 and this version can connect to each other.
+
 ### Generated Xcode previews
 
 A `#Preview` from Swiftal Canvas calls `buildSceneSync`. Delete the generated `#if DEBUG` block and choose

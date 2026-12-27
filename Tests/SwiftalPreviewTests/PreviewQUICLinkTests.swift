@@ -1,7 +1,6 @@
 #if os(macOS)
 import Foundation
 import Testing
-import os
 @testable import SwiftalPreview
 
 @MainActor
@@ -19,7 +18,7 @@ struct PreviewQUICLinkTests {
         lifetime: Duration = .seconds(60),
         connected: @escaping PreviewQUICLink.Connected = {},
         ended: @escaping @Sendable () -> Void = {},
-        onEvent: @escaping PreviewQUICLink.Message = { _ in }
+        onEvent: @escaping PreviewQUICLink.Event = { _ in }
     ) async throws -> (Task<Void, any Error>, Invitation) {
         let (stream, writer) = AsyncStream<Invitation>.makeStream()
         let task = Task {
@@ -45,8 +44,7 @@ struct PreviewQUICLinkTests {
         // plus 10 reverse ordered events.
         let totalFrames = 80
         let events = (0..<10).map { Data(repeating: UInt8($0 + 1), count: 256) }
-        let receivedFrames = OSAllocatedUnfairLock(initialState: 0)
-        let receivedEvents = OSAllocatedUnfairLock(initialState: [Data]())
+        var receivedEvents: [Data] = []
         let (frameAckStream, frameAckWriter) = AsyncStream<Int>.makeStream()
 
         let (hostReadyStream, hostReadyWriter) = AsyncStream<Void>.makeStream()
@@ -55,11 +53,8 @@ struct PreviewQUICLinkTests {
             connected: { hostReadyWriter.yield(()); hostReadyWriter.finish() },
             ended: { hostReadyWriter.finish() },
             onEvent: { data in
-                let count = receivedEvents.withLock { list -> Int in
-                    list.append(data)
-                    return list.count
-                }
-                if count == events.count { server.stop() }
+                receivedEvents.append(data)
+                if receivedEvents.count == events.count { server.stop() }
             }
         )
         defer { hostReadyWriter.finish(); serverTask.cancel(); server.stop(); client.stop() }
@@ -70,16 +65,7 @@ struct PreviewQUICLinkTests {
             try await client.connect(
                 host: "127.0.0.1", port: invite.port, key: invite.key,
                 onConnect: { clientReadyWriter.yield(()); clientReadyWriter.finish() },
-                onFrame: { data in
-                    let n = receivedFrames.withLock { count -> Int in
-                        count += 1
-                        return count
-                    }
-                    frameAckWriter.yield(data.count)
-                    if n == totalFrames {
-                        for event in events { client.send(event) }
-                    }
-                }
+                onFrame: { frameAckWriter.yield($0.count) }
             )
         }
         defer { clientTask.cancel() }
@@ -104,11 +90,12 @@ struct PreviewQUICLinkTests {
             let got = try #require(await ackIter.next())
             #expect(got == payload.count)
         }
+        for event in events { client.send(event) }
 
         try await serverTask.value
         try await clientTask.value
-        #expect(receivedFrames.withLock { $0 } == totalFrames)
-        #expect(receivedEvents.withLock { $0 } == events)
+        #expect(await ackIter.next() == nil)
+        #expect(receivedEvents == events)
     }
 
     @Test func wrongKeyFailsChannelBoundAuthentication() async throws {

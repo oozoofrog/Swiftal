@@ -4,7 +4,6 @@ import CryptoKit
 import Network
 import Swiftal
 import Testing
-import os
 @testable import SwiftalPreview
 
 @MainActor @Suite(.serialized) struct LiveSessionTests {
@@ -326,17 +325,21 @@ import os
         #expect(publisher.activeTransport == nil || publisher.activeTransport == .quicVideo)
     }
 
-    nonisolated private static func forwardProxy(_ from: NWConnection, _ to: NWConnection) {
-        from.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
-            if let data, !data.isEmpty {
-                to.send(content: data, completion: .contentProcessed { sendErr in
-                    if sendErr != nil { from.cancel(); to.cancel(); return }
-                    if !isComplete && error == nil { forwardProxy(from, to) }
-                    else { from.cancel(); to.cancel() }
-                })
-            } else {
-                from.cancel()
-                to.cancel()
+    /// A TCP-only relay on loopback, such as MacCydeckRelay + LiveRelayClient. It has no UDP listener.
+    nonisolated private static func relay(to host: UInt16, ready: @escaping @Sendable (UInt16) -> Void) async throws {
+        @Sendable func forward(_ source: NetworkConnection<TCP>, _ target: NetworkConnection<TCP>) async throws {
+            while true {
+                let message = try await source.receive(atMost: 65536)
+                try await target.send(message.content, endOfStream: message.metadata.endOfStream)
+                if message.metadata.endOfStream { return }
+            }
+        }
+        let listener = try NetworkListener(using: .parameters(initialParameters: .listening(loopbackOnly: true)) { TCP() })
+        let ports = listener.ports()
+        _ = try await racing([{ for await port in ports { ready(port) } }]) {
+            try await listener.run { viewer in
+                let host = NetworkConnection(to: try .peer(host: "127.0.0.1", port: host)) { TCP() }
+                _ = try await racing([{ try await forward(viewer, host) }]) { try await forward(host, viewer) }
             }
         }
     }
@@ -368,47 +371,18 @@ import os
         var invitations = stream.makeAsyncIterator()
         let (hostPort, key) = try #require(await invitations.next())
 
-        // TCP-only loopback proxy simulating MacCydeckRelay + LiveRelayClient (no UDP listener).
-        let proxyQueue = DispatchQueue(label: "swiftal.test.tcp-relay-proxy")
-        let proxyParams = NWParameters.tcp
-        proxyParams.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
-        proxyParams.requiredInterfaceType = .loopback
-        let proxyListener = try NWListener(using: proxyParams)
-        let proxyPortBox = OSAllocatedUnfairLock<UInt16>(initialState: 0)
-        let proxyConns = OSAllocatedUnfairLock<[NWConnection]>(initialState: [])
-        let (proxyReadyStream, proxyReadyWriter) = AsyncStream<UInt16>.makeStream()
-        proxyListener.stateUpdateHandler = { state in
-            if case .ready = state, let p = proxyListener.port?.rawValue {
-                proxyPortBox.withLock { $0 = p }
-                proxyReadyWriter.yield(p)
-                proxyReadyWriter.finish()
-            }
+        let (relayPorts, relayWriter) = AsyncStream<UInt16>.makeStream()
+        let relay = Task {
+            defer { relayWriter.finish() }
+            try await Self.relay(to: hostPort) { relayWriter.yield($0) }
         }
-        proxyListener.newConnectionHandler = { clientConn in
-            let upstream = NWConnection(
-                host: .ipv4(.loopback),
-                port: NWEndpoint.Port(rawValue: hostPort)!,
-                using: .tcp
-            )
-            proxyConns.withLock { $0.append(clientConn); $0.append(upstream) }
-            clientConn.start(queue: proxyQueue)
-            upstream.start(queue: proxyQueue)
-            Self.forwardProxy(clientConn, upstream)
-            Self.forwardProxy(upstream, clientConn)
-        }
-        proxyListener.start(queue: proxyQueue)
-        defer {
-            proxyListener.cancel()
-            for conn in proxyConns.withLock({ let list = $0; $0.removeAll(); return list }) {
-                conn.cancel()
-            }
-        }
-        var proxyIter = proxyReadyStream.makeAsyncIterator()
-        let proxyPort = try #require(await proxyIter.next())
+        defer { relay.cancel() }
+        var relayIterator = relayPorts.makeAsyncIterator()
+        let relayPort = try #require(await relayIterator.next())
 
         var remote: LiveSurface?
         let client = Task {
-            try await viewer.connect(host: "127.0.0.1", port: proxyPort, key: key) { vc in
+            try await viewer.connect(host: "127.0.0.1", port: relayPort, key: key) { vc in
                 remote = vc.view as? LiveSurface
                 remote?.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
             }

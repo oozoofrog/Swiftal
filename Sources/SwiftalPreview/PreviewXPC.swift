@@ -167,23 +167,63 @@ public enum PreviewXPC {
     }
 }
 
-/// All connections to this listener share a single slot. The lock protects the
-/// complete check-and-remove operation, including expiry and service retention.
-final class PreviewMailbox: NSObject, NSXPCListenerDelegate, PreviewMailboxProtocol, @unchecked Sendable {
-    private struct Entry {
-        let ciphertext: Data
-        let verifier: Data
-        let deadline: ContinuousClock.Instant
+/// All connections to this listener share a single slot. XPC calls it on any thread.
+final class PreviewMailbox: NSObject, NSXPCListenerDelegate, PreviewMailboxProtocol, Sendable {
+    /// The actor protects the complete check-and-remove operation, including expiry and service retention.
+    private actor Slot {
+        private struct Entry {
+            let ciphertext: Data
+            let verifier: Data
+            let deadline: ContinuousClock.Instant
+        }
+        private let keepAlive: Bool
+        private let lifetime: Duration
+        private var entry: Entry?
+        private var timer: Task<Void, Never>?
+
+        init(keepAlive: Bool, lifetime: Duration) {
+            self.keepAlive = keepAlive
+            self.lifetime = lifetime
+        }
+
+        func deposit(_ ciphertext: Data, verifier: Data) -> Bool {
+            discardExpired()
+            guard entry == nil, verifier.count == 32, ciphertext.count > 28,
+                  ciphertext.count <= PreviewTransfer.maximumCiphertextBytes else { return false }
+            if keepAlive { xpc_transaction_begin() }
+            let deadline = ContinuousClock.now.advanced(by: lifetime)
+            entry = Entry(ciphertext: ciphertext, verifier: verifier, deadline: deadline)
+            timer = Task { [weak self] in
+                do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+                await self?.discardExpired()
+            }
+            return true
+        }
+
+        func redeem(_ proof: Data) -> Data? {
+            discardExpired()
+            guard let entry, proof.count == 32,
+                  SHA256.hash(data: proof) == entry.verifier else { return nil }
+            clear()
+            return entry.ciphertext
+        }
+
+        private func discardExpired() {
+            if let entry, entry.deadline <= .now { clear() }
+        }
+
+        private func clear() {
+            entry = nil
+            timer?.cancel()
+            timer = nil
+            if keepAlive { xpc_transaction_end() }
+        }
     }
-    private let lock = NSLock()
-    private let keepAlive: Bool
-    private let lifetime: Duration
-    private var entry: Entry?
-    private var timer: Task<Void, Never>?
+
+    private let slot: Slot
 
     init(keepAlive: Bool = false, lifetime: Duration = .seconds(120)) {
-        self.keepAlive = keepAlive
-        self.lifetime = lifetime
+        slot = Slot(keepAlive: keepAlive, lifetime: lifetime)
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
@@ -199,46 +239,11 @@ final class PreviewMailbox: NSObject, NSXPCListenerDelegate, PreviewMailboxProto
     }
 
     func deposit(_ ciphertext: Data, verifier: Data, reply: @escaping @Sendable (Bool) -> Void) {
-        let accepted = lock.withLock {
-            discardExpired()
-            guard entry == nil, verifier.count == 32, ciphertext.count > 28,
-                  ciphertext.count <= PreviewTransfer.maximumCiphertextBytes else { return false }
-            if keepAlive { xpc_transaction_begin() }
-            let deadline = ContinuousClock.now.advanced(by: lifetime)
-            entry = Entry(ciphertext: ciphertext, verifier: verifier, deadline: deadline)
-            timer = Task { [weak self] in
-                do { try await ContinuousClock().sleep(until: deadline) } catch { return }
-                self?.expire()
-            }
-            return true
-        }
-        reply(accepted)
+        Task { reply(await slot.deposit(ciphertext, verifier: verifier)) }
     }
 
     func redeem(_ proof: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        let result: Data? = lock.withLock {
-            discardExpired()
-            guard let entry, proof.count == 32,
-                  SHA256.hash(data: proof) == entry.verifier else { return nil }
-            clear()
-            return entry.ciphertext
-        }
-        reply(result)
-    }
-
-    private func expire() {
-        lock.withLock { discardExpired() }
-    }
-
-    private func discardExpired() {
-        if let entry, entry.deadline <= .now { clear() }
-    }
-
-    private func clear() {
-        entry = nil
-        timer?.cancel()
-        timer = nil
-        if keepAlive { xpc_transaction_end() }
+        Task { reply(await slot.redeem(proof)) }
     }
 }
 #endif

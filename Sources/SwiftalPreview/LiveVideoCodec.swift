@@ -6,7 +6,6 @@ import Foundation
 import IOSurface
 import Swiftal
 import VideoToolbox
-import os
 
 package enum LiveVideoCodec: UInt8, Sendable {
     case hevc = 0
@@ -171,23 +170,28 @@ package enum LiveVideoError: LocalizedError, Sendable {
 }
 
 /// Low-latency hardware VideoToolbox encoder (HEVC or H.264) accepting IOSurface-backed `CVPixelBuffer`s.
-package final class LiveVideoEncoder: @unchecked Sendable {
+/// It belongs to one actor. Frames come out in the order of `start`.
+package final class LiveVideoEncoder {
+    struct Output: @unchecked Sendable {
+        let id: UInt64
+        fileprivate let sample: CMSampleBuffer?
+        fileprivate let status: OSStatus
+        fileprivate let width: Int
+        fileprivate let height: Int
+        fileprivate let timestamp: Double
+        /// The encoder may leave a frame out to keep the bit rate. The next frames do not need it.
+        var isLeftOut: Bool { status == noErr && sample == nil }
+    }
+
     private let codec: LiveVideoCodec
     private let explicitBitRate: Int?
     private let maxFPS: Int
     private let keyFrameInterval: Int
-    private let lock = OSAllocatedUnfairLock(initialState: State())
-
-    private struct State: @unchecked Sendable {
-        var session: VTCompressionSession?
-        var width: Int = 0
-        var height: Int = 0
-        var sentParameterSets: Bool = false
-    }
-
-    private struct SessionBox: @unchecked Sendable {
-        let session: VTCompressionSession
-    }
+    private var current: (session: VTCompressionSession, width: Int, height: Int)?
+    private var sentParameterSets = false
+    /// One for each frame that `start` accepted.
+    let outputs: AsyncStream<Output>
+    private let report: AsyncStream<Output>.Continuation
 
     package init(
         codec: LiveVideoCodec = .hevc,
@@ -199,150 +203,90 @@ package final class LiveVideoEncoder: @unchecked Sendable {
         self.explicitBitRate = bitRate
         self.maxFPS = max(1, min(120, maxFPS))
         self.keyFrameInterval = max(1, keyFrameInterval)
+        (outputs, report) = AsyncStream.makeStream()
     }
 
-    deinit {
-        invalidate()
-    }
+    deinit { invalidate() }
 
     package func invalidate() {
-        let box = lock.withLock { state -> SessionBox? in
-            let s = state.session
-            state.session = nil
-            state.width = 0
-            state.height = 0
-            state.sentParameterSets = false
-            return s.map(SessionBox.init)
-        }
-        if let session = box?.session {
-            VTCompressionSessionInvalidate(session)
-        }
+        if let current { VTCompressionSessionInvalidate(current.session) }
+        current = nil
     }
 
-    package func encode(
-        _ pixelBuffer: CVPixelBuffer,
-        timestamp: Double,
-        forceKeyframe: Bool = false,
-        completion: @escaping @Sendable (Result<(data: Data, isKeyframe: Bool), any Error>) -> Void
-    ) {
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        let session: VTCompressionSession
-        do {
-            session = try ensureSession(width: width, height: height)
-        } catch {
-            completion(.failure(error))
-            return
-        }
-
-        let pts = CMTime(seconds: max(0, timestamp), preferredTimescale: 1_000_000_000)
-        let duration = CMTime(value: 1, timescale: CMTimeScale(maxFPS))
-        var frameProps: CFDictionary?
-        if forceKeyframe {
-            frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!] as CFDictionary
-        }
-
-        let codecType = self.codec
-        let status = VTCompressionSessionEncodeFrame(
-            session,
-            imageBuffer: pixelBuffer,
-            presentationTimeStamp: pts,
-            duration: duration,
-            frameProperties: frameProps,
-            infoFlagsOut: nil
-        ) { [weak self] status, _, sampleBuffer in
-            guard status == noErr else {
-                completion(.failure(LiveVideoError.encodeFailed(status)))
-                return
-            }
-            guard let sampleBuffer,
-                  let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
-                completion(.failure(LiveVideoError.missingSampleBuffer))
-                return
-            }
-
-            let isKey = Self.isKeyframeSample(sampleBuffer)
-            let includePS = self?.lock.withLock { state -> Bool in
-                if isKey || !state.sentParameterSets {
-                    state.sentParameterSets = true
-                    return true
-                }
-                return false
-            } ?? isKey
-
-            let paramSets: [Data]
-            if includePS, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
-                paramSets = Self.extractParameterSets(from: formatDesc, codec: codecType)
-            } else {
-                paramSets = []
-            }
-
-            let payloadLen = CMBlockBufferGetDataLength(blockBuffer)
-            var packet = LiveVideoWire.encodeHeader(
-                codec: codecType,
-                isKeyframe: isKey,
-                width: width,
-                height: height,
-                timestamp: timestamp,
-                parameterSets: paramSets,
-                payloadCapacity: payloadLen
-            )
-            let headerEnd = packet.count
-            packet.count = headerEnd + payloadLen
-            let copyStatus = packet.withUnsafeMutableBytes { raw -> OSStatus in
-                guard let base = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
-                return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: payloadLen, destination: base.advanced(by: headerEnd))
-            }
-            guard copyStatus == kCMBlockBufferNoErr else {
-                completion(.failure(LiveVideoError.encodeFailed(copyStatus)))
-                return
-            }
-            completion(.success((data: packet, isKeyframe: isKey)))
-        }
-        if status != noErr {
-            completion(.failure(LiveVideoError.encodeFailed(status)))
-        }
-    }
-
-    package func encodeAsync(
-        _ pixelBuffer: CVPixelBuffer,
-        timestamp: Double,
+    /// Encodes one frame and waits for it. A cancelled call ends the encoder.
+    package nonisolated(nonsending) func encode(
+        _ surface: SendablePixelBuffer,
         forceKeyframe: Bool = false
     ) async throws -> (data: Data, isKeyframe: Bool) {
-        try await withCheckedThrowingContinuation { continuation in
-            encode(pixelBuffer, timestamp: timestamp, forceKeyframe: forceKeyframe) { result in
-                continuation.resume(with: result)
-            }
-        }
+        try start(surface, id: 0, forceKeyframe: forceKeyframe)
+        for await output in outputs { return try packet(from: output) }
+        throw CancellationError()
     }
 
-    private func ensureSession(width: Int, height: Int) throws -> VTCompressionSession {
-        let lookup = lock.withLock { state -> (existing: SessionBox?, old: SessionBox?) in
-            if state.width == width, state.height == height, let s = state.session {
-                return (SessionBox(session: s), nil)
-            }
-            let prev = state.session.map(SessionBox.init)
-            state.session = nil
-            state.width = 0
-            state.height = 0
-            state.sentParameterSets = false
-            return (nil, prev)
-        }
-        if let existing = lookup.existing { return existing.session }
-        if let old = lookup.old?.session { VTCompressionSessionInvalidate(old) }
+    /// A surface of another size needs a new session, and that would lose the frames in flight.
+    func needsNewSession(for surface: SendablePixelBuffer) -> Bool {
+        guard let current else { return true }
+        return current.width != CVPixelBufferGetWidth(surface.buffer) || current.height != CVPixelBufferGetHeight(surface.buffer)
+    }
 
-        let cmCodec: CMVideoCodecType = codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
-        let created = try createSession(width: width, height: height, codecType: cmCodec)
+    func start(_ surface: SendablePixelBuffer, id: UInt64, forceKeyframe: Bool) throws {
+        let width = CVPixelBufferGetWidth(surface.buffer), height = CVPixelBufferGetHeight(surface.buffer)
+        let status = VTCompressionSessionEncodeFrame(
+            try session(width: width, height: height),
+            imageBuffer: surface.buffer,
+            presentationTimeStamp: CMTime(seconds: max(0, surface.timestamp), preferredTimescale: 1_000_000_000),
+            duration: CMTime(value: 1, timescale: CMTimeScale(maxFPS)),
+            frameProperties: forceKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!] as CFDictionary : nil,
+            infoFlagsOut: nil
+        ) { [report, timestamp = surface.timestamp] status, _, sample in
+            report.yield(Output(id: id, sample: sample, status: status, width: width, height: height, timestamp: timestamp))
+        }
+        guard status == noErr else { throw LiveVideoError.encodeFailed(status) }
+    }
+
+    func packet(from output: Output) throws -> (data: Data, isKeyframe: Bool) {
+        guard output.status == noErr else { throw LiveVideoError.encodeFailed(output.status) }
+        guard let sample = output.sample, let blockBuffer = CMSampleBufferGetDataBuffer(sample)
+        else { throw LiveVideoError.missingSampleBuffer }
+
+        let isKey = Self.isKeyframeSample(sample)
+        var parameterSets: [Data] = []
+        if isKey || !sentParameterSets {
+            sentParameterSets = true
+            if let description = CMSampleBufferGetFormatDescription(sample) {
+                parameterSets = Self.extractParameterSets(from: description, codec: codec)
+            }
+        }
+        let length = CMBlockBufferGetDataLength(blockBuffer)
+        var packet = LiveVideoWire.encodeHeader(
+            codec: codec,
+            isKeyframe: isKey,
+            width: output.width,
+            height: output.height,
+            timestamp: output.timestamp,
+            parameterSets: parameterSets,
+            payloadCapacity: length
+        )
+        let headerEnd = packet.count
+        packet.count = headerEnd + length
+        let status = packet.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+            return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: length, destination: base.advanced(by: headerEnd))
+        }
+        guard status == kCMBlockBufferNoErr else { throw LiveVideoError.encodeFailed(status) }
+        return (packet, isKey)
+    }
+
+    private func session(width: Int, height: Int) throws -> VTCompressionSession {
+        if let current, current.width == width, current.height == height { return current.session }
+        invalidate()
+        let created = try createSession(
+            width: width, height: height, codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        )
         configureProperties(created, width: width, height: height)
         VTCompressionSessionPrepareToEncodeFrames(created)
-
-        let createdBox = SessionBox(session: created)
-        lock.withLock { state in
-            state.session = createdBox.session
-            state.width = width
-            state.height = height
-            state.sentParameterSets = false
-        }
+        current = (created, width, height)
+        sentParameterSets = false
         return created
     }
 
@@ -471,8 +415,8 @@ package final class LiveVideoEncoder: @unchecked Sendable {
 }
 
 /// Low-latency hardware VideoToolbox decoder producing IOSurface-backed BGRA `CVPixelBuffer`s
-/// suitable for zero-copy assignment to `CALayer.contents`.
-package final class LiveVideoDecoder: @unchecked Sendable {
+/// suitable for zero-copy assignment to `CALayer.contents`. It belongs to one actor.
+package final class LiveVideoDecoder {
     package struct DecodedFrame: @unchecked Sendable {
         package let pixelBuffer: CVPixelBuffer
         package let timestamp: Double
@@ -480,58 +424,23 @@ package final class LiveVideoDecoder: @unchecked Sendable {
         package let height: Int
     }
 
-    private struct State: @unchecked Sendable {
-        var session: VTDecompressionSession?
-        var formatDescription: CMVideoFormatDescription?
-        var codec: LiveVideoCodec?
-        var parameterSets: [Data] = []
-        var width: Int = 0
-        var height: Int = 0
-    }
-
-    private struct SessionPair: @unchecked Sendable {
-        let session: VTDecompressionSession
-        let formatDescription: CMVideoFormatDescription
-    }
-
-    private struct SessionBox: @unchecked Sendable {
-        let session: VTDecompressionSession
-    }
-
-    private struct PixelBufferResult: @unchecked Sendable {
-        let result: Result<CVPixelBuffer, any Error>
-    }
-
-    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private var current: (session: VTDecompressionSession, format: CMVideoFormatDescription, source: LiveVideoWire.ParsedPacket)?
 
     package init() {}
 
-    deinit {
-        invalidate()
-    }
+    deinit { invalidate() }
 
     package func invalidate() {
-        let box = lock.withLock { state -> SessionBox? in
-            let s = state.session
-            state.session = nil
-            state.formatDescription = nil
-            state.codec = nil
-            state.parameterSets = []
-            state.width = 0
-            state.height = 0
-            return s.map(SessionBox.init)
-        }
-        if let session = box?.session {
-            VTDecompressionSessionInvalidate(session)
-        }
+        if let current { VTDecompressionSessionInvalidate(current.session) }
+        current = nil
     }
 
-    package func decode(_ packet: Data) throws -> DecodedFrame {
+    package nonisolated(nonsending) func decode(_ packet: Data) async throws -> DecodedFrame {
         guard let parsed = LiveVideoWire.parse(packet) else {
             throw LiveVideoError.invalidPacket
         }
 
-        let (session, formatDescription) = try ensureSession(for: parsed)
+        let (session, formatDescription) = try session(for: parsed)
 
         // Build a CoreMedia-owned block buffer so memory lifetime is strictly self-contained.
         var blockOut: CMBlockBuffer?
@@ -550,11 +459,10 @@ package final class LiveVideoDecoder: @unchecked Sendable {
             throw LiveVideoError.decodeFailed(status)
         }
 
-        let start = packet.startIndex + parsed.payloadOffset
         status = packet.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
             return CMBlockBufferReplaceDataBytes(
-                with: base.advanced(by: start),
+                with: base.advanced(by: parsed.payloadOffset),
                 blockBuffer: blockBuffer,
                 offsetIntoDestination: 0,
                 dataLength: parsed.payloadLength
@@ -583,56 +491,33 @@ package final class LiveVideoDecoder: @unchecked Sendable {
             throw LiveVideoError.decodeFailed(status)
         }
 
-        let resultBox = OSAllocatedUnfairLock<PixelBufferResult?>(initialState: nil)
+        let (results, report) = AsyncThrowingStream<DecodedFrame, any Error>.makeStream()
         status = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
-            flags: [],
+            flags: ._EnableAsynchronousDecompression,
             infoFlagsOut: nil
-        ) { decodeStatus, _, imageBuffer, _, _ in
-            if decodeStatus != noErr {
-                resultBox.withLock { $0 = PixelBufferResult(result: .failure(LiveVideoError.decodeFailed(decodeStatus))) }
-            } else if let imageBuffer {
-                let outcome = PixelBufferResult(result: .success(imageBuffer))
-                resultBox.withLock { $0 = outcome }
-            } else {
-                resultBox.withLock { $0 = PixelBufferResult(result: .failure(LiveVideoError.missingPixelBuffer)) }
+        ) { [timestamp = parsed.timestamp] status, _, pixelBuffer, _, _ in
+            if let pixelBuffer, status == noErr {
+                report.yield(DecodedFrame(pixelBuffer: pixelBuffer, timestamp: timestamp,
+                                          width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer)))
             }
+            report.finish(throwing: status == noErr ? LiveVideoError.missingPixelBuffer : .decodeFailed(status))
         }
-        guard status == noErr else {
-            throw LiveVideoError.decodeFailed(status)
-        }
-        guard let boxed = resultBox.withLock({ $0 }) else {
-            throw LiveVideoError.missingPixelBuffer
-        }
-        let pixelBuffer = try boxed.result.get()
-        return DecodedFrame(
-            pixelBuffer: pixelBuffer,
-            timestamp: parsed.timestamp,
-            width: CVPixelBufferGetWidth(pixelBuffer),
-            height: CVPixelBufferGetHeight(pixelBuffer)
-        )
+        guard status == noErr else { throw LiveVideoError.decodeFailed(status) }
+        for try await frame in results { return frame }
+        throw CancellationError()
     }
 
-    private func ensureSession(for parsed: LiveVideoWire.ParsedPacket) throws -> (VTDecompressionSession, CMVideoFormatDescription) {
-        if let existing = lock.withLock({ state -> SessionPair? in
-            guard let s = state.session, let fd = state.formatDescription,
-                  state.codec == parsed.codec,
-                  state.width == parsed.width,
-                  state.height == parsed.height else { return nil }
-            if !parsed.parameterSets.isEmpty && state.parameterSets != parsed.parameterSets {
-                return nil
-            }
-            return SessionPair(session: s, formatDescription: fd)
-        }) {
-            return (existing.session, existing.formatDescription)
+    private func session(for parsed: LiveVideoWire.ParsedPacket) throws -> (VTDecompressionSession, CMVideoFormatDescription) {
+        if let current, current.source.codec == parsed.codec, current.source.width == parsed.width,
+           current.source.height == parsed.height,
+           parsed.parameterSets.isEmpty || current.source.parameterSets == parsed.parameterSets {
+            return (current.session, current.format)
         }
+        guard !parsed.parameterSets.isEmpty else { throw LiveVideoError.invalidPacket }
 
-        guard !parsed.parameterSets.isEmpty else {
-            throw LiveVideoError.invalidPacket
-        }
-
-        let formatDesc = try makeFormatDescription(codec: parsed.codec, parameterSets: parsed.parameterSets)
+        let format = try makeFormatDescription(codec: parsed.codec, parameterSets: parsed.parameterSets)
         let destAttrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey: parsed.width,
@@ -643,7 +528,7 @@ package final class LiveVideoDecoder: @unchecked Sendable {
         var sessionOut: VTDecompressionSession?
         let status = VTDecompressionSessionCreate(
             allocator: nil,
-            formatDescription: formatDesc,
+            formatDescription: format,
             decoderSpecification: nil,
             imageBufferAttributes: destAttrs as CFDictionary,
             outputCallback: nil,
@@ -653,20 +538,9 @@ package final class LiveVideoDecoder: @unchecked Sendable {
             throw LiveVideoError.decoderCreationFailed(status)
         }
         VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-
-        let pair = SessionPair(session: session, formatDescription: formatDesc)
-        let oldSession = lock.withLock { state -> SessionBox? in
-            let prev = state.session
-            state.session = pair.session
-            state.formatDescription = pair.formatDescription
-            state.codec = parsed.codec
-            state.parameterSets = parsed.parameterSets
-            state.width = parsed.width
-            state.height = parsed.height
-            return prev.map(SessionBox.init)
-        }
-        if let old = oldSession?.session { VTDecompressionSessionInvalidate(old) }
-        return (session, formatDesc)
+        invalidate()
+        current = (session, format, parsed)
+        return (session, format)
     }
 
     private func makeFormatDescription(codec: LiveVideoCodec, parameterSets: [Data]) throws -> CMVideoFormatDescription {
@@ -762,47 +636,17 @@ package enum LiveMediaEnvelope {
     }
 }
 
-/// Overlapped sender stage: accepts IOSurface-backed `CVPixelBuffer`s, bounds in-flight
-/// VideoToolbox encodes to `maxInFlight` (dropping *before* submission so GOP references stay intact),
+/// Sender stage: accepts IOSurface-backed `CVPixelBuffer`s from any thread, bounds in-flight
+/// VideoToolbox encodes to `maxInFlight` (dropping older frames *before* submission so GOP references stay intact),
 /// and optionally emits a debounced lossless LZFSE settle frame after idle.
-package final class LiveVideoSenderPipeline: @unchecked Sendable {
-    package typealias VideoHandler = @Sendable (Data, Bool) -> Void
+package final class LiveVideoSenderPipeline: Sendable {
+    /// Both handlers run outside the main actor and must return at once.
+    package typealias VideoHandler = @Sendable (_ packet: Data, _ isKeyframe: Bool) -> Void
     package typealias SettleHandler = @Sendable (Data) -> Void
 
-    private let encoder: LiveVideoEncoder
-    private let maxInFlight: Int
-    private let settleDelay: TimeInterval
-    private let enableLosslessSettle: Bool
-    private let onVideoFrame: VideoHandler
-    private let onSettleFrame: SettleHandler
-    private let encodeQueue = DispatchQueue(label: "swiftal.preview.video.encode", qos: .userInteractive)
-    private let settleQueue = DispatchQueue(label: "swiftal.preview.video.settle", qos: .utility)
-
-    private struct WorkItemBox: @unchecked Sendable {
-        let item: DispatchWorkItem
-    }
-
-    private struct ScheduledSubmit: @unchecked Sendable {
-        let gen: UInt64
-        let shouldEncode: Bool
-        let isKeyframe: Bool
-        let prevTimer: DispatchWorkItem?
-        let newTimer: DispatchWorkItem?
-    }
-
-    private struct State: @unchecked Sendable {
-        var inFlight = 0
-        var encodedFirst = false
-        var forceNextKeyframe = false
-        var generation: UInt64 = 0
-        var lastSurface: SendablePixelBuffer?
-        var settleItem: DispatchWorkItem?
-        /// Generation whose settle came due while encodes were still in flight.
-        var waitingSettle: UInt64?
-        var cancelled = false
-    }
-
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let surfaces: AsyncStream<SendablePixelBuffer>.Continuation
+    private let keyframes: AsyncStream<Void>.Continuation
+    private let work: Task<Void, Never>
 
     package init(
         codec: LiveVideoCodec = .hevc,
@@ -810,299 +654,272 @@ package final class LiveVideoSenderPipeline: @unchecked Sendable {
         maxFPS: Int = 60,
         keyFrameInterval: Int = 120,
         maxInFlight: Int = 2,
-        settleDelay: TimeInterval = 0.150,
+        settleDelay: Duration = .milliseconds(150),
         enableLosslessSettle: Bool = true,
         onVideoFrame: @escaping VideoHandler,
         onSettleFrame: @escaping SettleHandler
     ) {
-        self.encoder = LiveVideoEncoder(
-            codec: codec, bitRate: bitRate, maxFPS: maxFPS, keyFrameInterval: keyFrameInterval
-        )
-        self.maxInFlight = max(1, min(4, maxInFlight))
-        self.settleDelay = max(0.02, settleDelay)
-        self.enableLosslessSettle = enableLosslessSettle
-        self.onVideoFrame = onVideoFrame
-        self.onSettleFrame = onSettleFrame
+        // The first encoder session takes long to open. Only the newest surface waits for it.
+        let (newest, surfaces) = AsyncStream<SendablePixelBuffer>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (requests, keyframes) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.surfaces = surfaces
+        self.keyframes = keyframes
+        let settleHandler = enableLosslessSettle ? onSettleFrame : nil
+        work = Task(priority: .high) {
+            let worker = Worker(
+                encoder: LiveVideoEncoder(codec: codec, bitRate: bitRate, maxFPS: maxFPS, keyFrameInterval: keyFrameInterval),
+                maxInFlight: max(1, min(4, maxInFlight)), settleDelay: max(.milliseconds(20), settleDelay),
+                onVideoFrame: onVideoFrame, onSettleFrame: settleHandler
+            )
+            await worker.run(newest, keyframes: requests)
+        }
     }
 
-    deinit {
-        cancel()
-    }
+    deinit { cancel() }
 
     /// Requests that the next encoded video frame be emitted as an IDR keyframe
     /// (for example after a TCP backlog drop).
-    package func requestKeyframe() {
-        state.withLock { $0.forceNextKeyframe = true }
-    }
+    package func requestKeyframe() { keyframes.yield() }
 
-    /// Returns `true` if accepted for encoding, or `false` if dropped because encoder slots are full.
-    @discardableResult
-    package func submit(_ surface: SendablePixelBuffer, forceKeyframe: Bool = false) -> Bool {
-        let scheduled = state.withLock { st -> ScheduledSubmit? in
-            guard !st.cancelled else { return nil }
-            st.generation &+= 1
-            let gen = st.generation
-            st.lastSurface = surface
-            let prev = st.settleItem
-            let next: DispatchWorkItem?
-            if enableLosslessSettle {
-                next = DispatchWorkItem { [weak self] in
-                    self?.fireSettle(forGeneration: gen)
+    /// While the encoder is busy, only the newest frame waits.
+    package func submit(_ surface: SendablePixelBuffer) { surfaces.yield(surface) }
+
+    package func cancel() { work.cancel() }
+
+    private actor Worker {
+        private let encoder: LiveVideoEncoder
+        private let maxInFlight: Int
+        private let settleDelay: Duration
+        private let onVideoFrame: VideoHandler
+        private let onSettleFrame: SettleHandler?
+        private var inFlight = 0
+        private var needsKeyframe = true
+        /// The frame that has to come out as a keyframe. If it fails, the viewer cannot use the ones after it, so they wait.
+        private var keyframe: UInt64?
+        private var generation: UInt64 = 0
+        /// The newest surface, until the encoder takes it.
+        private var next: SendablePixelBuffer?
+        /// The newest surface and its time, until its settled image leaves.
+        private var unsettled: (surface: SendablePixelBuffer, at: ContinuousClock.Instant)?
+
+        init(encoder: sending LiveVideoEncoder, maxInFlight: Int, settleDelay: Duration,
+             onVideoFrame: @escaping VideoHandler, onSettleFrame: SettleHandler?) {
+            self.encoder = encoder
+            self.maxInFlight = maxInFlight
+            self.settleDelay = settleDelay
+            self.onVideoFrame = onVideoFrame
+            self.onSettleFrame = onSettleFrame
+        }
+
+        func run(_ surfaces: AsyncStream<SendablePixelBuffer>, keyframes: AsyncStream<Void>) async {
+            let (motions, motion) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await self.encode(surfaces, motion) }
+                group.addTask { await self.deliver() }
+                group.addTask { for await _ in keyframes { await self.requireKeyframe() } }
+                group.addTask(priority: .utility) { for await _ in motions { await self.settle() } }
+            }
+            encoder.invalidate()
+        }
+
+        private func requireKeyframe() { needsKeyframe = true }
+
+        private func encode(_ surfaces: AsyncStream<SendablePixelBuffer>, _ motion: AsyncStream<Void>.Continuation) async {
+            for await surface in surfaces {
+                generation += 1
+                if onSettleFrame != nil {
+                    if unsettled == nil { motion.yield() }
+                    unsettled = (surface, .now)
                 }
-                st.settleItem = next
-            } else {
-                next = nil
-                st.settleItem = nil
+                next = surface
+                encodeNext()
             }
-            let shouldEncode = st.inFlight < maxInFlight
-            let isKeyframe: Bool
-            if shouldEncode {
-                st.inFlight += 1
-                isKeyframe = forceKeyframe || !st.encodedFirst || st.forceNextKeyframe
-                st.encodedFirst = true
-                st.forceNextKeyframe = false
-            } else {
-                isKeyframe = false
-            }
-            return ScheduledSubmit(
-                gen: gen,
-                shouldEncode: shouldEncode,
-                isKeyframe: isKeyframe,
-                prevTimer: prev,
-                newTimer: next
-            )
         }
-        guard let scheduled else { return false }
-        scheduled.prevTimer?.cancel()
-        if let newTimer = scheduled.newTimer {
-            settleQueue.asyncAfter(deadline: .now() + settleDelay, execute: newTimer)
-        }
-        guard scheduled.shouldEncode else { return false }
 
-        let gen = scheduled.gen
-        let isKeyframe = scheduled.isKeyframe
-        encodeQueue.async { [weak self] in
-            guard let self else { return }
-            let stillActive = self.state.withLock { !$0.cancelled }
-            guard stillActive else {
-                self.state.withLock { $0.inFlight = max(0, $0.inFlight - 1) }
-                return
-            }
-            self.encoder.encode(
-                surface.buffer,
-                timestamp: surface.timestamp,
-                forceKeyframe: isKeyframe
-            ) { [weak self] result in
-                guard let self else { return }
-                defer { self.finishEncode() }
-                let active = self.state.withLock { !$0.cancelled }
-                guard active, case .success(let encoded) = result else { return }
-                let wrapped = LiveMediaEnvelope.wrapVideo(encoded.data, generation: gen)
-                self.onVideoFrame(wrapped, encoded.isKeyframe)
-            }
+        private func encodeNext() {
+            guard let surface = next,
+                  inFlight < (keyframe != nil || encoder.needsNewSession(for: surface) ? 1 : maxInFlight) else { return }
+            next = nil
+            guard (try? encoder.start(surface, id: generation, forceKeyframe: needsKeyframe)) != nil else { return }
+            inFlight += 1
+            if needsKeyframe { keyframe = generation }
+            needsKeyframe = false
         }
-        return true
-    }
 
-    /// Frees the encoder slot only after the frame was handed over, so an idle encoder means that
-    /// every accepted video frame has left.
-    private func finishEncode() {
-        let due = state.withLock { st -> UInt64? in
-            st.inFlight = max(0, st.inFlight - 1)
-            guard st.inFlight == 0 else { return nil }
-            defer { st.waitingSettle = nil }
-            return st.waitingSettle
-        }
-        guard let due else { return }
-        Task.detached(priority: .utility) { [weak self] in self?.fireSettle(forGeneration: due) }
-    }
-
-    /// The settle frame must follow every video frame accepted before it. Opening an encoder session can
-    /// take longer than `settleDelay`, and an older frame that arrives last would stay on the viewer.
-    private func fireSettle(forGeneration targetGen: UInt64) {
-        let surface = state.withLock { st -> SendablePixelBuffer? in
-            guard !st.cancelled, st.generation == targetGen else { return nil }
-            guard st.inFlight == 0 else {
-                st.waitingSettle = targetGen
-                return nil
+        private func deliver() async {
+            for await output in encoder.outputs where !Task.isCancelled {
+                let frame = try? encoder.packet(from: output)
+                if let frame { onVideoFrame(LiveMediaEnvelope.wrapVideo(frame.data, generation: output.id), frame.isKeyframe) }
+                // The viewer needs the lost frame for the next ones, or it still waits for a keyframe.
+                if frame == nil && !output.isLeftOut || output.id == keyframe && frame?.isKeyframe != true { needsKeyframe = true }
+                if output.id == keyframe { keyframe = nil }
+                // Only now, so an idle encoder means that every accepted frame has left.
+                inFlight -= 1
+                encodeNext()
             }
-            return st.lastSurface
         }
-        guard let surface, let lzfse = LiveFrame.encode(surface.buffer) else { return }
-        guard lzfse.count <= PreviewLiveLink.maximumFrameBytes - LiveMediaEnvelope.headerBytes else { return }
-        let stillCurrent = state.withLock { st -> Bool in
-            guard !st.cancelled, st.generation == targetGen else { return false }
-            st.lastSurface = nil
-            st.settleItem = nil
-            return true
-        }
-        guard stillCurrent else { return }
-        let wrapped = LiveMediaEnvelope.wrapSettle(lzfse, generation: targetGen)
-        onSettleFrame(wrapped)
-    }
 
-    package func cancel() {
-        let timer = state.withLock { st -> WorkItemBox? in
-            st.cancelled = true
-            st.lastSurface = nil
-            let item = st.settleItem
-            st.settleItem = nil
-            return item.map(WorkItemBox.init)
+        /// The settled image must follow every video frame accepted before it. Opening an encoder session can
+        /// take longer than the delay, and an older frame that arrives last would stay on the viewer.
+        private func settle() async {
+            while let (surface, time) = unsettled, !Task.isCancelled {
+                let due = time + settleDelay
+                guard inFlight == 0, due <= .now else {
+                    try? await Task.sleep(until: max(due, .now + .milliseconds(5)))
+                    continue
+                }
+                let target = generation
+                let image = await Self.compress(surface)
+                guard generation == target, !Task.isCancelled else { continue }
+                unsettled = nil
+                if let image { onSettleFrame?(LiveMediaEnvelope.wrapSettle(image, generation: target)) }
+            }
         }
-        timer?.item.cancel()
-        encoder.invalidate()
+
+        /// Nil if the image is too large for one frame.
+        @concurrent private static func compress(_ surface: SendablePixelBuffer) async -> Data? {
+            LiveFrame.encode(surface.buffer).flatMap {
+                $0.count <= PreviewLiveLink.maximumFrameBytes - LiveMediaEnvelope.headerBytes ? $0 : nil
+            }
+        }
     }
 }
 
 /// Shared receiver pipeline for macOS `LiveSurface` and iOS `UIKitLiveSurface`.
-/// Decodes hardware HEVC frames on a `.userInteractive` serial queue and lossless
-/// settle / legacy LZFSE frames off that queue, rejecting stale settle frames
-/// whenever a newer video generation has already arrived, and video frames no newer
-/// than the settle frame on screen.
-package final class LiveMediaReceiver: @unchecked Sendable {
-    package typealias PixelBufferHandler = @Sendable (LiveVideoDecoder.DecodedFrame, UInt64) -> Void
-    package typealias ImageHandler = @Sendable (CGImage, Bool) -> Void
+/// Decodes hardware HEVC frames in order and lossless settle / legacy LZFSE frames beside them,
+/// rejecting stale settle frames whenever a newer video generation has already arrived, and video
+/// frames no newer than the settle frame on screen.
+package final class LiveMediaReceiver: Sendable {
+    /// The handlers run outside the main actor and must return at once.
+    package typealias PixelBufferHandler = @Sendable (LiveVideoDecoder.DecodedFrame, _ generation: UInt64) -> Void
+    package typealias ImageHandler = @Sendable (CGImage, _ isSettled: Bool) -> Void
     package typealias InvalidHandler = @Sendable () -> Void
 
-    private struct CGImageBox: @unchecked Sendable {
-        let image: CGImage
+    private enum Input: Sendable {
+        case packet(Data)
+        /// A decoded image waits here behind the packets that came before it. The last image shown must be the settled one.
+        case settled(CGImage, generation: UInt64)
+        case legacy(CGImage?)
     }
 
-    private struct State: @unchecked Sendable {
-        var latestVideoGeneration: UInt64 = 0
-        var settledGeneration: UInt64 = 0
-        var pendingLegacy: Data?
-        var decodingLegacy = false
-        var cancelled = false
-    }
-
-    private let decoder = LiveVideoDecoder()
-    private let decodeQueue = DispatchQueue(label: "swiftal.preview.video.decode", qos: .userInteractive)
-    private let losslessQueue = DispatchQueue(label: "swiftal.preview.lossless.decode", qos: .utility)
-    private let state = OSAllocatedUnfairLock(initialState: State())
-    private let onPixelBuffer: PixelBufferHandler
-    private let onImage: ImageHandler
-    private let onInvalidFrame: InvalidHandler
+    private let inbox: AsyncStream<Input>.Continuation
+    private let work: Task<Void, Never>
 
     package init(
         onPixelBuffer: @escaping PixelBufferHandler,
         onImage: @escaping ImageHandler,
         onInvalidFrame: @escaping InvalidHandler
     ) {
-        self.onPixelBuffer = onPixelBuffer
-        self.onImage = onImage
-        self.onInvalidFrame = onInvalidFrame
-    }
-
-    deinit {
-        clear()
-    }
-
-    package func accept(_ data: Data) {
-        guard let packet = LiveMediaEnvelope.unwrap(data) else {
-            let active = state.withLock { !$0.cancelled }
-            if active { onInvalidFrame() }
-            return
-        }
-        switch packet {
-        case let .video(generation, payload):
-            decodeQueue.async { [weak self] in
-                guard let self else { return }
-                let active = self.state.withLock { !$0.cancelled }
-                guard active else { return }
-                guard let decoded = try? self.decoder.decode(payload) else {
-                    // Ignore isolated pre-IDR packets gracefully while awaiting the next keyframe.
-                    return
-                }
-                let deliver = self.state.withLock { st -> Bool in
-                    guard !st.cancelled else { return false }
-                    if generation > st.latestVideoGeneration {
-                        st.latestVideoGeneration = generation
-                    }
-                    return generation > st.settledGeneration
-                }
-                if deliver {
-                    self.onPixelBuffer(decoded, generation)
-                }
-            }
-
-        case let .settle(generation, payload):
-            let shouldDecode = state.withLock { st in
-                !st.cancelled && generation >= st.latestVideoGeneration
-            }
-            guard shouldDecode else { return }
-            Task.detached(priority: .utility) { [weak self] in
-                guard let self else { return }
-                let validBefore = self.state.withLock { !$0.cancelled && generation >= $0.latestVideoGeneration }
-                guard validBefore, let image = LiveFrame.decode(payload) else { return }
-                let box = CGImageBox(image: image)
-                // Deliver behind the video packets already queued. The last image shown must be the settled one.
-                self.decodeQueue.async { [weak self] in
-                    guard let self else { return }
-                    let validAfter = self.state.withLock { st -> Bool in
-                        guard !st.cancelled, generation >= st.latestVideoGeneration,
-                              generation > st.settledGeneration else { return false }
-                        st.settledGeneration = generation
-                        return true
-                    }
-                    if validAfter {
-                        self.onImage(box.image, true)
-                    }
-                }
-            }
-
-        case let .legacyLossless(payload):
-            let start = state.withLock { st -> Bool in
-                guard !st.cancelled else { return false }
-                if st.decodingLegacy {
-                    st.pendingLegacy = payload
-                    return false
-                }
-                st.decodingLegacy = true
-                return true
-            }
-            if start {
-                drainLegacy(payload)
-            }
+        let (inputs, inbox) = AsyncStream<Input>.makeStream()
+        self.inbox = inbox
+        work = Task(priority: .high) {
+            await Worker(inbox: inbox, onPixelBuffer: onPixelBuffer, onImage: onImage, onInvalidFrame: onInvalidFrame).run(inputs)
         }
     }
 
-    private func drainLegacy(_ data: Data) {
-        losslessQueue.async { [weak self] in
-            guard let self else { return }
-            guard self.state.withLock({ !$0.cancelled }) else { return }
-            let image = LiveFrame.decode(data)
-            let next = self.state.withLock { st -> (cancelled: Bool, pending: Data?) in
-                if st.cancelled {
-                    st.decodingLegacy = false
-                    st.pendingLegacy = nil
-                    return (true, nil)
-                }
-                let pending = st.pendingLegacy
-                st.pendingLegacy = nil
-                st.decodingLegacy = pending != nil
-                return (false, pending)
-            }
-            if next.cancelled { return }
-            if let image {
-                self.onImage(CGImageBox(image: image).image, false)
-            } else {
-                self.onInvalidFrame()
-                return
-            }
-            if let pending = next.pending {
-                self.drainLegacy(pending)
-            }
-        }
-    }
+    deinit { clear() }
+
+    package func accept(_ data: Data) { inbox.yield(.packet(data)) }
 
     package func clear() {
-        state.withLock { st in
-            st.cancelled = true
-            st.pendingLegacy = nil
-            st.decodingLegacy = false
+        inbox.finish()
+        work.cancel()
+    }
+
+    private actor Worker {
+        private let decoder = LiveVideoDecoder()
+        private let inbox: AsyncStream<Input>.Continuation
+        private let onPixelBuffer: PixelBufferHandler
+        private let onImage: ImageHandler
+        private let onInvalidFrame: InvalidHandler
+        private var latestVideoGeneration: UInt64 = 0
+        private var settledGeneration: UInt64 = 0
+        private var isDecodingLegacy = false
+        private var nextLegacy: Data?
+
+        init(inbox: AsyncStream<Input>.Continuation, onPixelBuffer: @escaping PixelBufferHandler,
+             onImage: @escaping ImageHandler, onInvalidFrame: @escaping InvalidHandler) {
+            self.inbox = inbox
+            self.onPixelBuffer = onPixelBuffer
+            self.onImage = onImage
+            self.onInvalidFrame = onInvalidFrame
         }
-        decoder.invalidate()
+
+        func run(_ inputs: AsyncStream<Input>) async {
+            for await input in inputs {
+                guard !Task.isCancelled else { return }
+                switch input {
+                case .packet(let data): await accept(data)
+                case .settled(let image, let generation):
+                    guard generation >= latestVideoGeneration, generation > settledGeneration else { continue }
+                    settledGeneration = generation
+                    onImage(image, true)
+                case .legacy(let image):
+                    // A host that has sent video or a settled image does not go back.
+                    if let image {
+                        if latestVideoGeneration == 0, settledGeneration == 0 { onImage(image, false) }
+                    } else { onInvalidFrame() }
+                    isDecodingLegacy = false
+                    if let nextLegacy { decodeLegacy(nextLegacy) }
+                }
+            }
+        }
+
+        private func accept(_ data: Data) async {
+            switch LiveMediaEnvelope.unwrap(data) {
+            case .video(let generation, let payload):
+                // Packets before the first keyframe cannot be decoded.
+                guard let frame = try? await decoder.decode(payload), !Task.isCancelled else { return }
+                latestVideoGeneration = max(latestVideoGeneration, generation)
+                if generation > settledGeneration { onPixelBuffer(frame, generation) }
+            case .settle(let generation, let payload):
+                guard generation >= latestVideoGeneration else { return }
+                Task(priority: .utility) { [inbox] in
+                    if let image = await Self.image(payload) { inbox.yield(.settled(image, generation: generation)) }
+                }
+            case .legacyLossless(let payload):
+                if isDecodingLegacy { nextLegacy = payload } else { decodeLegacy(payload) }
+            case nil: onInvalidFrame()
+            }
+        }
+
+        private func decodeLegacy(_ payload: Data) {
+            isDecodingLegacy = true
+            nextLegacy = nil
+            Task(priority: .utility) { [inbox] in inbox.yield(.legacy(await Self.image(payload))) }
+        }
+
+        @concurrent private static func image(_ payload: Data) async -> CGImage? { LiveFrame.decode(payload) }
+    }
+}
+
+/// Decodes for one surface on the main actor. Only the newest result waits, so a busy main actor keeps no old frames alive.
+@MainActor final class LiveFeed {
+    enum Update: Sendable {
+        case frame(LiveVideoDecoder.DecodedFrame)
+        case image(CGImage, isSettled: Bool)
+    }
+
+    let receiver: LiveMediaReceiver
+    private let display: Task<Void, Never>
+
+    init(show: @escaping @MainActor (Update) -> Void, onInvalidFrame: @escaping @MainActor () -> Void) {
+        let (updates, newest) = AsyncStream<Update>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        receiver = LiveMediaReceiver(
+            onPixelBuffer: { frame, _ in newest.yield(.frame(frame)) },
+            onImage: { image, isSettled in newest.yield(.image(image, isSettled: isSettled)) },
+            onInvalidFrame: { Task { @MainActor in onInvalidFrame() } }
+        )
+        display = Task {
+            for await update in updates where !Task.isCancelled { show(update) }
+        }
+    }
+
+    deinit { display.cancel() }
+
+    func stop() {
+        receiver.clear()
+        display.cancel()
     }
 }
 #endif

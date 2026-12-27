@@ -16,7 +16,8 @@ import UIKit
     private var pixels: CGSize = .zero
     private var lastBounds: CGRect = .zero
     private var alive = true
-    private lazy var mediaReceiver: LiveMediaReceiver = makeReceiver()
+    private lazy var feed = LiveFeed(show: { [weak self] in self?.show($0) },
+                                     onInvalidFrame: { [weak self] in self?.invalidFrame?() })
     private(set) var received: UInt64 = 0
     private(set) var settled: UInt64 = 0
 
@@ -31,54 +32,36 @@ import UIKit
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
-    private func makeReceiver() -> LiveMediaReceiver {
-        LiveMediaReceiver(
-            onPixelBuffer: { [weak self] frame, _ in
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.alive else { return }
-                        guard let surface = CVPixelBufferGetIOSurface(frame.pixelBuffer)?.takeUnretainedValue() else { return }
-                        let size = CGSize(width: frame.width, height: frame.height)
-                        if size != self.pixels { self.cancelTouch(); self.pixels = size }
-                        self.currentPixelBuffer = frame.pixelBuffer
-                        CATransaction.begin()
-                        CATransaction.setDisableActions(true)
-                        self.layer.contents = surface
-                        CATransaction.commit()
-                        self.received &+= 1
-                    }
-                }
-            },
-            onImage: { [weak self] image, isSettle in
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.alive else { return }
-                        let size = CGSize(width: image.width, height: image.height)
-                        if size != self.pixels { self.cancelTouch(); self.pixels = size }
-                        self.currentPixelBuffer = nil
-                        CATransaction.begin()
-                        CATransaction.setDisableActions(true)
-                        self.layer.contents = image
-                        CATransaction.commit()
-                        self.received &+= 1
-                        if isSettle { self.settled &+= 1 }
-                    }
-                }
-            },
-            onInvalidFrame: { [weak self] in
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.alive else { return }
-                        self.invalidFrame?()
-                    }
-                }
-            }
-        )
+    private func show(_ update: LiveFeed.Update) {
+        guard alive else { return }
+        let contents: Any, size: CGSize
+        switch update {
+        case .frame(let frame):
+            guard let surface = CVPixelBufferGetIOSurface(frame.pixelBuffer)?.takeUnretainedValue() else { return }
+            currentPixelBuffer = frame.pixelBuffer
+            size = CGSize(width: frame.width, height: frame.height)
+            contents = surface
+        case .image(let image, let isSettled):
+            currentPixelBuffer = nil
+            size = CGSize(width: image.width, height: image.height)
+            contents = image
+            if isSettled { settled &+= 1 }
+        }
+        if size != pixels {
+            cancelTouch()
+            pixels = size
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.contents = contents
+        CATransaction.commit()
+        received &+= 1
     }
 
+    /// Takes packets on any thread.
     func prepareReceiver() -> LiveMediaReceiver {
         alive = true
-        return mediaReceiver
+        return feed.receiver
     }
 
     override func didMoveToWindow() {
@@ -91,13 +74,9 @@ import UIKit
         if bounds != lastBounds { cancelTouch(); lastBounds = bounds }
     }
 
-    func accept(_ data: Data) {
-        mediaReceiver.accept(data)
-    }
-
     func clear() {
         alive = false
-        mediaReceiver.clear()
+        feed.stop()
         currentPixelBuffer = nil
         emit = nil
         invalidFrame = nil

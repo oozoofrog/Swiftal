@@ -241,7 +241,7 @@ accepts a Metal device. Use `host.engine` to inspect `latestScene` and
 
 ## Concurrency
 
-Swiftal uses no locks and no dispatch queue for layout and state. The compiler checks most of these rules.
+Swiftal uses no locks and no dispatch queues. The compiler checks most of these rules.
 
 | Code | Where it runs |
 | --- | --- |

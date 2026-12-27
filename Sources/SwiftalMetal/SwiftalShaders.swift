@@ -252,31 +252,50 @@ struct SwiftalShaders {
         }
         self.library = library
         self.device = device
-        func pipeline(_ vertex: String, _ fragment: String, blend: Bool = true) throws -> MTLRenderPipelineState {
-            try Self.pipeline(vertex, fragment, blend: blend, library: library, device: device)
-        }
-        crt = try pipeline("screenVertex", "crtPostProcess", blend: false)
-        shapes = try pipeline("shapeVertex", "shape")
-        text = try pipeline("glyphVertex", "ink")
-        emission = try pipeline("screenVertex", "emission")
-        spark = try pipeline("shapeVertex", "wave")
+        let made = try Self.compile([Recipe("screenVertex", "crtPostProcess", blend: false), Recipe("shapeVertex", "shape"),
+                                     Recipe("glyphVertex", "ink"), Recipe("screenVertex", "emission"),
+                                     Recipe("shapeVertex", "wave")], from: library)
+        (crt, shapes, text, emission, spark) = (made[0], made[1], made[2], made[3], made[4])
     }
 
-    private static func pipeline(_ vertex: String, _ fragment: String?, blend: Bool = true, depth: Bool = false,
-                                 library: MTLLibrary, device: MTLDevice) throws -> MTLRenderPipelineState {
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: vertex)
-        if let fragment { descriptor.fragmentFunction = library.makeFunction(name: fragment) }
-        else { descriptor.colorAttachments[0].writeMask = [] }
-        if depth { descriptor.depthAttachmentPixelFormat = .depth32Float }
-        let color = descriptor.colorAttachments[0]!
-        color.pixelFormat = .bgra8Unorm
-        color.isBlendingEnabled = blend
-        color.sourceRGBBlendFactor = .one
-        color.sourceAlphaBlendFactor = .one
-        color.destinationRGBBlendFactor = .oneMinusSourceAlpha
-        color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        return try device.makeRenderPipelineState(descriptor: descriptor)
+    /// The functions and the format of one pipeline.
+    private struct Recipe: Sendable {
+        let vertex: String, fragment: String?
+        let blend, depth: Bool
+
+        init(_ vertex: String, _ fragment: String?, blend: Bool = true, depth: Bool = false) {
+            (self.vertex, self.fragment, self.blend, self.depth) = (vertex, fragment, blend, depth)
+        }
+
+        func compile(from library: MTLLibrary) throws -> MTLRenderPipelineState {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: vertex)
+            if let fragment { descriptor.fragmentFunction = library.makeFunction(name: fragment) }
+            else { descriptor.colorAttachments[0].writeMask = [] }
+            if depth { descriptor.depthAttachmentPixelFormat = .depth32Float }
+            let color = descriptor.colorAttachments[0]!
+            color.pixelFormat = .bgra8Unorm
+            color.isBlendingEnabled = blend
+            color.sourceRGBBlendFactor = .one
+            color.sourceAlphaBlendFactor = .one
+            color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            return try library.device.makeRenderPipelineState(descriptor: descriptor)
+        }
+    }
+
+    /// Metal keeps what it compiled, so a pipeline that a task compiled is ready when a thread asks for it.
+    /// This matters while the cache of Metal is empty.
+    private static func prepare(_ recipes: [Recipe], from library: MTLLibrary) {
+        Task.detached(priority: .high) {
+            for recipe in recipes { _ = try? recipe.compile(from: library) }
+        }
+    }
+
+    /// This thread compiles from the start of the list and a task from its end. Put the longest one first.
+    private static func compile(_ recipes: [Recipe], from library: MTLLibrary) throws -> [MTLRenderPipelineState] {
+        prepare(recipes.dropFirst().reversed(), from: library)
+        return try recipes.map { try $0.compile(from: library) }
     }
 
     /// Pipelines that only some scenes need, compiled on first use. Each view has its own, so no view waits for the
@@ -309,18 +328,24 @@ struct SwiftalShaders {
         init(_ shaders: SwiftalShaders) {
             let library = shaders.library, device = shaders.device
             func pipeline(_ vertex: String, _ fragment: String?, blend: Bool = true, depth: Bool = false) throws -> MTLRenderPipelineState {
-                try SwiftalShaders.pipeline(vertex, fragment, blend: blend, depth: depth, library: library, device: device)
+                try Recipe(vertex, fragment, blend: blend, depth: depth).compile(from: library)
+            }
+            // The first glass panel also needs the passes that copy the scene behind it.
+            let copy = Recipe("screenVertex", "copyScene", blend: false), halve = Recipe("screenVertex", "halveScene", blend: false)
+            func glassPipeline(depth: Bool) throws -> MTLRenderPipelineState {
+                SwiftalShaders.prepare([copy, halve], from: library)
+                return try pipeline("shapeVertex", "glassFragment", blend: false, depth: depth)
             }
             morph = LazyPipeline { try pipeline("morphVertex", "morphFragment") }
             morphDepth = LazyPipeline { try pipeline("morphVertex", "morphFragment", depth: true) }
-            glass = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false) }
-            glassDepth = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false, depth: true) }
+            glass = LazyPipeline { try glassPipeline(depth: false) }
+            glassDepth = LazyPipeline { try glassPipeline(depth: true) }
             glyphDepth = LazyPipeline { try pipeline("mesh3DVertex", nil, blend: false, depth: true) }
             glyphSurface = LazyPipeline { try pipeline("mesh3DVertex", "mesh3DFragment", depth: true) }
             attraction = LazyPipeline { try pipeline("particleVertex", "particleInk") }
             tileRays = LazyPipeline { try pipeline("tileRayVertex", "tileRayInk") }
-            copyScene = LazyPipeline { try pipeline("screenVertex", "copyScene", blend: false) }
-            halveScene = LazyPipeline { try pipeline("screenVertex", "halveScene", blend: false) }
+            copyScene = LazyPipeline { try copy.compile(from: library) }
+            halveScene = LazyPipeline { try halve.compile(from: library) }
             image = LazyPipeline { try pipeline("shapeVertex", "image") }
             spatial = Lazy {
                 func depthState(write: Bool) throws -> MTLDepthStencilState {
@@ -332,14 +357,14 @@ struct SwiftalShaders {
                     }
                     return state
                 }
-                return Spatial(shapes: try pipeline("shapeVertex", "shape", depth: true),
-                               text: try pipeline("glyphVertex", "ink", depth: true),
-                               spark: try pipeline("shapeVertex", "wave", depth: true),
-                               image: try pipeline("shapeVertex", "image", depth: true),
-                               emission: try pipeline("screenVertex", "emission", depth: true),
-                               mesh: try pipeline("mesh3DVertex", "mesh3DFragment", blend: false, depth: true),
-                               line: try pipeline("line3DVertex", "line3DFragment", depth: true),
-                               opaque: try depthState(write: true), translucent: try depthState(write: false))
+                let made = try SwiftalShaders.compile([
+                    Recipe("shapeVertex", "shape", depth: true), Recipe("glyphVertex", "ink", depth: true),
+                    Recipe("shapeVertex", "wave", depth: true), Recipe("shapeVertex", "image", depth: true),
+                    Recipe("screenVertex", "emission", depth: true),
+                    Recipe("mesh3DVertex", "mesh3DFragment", blend: false, depth: true),
+                    Recipe("line3DVertex", "line3DFragment", depth: true)], from: library)
+                return Spatial(shapes: made[0], text: made[1], spark: made[2], image: made[3], emission: made[4], mesh: made[5],
+                               line: made[6], opaque: try depthState(write: true), translucent: try depthState(write: false))
             }
             flatSpatial = Lazy {
                 FlatSpatial(mesh: try pipeline("mesh3DVertex", "mesh3DFragment", blend: false),

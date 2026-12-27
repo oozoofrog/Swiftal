@@ -2462,6 +2462,13 @@ fragment float4 copyScene(float4 pixel [[position]], texture2d<float> scene [[te
     return scene.read(uint2(pixel.xy));
 }
 
+// One step of the glass pyramid: the mean of four pixels of the level above.
+fragment float4 halveScene(float4 pixel [[position]], texture2d<float> above [[texture(0)]]) {
+    constexpr sampler linear(filter::linear, address::clamp_to_edge);
+    float2 size = max(floor(float2(above.get_width(), above.get_height()) / 2), 1);
+    return above.sample(linear, pixel.xy / size);
+}
+
 // Independent fits to phase and contrast probes. All distances are local points.
 // SwiftalCore.GlassProfile: 0 explicit, 1/2 macOS regular/clear, 3/4 iOS regular/clear.
 float glassCap(float inset, float width) {

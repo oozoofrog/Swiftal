@@ -44,6 +44,8 @@ final class FrameBuffers {
     private(set) var intermediate: MTLTexture?
 
     private(set) var backdrop: MTLTexture?
+    /// The passes that fill `backdrop`, one for each level. The first reads the scene, the others the level above.
+    private(set) var backdropPasses = [(pass: MTLRenderPassDescriptor, above: MTLTexture?)]()
     private(set) var hasGlass = false
     private(set) var needsGlassMips = false
     // Shape index -> pairs of vectors (rect, radius) for the merged distance field.
@@ -96,6 +98,19 @@ final class FrameBuffers {
         desc.mipmapLevelCount = levels
         desc.usage = [.shaderRead, .renderTarget]
         guard let texture = target.device.makeTexture(descriptor: desc) else { throw MetalRenderError.allocation }
+        backdropPasses = try (0..<levels).map { level in
+            let pass = MTLRenderPassDescriptor()
+            let output = pass.colorAttachments[0]!
+            output.texture = texture
+            output.level = level
+            output.loadAction = .dontCare
+            output.storeAction = .store
+            guard level > 0 else { return (pass, nil) }
+            guard let above = texture.makeTextureView(pixelFormat: desc.pixelFormat, textureType: .type2D,
+                                                      levels: level - 1..<level, slices: 0..<1)
+            else { throw MetalRenderError.allocation }
+            return (pass, above)
+        }
         backdrop = texture
         return texture
     }
@@ -179,8 +194,14 @@ final class FrameBuffers {
     private var lastRuns = [TextRun]()
     private var lastNumericKeys = [NumericFontKey]()
 
-    func dropIntermediate() { intermediate = nil; backdrop = nil }
-    func dropBackdrop() { backdrop = nil }
+    func dropIntermediate() {
+        intermediate = nil
+        dropBackdrop()
+    }
+    func dropBackdrop() {
+        backdrop = nil
+        backdropPasses = []
+    }
 
     func addResources(to total: inout MetalResourceSnapshot, counted: inout Set<ObjectIdentifier>) {
         if counted.insert(ObjectIdentifier(shapes)).inserted {

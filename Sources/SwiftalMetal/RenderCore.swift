@@ -30,7 +30,7 @@ actor RenderCore {
     /// Apple GPUs keep a memoryless depth attachment in tile memory (0 bytes of RAM).
     private let supportsMemorylessDepth: Bool
 
-    private var frames = (0..<3).map { _ in FrameBuffers() }
+    private(set) var frames = (0..<3).map { _ in FrameBuffers() }
     private var free = [0, 1, 2]
     private var flights = [Flight?](repeating: nil, count: 3)
     private var sequence: UInt64 = 0
@@ -884,11 +884,16 @@ actor RenderCore {
                 let snapshot = try frame.backdropTexture(for: sceneTexture)
                 encoder.endEncoding()
                 encoding = false
-                guard let blit = command.makeBlitCommandEncoder() else { throw MetalRenderError.allocation }
-                blit.copy(from: sceneTexture, sourceSlice: 0, sourceLevel: 0,
-                          to: snapshot, destinationSlice: 0, destinationLevel: 0, sliceCount: 1, levelCount: 1)
-                if mipmapped && snapshot.mipmapLevelCount > 1 { blit.generateMipmaps(for: snapshot) }
-                blit.endEncoding()
+                // Render passes only: after a blit the driver keeps about 70 MB more while frames are drawn.
+                for (pass, above) in frame.backdropPasses.prefix(mipmapped ? .max : 1) {
+                    let state = try (above == nil ? extras.copyScene : extras.halveScene).get()
+                    guard let copy = command.makeRenderCommandEncoder(descriptor: pass) else { throw MetalRenderError.allocation }
+                    copy.setRenderPipelineState(state)
+                    copy.setFragmentTexture(above ?? sceneTexture, index: 0)
+                    copy.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    copy.endEncoding()
+                    stats.drawCallCount += 1
+                }
                 attachment.loadAction = .load
                 if useDepth { pass.depthAttachment.loadAction = .load }
                 guard let next = command.makeRenderCommandEncoder(descriptor: pass) else {

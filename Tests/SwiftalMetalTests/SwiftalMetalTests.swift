@@ -670,6 +670,72 @@ private struct Pixels {
         #expect(await renderer.resourceSnapshot().intermediateTextureBytes == 0)
     }
 
+    /// The render passes that copy the backdrop give the picture a blit and `generateMipmaps` give.
+    @Test(arguments: [(192, 96), (193, 97), (75, 131), (1, 40)])
+    func backdropPyramidMatchesABlit(_ width: Int, _ height: Int) async throws {
+        let renderer = try MetalBackgroundRenderer()
+        let size = (Float(width), Float(height))
+        var primitives = [RenderPrimitive]()
+        for i in 0..<24 {
+            let color = ColorRGBA(r: Float(i % 3) / 2, g: Float(i % 5) / 4, b: Float(i % 7) / 6)
+            let frame = Rect2D(x: Float(i * 37 % width), y: Float(i * 23 % height), width: 9, height: 7)
+            primitives.append(.init(frame: frame, kind: .roundedRect, fill: color))
+        }
+        var scene = RenderScene(viewport: .init(width: size.0, height: size.1), scale: 1, clearColor: .black, primitives: primitives)
+        let plain = Pixels(try await renderer.renderOffscreen(scene: scene))
+        var panel = RenderPrimitive(frame: .init(width: size.0, height: size.1), kind: .glassPanel, param0: 1)
+        panel.glassProfile = .iOSRegular
+        scene.primitives.append(panel)
+        _ = try await renderer.renderOffscreen(scene: scene)
+        let (copy, differences) = try await pyramid(renderer.core)
+        var wrong = 0, colors = Set<UInt32>()
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = 4 * (y * width + x)
+                let color = UInt32(copy[i + 2]) << 24 | UInt32(copy[i + 1]) << 16 | UInt32(copy[i]) << 8 | UInt32(copy[i + 3])
+                colors.insert(color)
+                if color != UInt32(plain.rgba(x, y)) { wrong += 1 }
+            }
+        }
+        #expect(wrong == 0 && colors.count > 3)
+        #expect(differences.count == min(7, Int.bitWidth - max(width, height).leadingZeroBitCount))
+        #expect(differences.allSatisfy { $0 <= 2 }, "\(differences)")
+    }
+
+    /// The bytes of the largest level of the backdrop, and the largest difference of a colour byte for each level.
+    private func pyramid(_ core: isolated RenderCore) throws -> (copy: [UInt8], differences: [Int]) {
+        let texture = try #require(core.frames.lazy.compactMap(\.backdrop).first)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: texture.pixelFormat, width: texture.width,
+                                                            height: texture.height, mipmapped: true)
+        desc.mipmapLevelCount = texture.mipmapLevelCount
+        let expected = try #require(texture.device.makeTexture(descriptor: desc))
+        let command = try #require(texture.device.makeCommandQueue()?.makeCommandBuffer())
+        let blit = try #require(command.makeBlitCommandEncoder())
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, to: expected, destinationSlice: 0, destinationLevel: 0,
+                  sliceCount: 1, levelCount: 1)
+        if expected.mipmapLevelCount > 1 { blit.generateMipmaps(for: expected) }
+        let levels = try (0..<texture.mipmapLevelCount).map { level in
+            let size = MTLSize(width: max(1, texture.width >> level), height: max(1, texture.height >> level), depth: 1)
+            return try [texture, expected].map { source in
+                let bytes = size.width * 4
+                let buffer = try #require(texture.device.makeBuffer(length: bytes * size.height, options: .storageModeShared))
+                blit.copy(from: source, sourceSlice: 0, sourceLevel: level, sourceOrigin: .init(), sourceSize: size, to: buffer,
+                          destinationOffset: 0, destinationBytesPerRow: bytes, destinationBytesPerImage: bytes * size.height)
+                return buffer
+            }
+        }
+        blit.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        #expect(command.status == .completed)
+        let copy = [UInt8](UnsafeRawBufferPointer(start: levels[0][0].contents(), count: levels[0][0].length))
+        return (copy, levels.map { pair in
+            zip(UnsafeRawBufferPointer(start: pair[0].contents(), count: pair[0].length),
+                UnsafeRawBufferPointer(start: pair[1].contents(), count: pair[1].length))
+                .reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) }
+        })
+    }
+
     @Test func glassBridgeRespondsToSpacingAndGroup() async throws {
         let renderer = try MetalBackgroundRenderer()
         func render(_ gap: Float, group: UInt32 = 1) async throws -> Pixels {

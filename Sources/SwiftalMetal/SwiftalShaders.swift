@@ -296,7 +296,7 @@ struct SwiftalShaders {
         }
         typealias LazyPipeline = Lazy<MTLRenderPipelineState>
 
-        let morph, morphDepth, glass, glassDepth, copyScene, attraction, tileRays, glyphDepth, glyphSurface, image: LazyPipeline
+        let morph, morphDepth, glass, glassDepth, copyScene, halveScene, attraction, tileRays, glyphDepth, glyphSurface, image: LazyPipeline
         let spatial: Lazy<Spatial>
         let flatSpatial: Lazy<FlatSpatial>
 
@@ -320,6 +320,7 @@ struct SwiftalShaders {
             attraction = LazyPipeline { try pipeline("particleVertex", "particleInk") }
             tileRays = LazyPipeline { try pipeline("tileRayVertex", "tileRayInk") }
             copyScene = LazyPipeline { try pipeline("screenVertex", "copyScene", blend: false) }
+            halveScene = LazyPipeline { try pipeline("screenVertex", "halveScene", blend: false) }
             image = LazyPipeline { try pipeline("shapeVertex", "image") }
             spatial = Lazy {
                 func depthState(write: Bool) throws -> MTLDepthStencilState {

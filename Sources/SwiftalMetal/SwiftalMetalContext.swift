@@ -1,6 +1,5 @@
 import Metal
 import SwiftalCore
-import os
 
 public enum ResourceReleasePolicy: Sendable {
     case transient, allRecreatable
@@ -33,46 +32,14 @@ public final class SwiftalMetalContext: Sendable {
         textures = SwiftalTextureRegistry(device: device)
     }
 
-    private struct AtlasPage {
-        /// Nil after the view closed, because another view can get the same identifier.
-        var owner: ObjectIdentifier?
-        weak var lease: GlyphPage.Lease?
+    private struct View {
+        weak var core: RenderCore?
     }
+    @MainActor private var views = [View]()
 
-    private struct Registry {
-        var resources = [ObjectIdentifier: MetalResourceSnapshot]()
-        /// Also replaced pages, until the last command that reads them is complete.
-        var pages = [AtlasPage]()
-        var timing = FrameTimingSnapshot()
-    }
-    private let registry = OSAllocatedUnfairLock(initialState: Registry())
-
-    func update(_ id: ObjectIdentifier, resources: MetalResourceSnapshot?) {
-        registry.withLock {
-            $0.resources[id] = resources
-            guard resources == nil else { return }
-            for i in $0.pages.indices where $0.pages[i].owner == id { $0.pages[i].owner = nil }
-        }
-    }
-
-    func add(_ page: GlyphPage, owner: ObjectIdentifier) {
-        registry.withLock { [lease = page.lease] in
-            $0.pages.removeAll { $0.lease == nil }
-            $0.pages.append(AtlasPage(owner: owner, lease: lease))
-        }
-    }
-
-    func record(_ timing: FrameTimingSnapshot) {
-        registry.withLock { registry in
-            // A frame ends after the next one began, so the GPU time comes on its own.
-            let gpuUS = registry.timing.gpuUS
-            registry.timing = timing
-            registry.timing.gpuUS = gpuUS
-        }
-    }
-
-    func record(gpuUS: Double) {
-        registry.withLock { $0.timing.gpuUS = gpuUS }
+    @MainActor func add(_ core: RenderCore) {
+        views.removeAll { $0.core == nil }
+        views.append(View(core: core))
     }
 
     /// Creates the pipelines of another device on the thread of the caller. Views of the default device share one context.
@@ -83,34 +50,34 @@ public final class SwiftalMetalContext: Sendable {
         return try shared()
     }
 
-    /// Most recent sample from any renderer using this context.
-    public func frameTimingSnapshot() -> FrameTimingSnapshot { registry.withLock { $0.timing } }
-
-    public func resourceSnapshot() -> MetalResourceSnapshot { resources(for: nil) }
-
-    func resources(for owner: ObjectIdentifier?) -> MetalResourceSnapshot {
-        var total = registry.withLock { state in
-            var total = MetalResourceSnapshot()
-            total.activeRendererCount = state.resources.count
-            for (id, local) in state.resources where owner == nil || owner == id {
-                total.geometryBufferBytes += local.geometryBufferBytes
-                total.glyphBufferBytes += local.glyphBufferBytes
-                total.streamBufferBytes += local.streamBufferBytes
-                total.intermediateTextureBytes += local.intermediateTextureBytes
-                total.depthTextureBytes += local.depthTextureBytes
-                total.meshBufferBytes += local.meshBufferBytes
-            }
-            for page in state.pages where owner == nil || owner == page.owner {
-                guard let lease = page.lease else { continue }
-                total.atlasPageCount += 1
-                total.atlasBytes += lease.bytes
-            }
-            return total
+    /// The sample of the view that sent the newest frame. Asks one open view after the other, like `resourceSnapshot()`.
+    @MainActor public func frameTimingSnapshot() async -> FrameTimingSnapshot {
+        var newest = (time: 0.0, timing: FrameTimingSnapshot())
+        for view in views {
+            if let sample = await view.core?.lastSample(), sample.time > newest.time { newest = sample }
         }
-        // The image, morph and 3D pipelines compile on first use.
-        total.pipelineCount = 5 + (shaders.image.isLoaded ? 1 : 0) + shaders.spatialPipelineCount
-            + (shaders.morph.isLoaded ? 1 : 0) + (shaders.morphDepth.isLoaded ? 1 : 0)
+        return newest.timing
+    }
+
+    /// Asks one open view after the other, and each finishes its frame first. So views that change meanwhile can give a sum
+    /// that was not true at any one moment.
+    @MainActor public func resourceSnapshot() async -> MetalResourceSnapshot {
+        var total = MetalResourceSnapshot()
+        total.pipelineCount = SwiftalShaders.sharedPipelineCount
         total.usedPrecompiledLibrary = shaders.usedPrecompiledLibrary
+        for view in views {
+            guard let local = await view.core?.resources() else { continue }
+            total.activeRendererCount += 1
+            total.pipelineCount += local.pipelineCount - SwiftalShaders.sharedPipelineCount
+            total.atlasBytes += local.atlasBytes
+            total.atlasPageCount += local.atlasPageCount
+            total.geometryBufferBytes += local.geometryBufferBytes
+            total.glyphBufferBytes += local.glyphBufferBytes
+            total.streamBufferBytes += local.streamBufferBytes
+            total.intermediateTextureBytes += local.intermediateTextureBytes
+            total.depthTextureBytes += local.depthTextureBytes
+            total.meshBufferBytes += local.meshBufferBytes
+        }
         return total
     }
 }

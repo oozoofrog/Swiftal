@@ -223,9 +223,9 @@ private func nonBackgroundBounds(in image: CGImage, bg: (UInt8, UInt8, UInt8) = 
     #expect(nonBackgroundBounds(in: occludedImg).count == 0)
 
     // Resources allocated while active, then drop to 0 bytes after releaseResources(.allRecreatable).
-    #expect(renderer.resourceSnapshot().glyphBufferBytes > 0)
+    #expect(await renderer.resourceSnapshot().glyphBufferBytes > 0)
     await renderer.releaseResources(.allRecreatable)
-    let released = renderer.resourceSnapshot()
+    let released = await renderer.resourceSnapshot()
     #expect(released.glyphBufferBytes == 0)
     #expect(released.atlasBytes == 0)
     #expect(released.geometryBufferBytes == 0)

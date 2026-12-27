@@ -80,7 +80,8 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
     /// Texture registry shared by every renderer on this host's `SwiftalMetalContext`.
     public var textures: SwiftalTextureRegistry { metalView.renderer.textures }
 
-    /// Uploads `image` for `ImageView(textureKey:)`. Thread-safe; older revisions are ignored.
+    /// Uploads `image` for `ImageView(textureKey:)`. Older revisions are ignored. For a large image, `await textures.upload(_:for:)`
+    /// keeps the main actor free.
     @discardableResult
     public func registerTexture(_ image: CGImage, for key: TextureKey) throws -> Bool {
         try textures.register(image, for: key)
@@ -238,7 +239,7 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
         try self.init(clearColor: clearColor, device: device) { root }
     }
 
-    public func resourceSnapshot() -> MetalResourceSnapshot { metalView.renderer.resourceSnapshot() }
+    public func resourceSnapshot() async -> MetalResourceSnapshot { await metalView.renderer.resourceSnapshot() }
     public func frameTimingSnapshot() async -> FrameTimingSnapshot { await metalView.renderer.frameTimingSnapshot() }
 
     public func releaseResources(_ policy: ResourceReleasePolicy = .transient) async {
@@ -694,7 +695,7 @@ public enum SwiftalSnapshot {
         // The pipelines and the uploads take time. Keep them off the main actor.
         let context = try SwiftalMetalContext.shared(for: device)
         // Registered into the context's shared registry, so live hosts on the same context see them too.
-        for (key, image) in textures { try context.textures.register(image, for: key) }
+        for (key, image) in textures { try await context.textures.upload(image, for: key) }
         let renderer = try await MetalBackgroundRenderer(context: context)
         await MainActor.run {
             for stream in streams { renderer.registerStream(stream) }

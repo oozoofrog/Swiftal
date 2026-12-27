@@ -39,7 +39,7 @@ final class PrewarmedFontTable {
 
 /// Never mutated after publication. Flight slots keep only weak references.
 final class GlyphPage {
-    /// Lives as long as the page or a submitted command that reads its texture.
+    /// Lives as long as the page or a submitted command that reads its texture. Counts the memory of replaced pages.
     final class Lease: Sendable {
         let bytes: Int
         init(bytes: Int) { self.bytes = bytes }
@@ -98,6 +98,12 @@ final class GlyphAtlas {
     private var maxLines = minLines
     private let fonts = TextCaches()
     private(set) var page: GlyphPage?
+    private struct WeakLease {
+        weak var lease: GlyphPage.Lease?
+    }
+    private var leases = [WeakLease]()
+    /// The page and older ones that a command still reads.
+    var livePages: [GlyphPage.Lease] { leases.compactMap(\.lease) }
     private var side = firstSide
     /// The number of the frame that comes next, set by the owner.
     var frame: UInt64 = 0
@@ -233,7 +239,12 @@ final class GlyphAtlas {
                     tables.append(try prewarm(key, scale: scale))
                 }
                 try drawWaiting(device: device)
-                if page == nil { page = GlyphPage(try writableTexture(device: device), scale: scale) }
+                if page == nil {
+                    let next = GlyphPage(try writableTexture(device: device), scale: scale)
+                    leases.removeAll { $0.lease == nil }
+                    leases.append(WeakLease(lease: next.lease))
+                    page = next
+                }
                 lastRuns = runs
                 lastNumericKeys = numericKeys
                 lastNumericTables = tables

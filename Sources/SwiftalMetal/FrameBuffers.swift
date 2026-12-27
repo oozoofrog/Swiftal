@@ -242,9 +242,7 @@ final class FrameBuffers {
     }
 
     @discardableResult
-    func prepare(_ scene: RenderScene, serial: UInt64?, context: SwiftalMetalContext,
-                 owner: ObjectIdentifier, atlas: GlyphAtlas, sharing peer: FrameBuffers? = nil) throws -> (rebuilt: Bool, page: GlyphPage?) {
-        let device = context.device
+    func prepare(_ scene: RenderScene, serial: UInt64?, device: MTLDevice, atlas: GlyphAtlas, sharing peer: FrameBuffers? = nil) throws -> (rebuilt: Bool, page: GlyphPage?) {
         var current = page
         if let serial, serial == self.serial, (glyphCount == 0 && numericSlots.isEmpty) || current != nil {
             return (false, current)
@@ -390,10 +388,8 @@ final class FrameBuffers {
         } else {
             // After an error this slot has no valid glyphs.
             page = nil
-            weak let old = atlas.page
             let batch = try atlas.prepare(runs, numericSlots: numerics, scale: scene.scale, device: device)
             guard let next = atlas.page else { throw MetalRenderError.allocation }
-            if next !== old { context.add(next, owner: owner) }
             if !batch.quads.isEmpty {
                 if !isKnownUniquelyReferenced(&glyphs) { glyphs = DynamicBuffer() }
                 _ = try glyphs.upload(batch.quads, device: device)

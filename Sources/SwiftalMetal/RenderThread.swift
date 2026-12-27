@@ -13,6 +13,8 @@ final class RunLoopExecutor: NSObject, SerialExecutor {
     /// Foundation documents `perform(_:on:with:waitUntilDone:)` and `cancel()` for calls from other threads.
     private struct Handle: @unchecked Sendable { let thread: Thread }
     private let handle: Handle
+    /// Core Foundation documents that any thread can call `CFRunLoop` functions.
+    private struct Loop: @unchecked Sendable { let ref: CFRunLoop }
 
     init(name: String) {
         // The thread does not hold the executor, so the last reference to the executor ends the thread.
@@ -48,6 +50,14 @@ final class RunLoopExecutor: NSObject, SerialExecutor {
     /// Calls `body` on the thread after everything that was sent before.
     func post(_ body: @escaping @Sendable () -> Void) {
         perform(#selector(call(_:)), on: handle.thread, with: Box(body), waitUntilDone: false)
+    }
+
+    /// For values that nobody waits for. Any thread can call the result: the thread of the view runs the body when it works
+    /// again, but does not wake for it, because a wake costs ten times as much. Call this on the thread itself.
+    func makeQuietPost() -> @Sendable (_ body: @escaping @Sendable () -> Void) -> Void {
+        checkIsolated()
+        let loop = Loop(ref: CFRunLoopGetCurrent())
+        return { CFRunLoopPerformBlock(loop.ref, CFRunLoopMode.defaultMode.rawValue, $0) }
     }
 
     @objc private func call(_ box: NSObject) { (box as! Box<@Sendable () -> Void>).value() }

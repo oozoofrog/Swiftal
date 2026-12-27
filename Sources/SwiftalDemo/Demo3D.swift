@@ -923,12 +923,12 @@ struct TopViewCutawayScene: SwiftalView {
         let path = URL(fileURLWithPath: directory).appendingPathComponent(String(format: "frame_%04d.png", f)).path
         try savePNG(image, to: path)
     }
-    let resources = renderer.resourceSnapshot()
+    let resources = await renderer.resourceSnapshot()
     let sorted = gpu.sorted()
     print(String(format: "topview: 300 frames %dx%d px | layout passes %d | surfaces %d | meshes %d (%d tris, %d segs) | GPU median %.3f ms p95 %.3f ms | depth %d B mesh %d B | precompiled %@",
                  Int(TopView.viewport.width * 2), Int(TopView.viewport.height * 2), engine.layoutPassCount,
                  scene.spatialLayers.count, scene.meshes3D.count,
                  scene.meshes3D.reduce(0) { $0 + $1.mesh.triangleCount }, scene.meshes3D.reduce(0) { $0 + $1.mesh.segmentCount },
                  sorted[sorted.count / 2], sorted[sorted.count * 95 / 100], resources.depthTextureBytes,
-                 resources.meshBufferBytes, renderer.context.resourceSnapshot().usedPrecompiledLibrary ? "yes" : "no"))
+                 resources.meshBufferBytes, resources.usedPrecompiledLibrary ? "yes" : "no"))
 }

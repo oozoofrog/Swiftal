@@ -79,6 +79,7 @@ struct RenderInput: Sendable {
     /// Increases with each change that a frame must show.
     var drawRevision: UInt64 = 0
     var scene: RenderScene?
+    var textures = TextureTable()
     /// Increases with each submitted scene.
     var serial: UInt64 = 0
     var presentation = RenderPresentation()

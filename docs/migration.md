@@ -303,6 +303,30 @@ context.purgeUnusedResources()
 await renderer.releaseResources(.allRecreatable)
 ```
 
+### The texture registry lives on the main actor
+
+`SwiftalTextureRegistry` and its members are main-actor isolated. From another thread, let `upload(_:for:)` copy the image there and
+register it:
+
+```swift
+// Before, on a decode queue
+try host.textures.register(image, for: key)
+
+// After, in a background task
+let textures = await host.textures
+try await textures.upload(image, for: key)
+```
+
+### Statistics are async
+
+`resourceSnapshot()` of a host, a renderer and a `SwiftalMetalContext`, and `frameTimingSnapshot()` of a context, now need `await`. They
+ask each view, and a frame no longer writes statistics for the whole context.
+
+**Runtime:** The snapshot of one renderer describes only that renderer, so its `activeRendererCount` is 1. Pipelines that only some
+scenes need (images, morphs, 3D) count once for each view that uses them. A closed view leaves the counts at once, also when the GPU
+still reads its last glyph page. The context asks one view after the other, so views that change meanwhile can give a sum that was
+not true at any one moment.
+
 ### Generated Xcode previews
 
 A `#Preview` from Swiftal Canvas calls `buildSceneSync`. Delete the generated `#if DEBUG` block and choose

@@ -81,6 +81,7 @@ func makeSurface(context: SwiftalMetalContext, key: TextureKey,
     }
 }
 
+@MainActor
 func publishCompletedFrame(_ texture: MTLTexture, context: SwiftalMetalContext,
                            key: TextureKey, sequence: UInt64) {
     context.textures.register(texture, for: TextureKey(key.name, revision: sequence))
@@ -825,8 +826,8 @@ rebuild the scene using the size and scale from `onViewportChange` and call
 - Set `host.animationSuspended` when hidden and resume on return. After hiding,
   `await host.releaseResources(.transient)` frees frame buffers. Use
   `.allRecreatable` to also free the text caches of the view. A later submission
-  can rebuild from the retained scene. Inspect `host.metalView.renderer.resourceSnapshot()` and
-  `await host.frameTimingSnapshot()`.
+  can rebuild from the retained scene. Inspect `resourceSnapshot()` and
+  `frameTimingSnapshot()` of `host.metalView.renderer`.
 - A context shares its texture registry. Older revisions are ignored. Remove
   a key with `context.textures.remove(key)` only after the last consumer finishes.
   Removal affects all revisions of that name.

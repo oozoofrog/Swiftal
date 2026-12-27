@@ -73,8 +73,8 @@ public enum SwiftalSignpost {
     }
 }
 
-/// Buffer capacities and glyph pages of one renderer. Context queries sum those of all live renderers
-/// and count the pages that the last commands of closed renderers still read.
+/// Buffer capacities, glyph pages and pipelines of one renderer, or the sums of the open renderers of a context, which
+/// count the five shared pipelines once.
 public struct MetalResourceSnapshot: Equatable, Sendable, Codable {
     public var atlasBytes = 0
     public var intermediateTextureBytes = 0
@@ -96,6 +96,7 @@ public struct MetalResourceSnapshot: Equatable, Sendable, Codable {
 /// Latest submission, GPU completion and presentation samples in microseconds.
 /// Deadline misses, scene rebuilds and main-thread display ticks are cumulative per renderer.
 public struct FrameTimingSnapshot: Equatable, Sendable, Codable {
+    /// From the tick of the display to the start of the frame.
     public var schedulingDelayUS = 0.0
     public var drawableWaitUS = 0.0
     public var encodeUS = 0.0

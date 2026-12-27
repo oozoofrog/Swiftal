@@ -85,7 +85,6 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
     private var generation: UInt64 = 0
     /// Bumped per camera / layer id so a newer request cancels an older flight's completion.
     private var spatialGenerations = [String: UInt64]()
-    private let textureToken: UUID
 
     /// Statistics of the frames that the GPU finished.
     nonisolated public var metrics: RenderMetrics { get async { await core.currentMetrics() } }
@@ -110,16 +109,15 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
         // Each value replaces an older one that the render thread did not read yet.
         let (inputs, inputSink) = AsyncStream<SentInput>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.inputs = inputSink
-        textureToken = context.textures.addObserver { [bell = core.bell] in bell.ring() }
+        input.textures = context.textures.table
+        context.add(core)
+        context.textures.add(self)
         // Detached: a plain task would start on the main actor and wait for it.
         Task.detached(executorPreference: core.taskExecutor, priority: .high) { await core.follow(inputs) }
         Task.detached(executorPreference: core.taskExecutor, priority: .high) { await core.followBell() }
     }
 
-    deinit {
-        context.textures.removeObserver(textureToken)
-        inputs.finish()
-    }
+    deinit { inputs.finish() }
 
     // MARK: Changes
 
@@ -445,6 +443,8 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
     /// Texture registry shared by every renderer on `context`.
     nonisolated public var textures: SwiftalTextureRegistry { context.textures }
 
+    func show(_ table: TextureTable) { change { $0.textures = table } }
+
     public func registerStream(_ stream: GPURingStream) {
         change { state in
             guard state.streams[stream.id] == nil else { return }
@@ -501,7 +501,7 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
 
     // MARK: Resources and timing
 
-    nonisolated public func resourceSnapshot() -> MetalResourceSnapshot { context.resources(for: core.owner) }
+    nonisolated public func resourceSnapshot() async -> MetalResourceSnapshot { await core.resources() ?? MetalResourceSnapshot() }
     nonisolated public func frameTimingSnapshot() async -> FrameTimingSnapshot { await core.currentTiming() }
 
     /// Call after hiding a surface. A later submission can rebuild from the retained scene.
@@ -573,7 +573,7 @@ extension MetalBackgroundRenderer {
     }
 
     private func request(_ scene: RenderScene) -> RenderCore.OffscreenRequest {
-        .init(scene: scene, streams: input.streams, numericStreams: input.numericStreams)
+        .init(scene: scene, textures: input.textures, streams: input.streams, numericStreams: input.numericStreams)
     }
 
     /// Measure one submitted frame, including live scene-serial reuse on envelope-only or GPU-motion updates.

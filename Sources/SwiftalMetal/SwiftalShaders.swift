@@ -1,7 +1,6 @@
 import Foundation
 import Metal
 import SwiftalCore
-import os
 import simd
 
 // Each field has the same 16-byte alignment and stride in Swift and Metal (128 bytes).
@@ -178,24 +177,6 @@ struct MeshUniforms {
 struct SwiftalShaders {
     private final class BundleLocator {}
 
-    /// Compiled on first use so scenes without images (or 3D) keep the v0.6 pipeline set.
-    final class Lazy<Value>: @unchecked Sendable {
-        private let make: () throws -> Value
-        private let state = OSAllocatedUnfairLock<Value?>(uncheckedState: nil)
-        init(_ make: @escaping () throws -> Value) { self.make = make }
-        var isLoaded: Bool { state.withLockUnchecked { $0 != nil } }
-        func get() throws -> Value {
-            try state.withLockUnchecked { cached in
-                if let cached { return cached }
-                let made = try make()
-                cached = made
-                return made
-            }
-        }
-    }
-
-    typealias LazyPipeline = Lazy<MTLRenderPipelineState>
-
     /// Depth-attachment variants of every pass-2 pipeline plus the opaque mesh pipeline (Pass 1).
     final class Spatial {
         let shapes, text, spark, image, emission, mesh, line: MTLRenderPipelineState
@@ -226,21 +207,11 @@ struct SwiftalShaders {
         static let pipelineCount = 2
     }
 
-    let morph, morphDepth: LazyPipeline
-    let shapes, text, spark, emission: MTLRenderPipelineState
-    let glass, glassDepth, copyScene, attraction, tileRays, glyphDepth, glyphSurface: LazyPipeline
-    let image: LazyPipeline
-    let spatial: Lazy<Spatial>
-    let flatSpatial: Lazy<FlatSpatial>
-
-    var spatialPipelineCount: Int {
-        (spatial.isLoaded ? Spatial.pipelineCount : 0) + (flatSpatial.isLoaded ? FlatSpatial.pipelineCount : 0)
-            + (glyphDepth.isLoaded ? 1 : 0)
-            + (glyphSurface.isLoaded ? 1 : 0)
-    }
-
+    /// Made with the context and shared by its views.
+    let shapes, text, spark, emission, crt: MTLRenderPipelineState
+    static let sharedPipelineCount = 5
+    private let device: MTLDevice
     let library: MTLLibrary
-    let crt: MTLRenderPipelineState
     let usedPrecompiledLibrary: Bool
 
     private static func locateResourceBundle() -> Bundle? {
@@ -280,59 +251,99 @@ struct SwiftalShaders {
             throw CocoaError(.fileNoSuchFile)
         }
         self.library = library
-        func pipeline(_ vertex: String, _ fragment: String?, blend: Bool = true,
-                      depth: Bool = false) throws -> MTLRenderPipelineState {
-            let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = library.makeFunction(name: vertex)
-            if let fragment { descriptor.fragmentFunction = library.makeFunction(name: fragment) }
-            else { descriptor.colorAttachments[0].writeMask = [] }
-            if depth { descriptor.depthAttachmentPixelFormat = .depth32Float }
-            let color = descriptor.colorAttachments[0]!
-            color.pixelFormat = .bgra8Unorm
-            color.isBlendingEnabled = blend
-            color.sourceRGBBlendFactor = .one
-            color.sourceAlphaBlendFactor = .one
-            color.destinationRGBBlendFactor = .oneMinusSourceAlpha
-            color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            return try device.makeRenderPipelineState(descriptor: descriptor)
+        self.device = device
+        func pipeline(_ vertex: String, _ fragment: String, blend: Bool = true) throws -> MTLRenderPipelineState {
+            try Self.pipeline(vertex, fragment, blend: blend, library: library, device: device)
         }
         crt = try pipeline("screenVertex", "crtPostProcess", blend: false)
-        morph = LazyPipeline { try pipeline("morphVertex", "morphFragment") }
-        morphDepth = LazyPipeline { try pipeline("morphVertex", "morphFragment", depth: true) }
-        glass = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false) }
-        glassDepth = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false, depth: true) }
-        glyphDepth = LazyPipeline { try pipeline("mesh3DVertex", nil, blend: false, depth: true) }
-        glyphSurface = LazyPipeline { try pipeline("mesh3DVertex", "mesh3DFragment", depth: true) }
-        attraction = LazyPipeline { try pipeline("particleVertex", "particleInk") }
-        tileRays = LazyPipeline { try pipeline("tileRayVertex", "tileRayInk") }
-        copyScene = LazyPipeline { try pipeline("screenVertex", "copyScene", blend: false) }
         shapes = try pipeline("shapeVertex", "shape")
         text = try pipeline("glyphVertex", "ink")
         emission = try pipeline("screenVertex", "emission")
         spark = try pipeline("shapeVertex", "wave")
-        image = LazyPipeline { try pipeline("shapeVertex", "image") }
-        spatial = Lazy {
-            func depthState(write: Bool) throws -> MTLDepthStencilState {
-                let descriptor = MTLDepthStencilDescriptor()
-                descriptor.depthCompareFunction = .lessEqual
-                descriptor.isDepthWriteEnabled = write
-                guard let state = device.makeDepthStencilState(descriptor: descriptor) else {
-                    throw MetalRenderError.allocation
-                }
-                return state
+    }
+
+    private static func pipeline(_ vertex: String, _ fragment: String?, blend: Bool = true, depth: Bool = false,
+                                 library: MTLLibrary, device: MTLDevice) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: vertex)
+        if let fragment { descriptor.fragmentFunction = library.makeFunction(name: fragment) }
+        else { descriptor.colorAttachments[0].writeMask = [] }
+        if depth { descriptor.depthAttachmentPixelFormat = .depth32Float }
+        let color = descriptor.colorAttachments[0]!
+        color.pixelFormat = .bgra8Unorm
+        color.isBlendingEnabled = blend
+        color.sourceRGBBlendFactor = .one
+        color.sourceAlphaBlendFactor = .one
+        color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Pipelines that only some scenes need, compiled on first use. Each view has its own, so no view waits for the
+    /// compiler of another one.
+    final class Extras {
+        final class Lazy<Value> {
+            private let make: () throws -> Value
+            private var value: Value?
+            init(_ make: @escaping () throws -> Value) { self.make = make }
+            var isLoaded: Bool { value != nil }
+            func get() throws -> Value {
+                if let value { return value }
+                let made = try make()
+                value = made
+                return made
             }
-            return Spatial(shapes: try pipeline("shapeVertex", "shape", depth: true),
-                           text: try pipeline("glyphVertex", "ink", depth: true),
-                           spark: try pipeline("shapeVertex", "wave", depth: true),
-                           image: try pipeline("shapeVertex", "image", depth: true),
-                           emission: try pipeline("screenVertex", "emission", depth: true),
-                           mesh: try pipeline("mesh3DVertex", "mesh3DFragment", blend: false, depth: true),
-                           line: try pipeline("line3DVertex", "line3DFragment", depth: true),
-                           opaque: try depthState(write: true), translucent: try depthState(write: false))
         }
-        flatSpatial = Lazy {
-            FlatSpatial(mesh: try pipeline("mesh3DVertex", "mesh3DFragment", blend: false),
-                        line: try pipeline("line3DVertex", "line3DFragment"))
+        typealias LazyPipeline = Lazy<MTLRenderPipelineState>
+
+        let morph, morphDepth, glass, glassDepth, copyScene, attraction, tileRays, glyphDepth, glyphSurface, image: LazyPipeline
+        let spatial: Lazy<Spatial>
+        let flatSpatial: Lazy<FlatSpatial>
+
+        /// Pipelines of images, morphs and 3D scenes that this view compiled.
+        var count: Int {
+            [image, morph, morphDepth, glyphDepth, glyphSurface].count(where: \.isLoaded)
+                + (spatial.isLoaded ? Spatial.pipelineCount : 0) + (flatSpatial.isLoaded ? FlatSpatial.pipelineCount : 0)
+        }
+
+        init(_ shaders: SwiftalShaders) {
+            let library = shaders.library, device = shaders.device
+            func pipeline(_ vertex: String, _ fragment: String?, blend: Bool = true, depth: Bool = false) throws -> MTLRenderPipelineState {
+                try SwiftalShaders.pipeline(vertex, fragment, blend: blend, depth: depth, library: library, device: device)
+            }
+            morph = LazyPipeline { try pipeline("morphVertex", "morphFragment") }
+            morphDepth = LazyPipeline { try pipeline("morphVertex", "morphFragment", depth: true) }
+            glass = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false) }
+            glassDepth = LazyPipeline { try pipeline("shapeVertex", "glassFragment", blend: false, depth: true) }
+            glyphDepth = LazyPipeline { try pipeline("mesh3DVertex", nil, blend: false, depth: true) }
+            glyphSurface = LazyPipeline { try pipeline("mesh3DVertex", "mesh3DFragment", depth: true) }
+            attraction = LazyPipeline { try pipeline("particleVertex", "particleInk") }
+            tileRays = LazyPipeline { try pipeline("tileRayVertex", "tileRayInk") }
+            copyScene = LazyPipeline { try pipeline("screenVertex", "copyScene", blend: false) }
+            image = LazyPipeline { try pipeline("shapeVertex", "image") }
+            spatial = Lazy {
+                func depthState(write: Bool) throws -> MTLDepthStencilState {
+                    let descriptor = MTLDepthStencilDescriptor()
+                    descriptor.depthCompareFunction = .lessEqual
+                    descriptor.isDepthWriteEnabled = write
+                    guard let state = device.makeDepthStencilState(descriptor: descriptor) else {
+                        throw MetalRenderError.allocation
+                    }
+                    return state
+                }
+                return Spatial(shapes: try pipeline("shapeVertex", "shape", depth: true),
+                               text: try pipeline("glyphVertex", "ink", depth: true),
+                               spark: try pipeline("shapeVertex", "wave", depth: true),
+                               image: try pipeline("shapeVertex", "image", depth: true),
+                               emission: try pipeline("screenVertex", "emission", depth: true),
+                               mesh: try pipeline("mesh3DVertex", "mesh3DFragment", blend: false, depth: true),
+                               line: try pipeline("line3DVertex", "line3DFragment", depth: true),
+                               opaque: try depthState(write: true), translucent: try depthState(write: false))
+            }
+            flatSpatial = Lazy {
+                FlatSpatial(mesh: try pipeline("mesh3DVertex", "mesh3DFragment", blend: false),
+                            line: try pipeline("line3DVertex", "line3DFragment"))
+            }
         }
     }
 }

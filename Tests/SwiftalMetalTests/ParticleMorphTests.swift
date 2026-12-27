@@ -139,7 +139,7 @@ import Testing
             #expect(metrics.drawCallCount == 1)
             #expect(metrics.animatedPrimitiveCount == 1)
         }
-        #expect(renderer.context.resourceSnapshot().pipelineCount == 6)
+        #expect(await renderer.context.resourceSnapshot().pipelineCount == 6)
         let builds = await renderer.metrics.slotRebuilds
         _ = try await renderer.measureSubmittedFrame(animationClock: 5)
         #expect(await renderer.metrics.slotRebuilds == builds)

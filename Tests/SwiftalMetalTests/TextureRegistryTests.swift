@@ -79,6 +79,28 @@ import Testing
         #expect(try await pixels(renderer, both) == [black, blue])
     }
 
+    /// The upload runs outside the main actor. An older revision that arrives later changes nothing.
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
+    func anUploadedImageReachesOpenRenderers() async throws {
+        let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
+        let renderer = try MetalBackgroundRenderer(context: context)
+        func image(_ color: ColorRGBA) async throws -> CGImage {
+            try await renderer.renderOffscreen(scene: RenderScene(viewport: Size2D(width: 4, height: 4), scale: 1, clearColor: color))
+        }
+        func shown(_ renderer: MetalBackgroundRenderer) async throws -> [UInt32] {
+            try await pixels(renderer) { $0.image(rect: bounds, textureKey: first) }
+        }
+        let white = try await image(.white), next = try await image(ColorRGBA(r: 1, g: 0, b: 0))
+        #expect(try await context.textures.upload(white, for: TextureKey(first.name, revision: 2)))
+        let before = try await shown(renderer)
+        #expect(before == [0xFFFF_FFFF, 0xFFFF_FFFF])
+        #expect(try await !context.textures.upload(next, for: TextureKey(first.name, revision: 1)))
+        #expect(try await shown(renderer) == before)
+        #expect(try await context.textures.upload(next, for: TextureKey(first.name, revision: 3)))
+        #expect(try await shown(renderer) == [red, red])
+        #expect(try await shown(MetalBackgroundRenderer(context: context)) == [red, red])
+    }
+
     @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil, "Requires a Metal device"))
     func streamIDSelectsTheTextureAfterEdits() async throws {
         let device = try #require(MTLCreateSystemDefaultDevice())

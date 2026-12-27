@@ -292,7 +292,7 @@ private struct Pixels {
         #expect(try await frame(-0.05).lit(190..<210, 254..<266) > 0)
         #expect(try await frame(3.16).ink(0..<400, 0..<400) == 0)
         await renderer.releaseResources(.allRecreatable)
-        #expect(renderer.resourceSnapshot().geometryBufferBytes == 0)
+        #expect(await renderer.resourceSnapshot().geometryBufferBytes == 0)
     }
 
     @Test func burstHasDirectionalPlumesAndLandsBeforeTheCutoff() async throws {
@@ -491,9 +491,9 @@ private struct Pixels {
         #expect(Pixels(away).data as Data == baseline.data as Data)
         scene.primitives = []
         #expect(try await render(267.5).lit(0..<400, 0..<240) == 0)
-        #expect(renderer.resourceSnapshot().intermediateTextureBytes > 0)
+        #expect(await renderer.resourceSnapshot().intermediateTextureBytes > 0)
         await renderer.releaseResources(.allRecreatable)
-        #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
+        #expect(await renderer.resourceSnapshot().intermediateTextureBytes == 0)
     }
 
     @Test func crtPostProcessCoverageAndBypass() async throws {
@@ -664,9 +664,9 @@ private struct Pixels {
         let regular = Pixels(try await renderer.renderOffscreen(scene: scene))
         #expect((clear.rgba(205, 96) & 255) < 5)
         #expect((regular.rgba(205, 96) & 255) > 40)
-        #expect(renderer.resourceSnapshot().intermediateTextureBytes > 0)
+        #expect(await renderer.resourceSnapshot().intermediateTextureBytes > 0)
         await renderer.releaseResources(.allRecreatable)
-        #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
+        #expect(await renderer.resourceSnapshot().intermediateTextureBytes == 0)
     }
 
     @Test func glassBridgeRespondsToSpacingAndGroup() async throws {
@@ -1091,11 +1091,29 @@ private struct Pixels {
     RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds))
 }
 
+/// Runs the main run loop for at most two seconds, until the view of `core` has the wanted resources. The main actor never
+/// suspends here, so the answer comes through a stream, which any thread can read.
+@MainActor private func runMainLoop(until core: RenderCore, _ isReady: @escaping @Sendable (MetalResourceSnapshot) -> Bool) -> Bool {
+    let answer = GPURingStream(capacity: 1)
+    let watch = Task.detached(executorPreference: core.taskExecutor) {
+        while !Task.isCancelled {
+            if let now = await core.resources(), isReady(now) { return answer.push(1) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+    for _ in 0..<200 where answer.generation == 0 {
+        // The SwiftPM test runner has no NSApplication event loop to process occlusion changes.
+        _ = NSApp.nextEvent(matching: [], until: .distantPast, inMode: .default, dequeue: false)
+        runMainLoop(for: 0.01)
+    }
+    watch.cancel()
+    return answer.generation > 0
+}
+
 extension RenderCore {
     /// Replaces the page while commands that read the old one are in flight.
     fileprivate func repack(_ runs: [TextRun], scale: Float) throws {
         _ = try atlas.prepare(runs, scale: scale, device: context.device)
-        if let page = atlas.page { context.add(page, owner: owner) }
     }
 }
 
@@ -1108,7 +1126,7 @@ extension SwiftalMetalTests {
         ], textRuns: [.init(text: "CPU", frame: box)])
     }
 
-    @Test func sharedPrecompiledContext() throws {
+    @Test func sharedPrecompiledContext() async throws {
         let context = try SwiftalMetalContext.shared()
         let a = try MetalBackgroundRenderer()
         let b = try MetalBackgroundRenderer(device: nil)
@@ -1119,7 +1137,7 @@ extension SwiftalMetalTests {
         #expect(a.context.shaders.library === c.context.shaders.library)
         #expect(a.context.shaders.crt === b.context.shaders.crt)
         #expect(a.context.shaders.shapes === c.context.shaders.shapes)
-        let snapshot = context.resourceSnapshot()
+        let snapshot = await context.resourceSnapshot()
         #expect(snapshot.usedPrecompiledLibrary && snapshot.pipelineCount == 5)
         #expect(snapshot.activeRendererCount >= 3)
     }
@@ -1161,13 +1179,67 @@ extension SwiftalMetalTests {
             _ = try await renderer.measureSubmittedFrame()
             #expect(await renderer.metrics.shapedLineMisses == 1)
         }
-        #expect(context.resourceSnapshot().atlasPageCount == 2)
-        #expect(first.resourceSnapshot().atlasPageCount == 1)
-        #expect(first.resourceSnapshot().atlasBytes == 256 * 256)
+        #expect(await context.resourceSnapshot().atlasPageCount == 2)
+        #expect(await first.resourceSnapshot().atlasPageCount == 1)
+        #expect(await first.resourceSnapshot().atlasBytes == 256 * 256)
         await second.releaseResources(.allRecreatable)
-        #expect(second.resourceSnapshot().atlasPageCount == 0)
-        #expect(context.resourceSnapshot().atlasPageCount == 1)
-        #expect(first.resourceSnapshot().atlasPageCount == 1)
+        #expect(await second.resourceSnapshot().atlasPageCount == 0)
+        #expect(await context.resourceSnapshot().atlasPageCount == 1)
+        #expect(await first.resourceSnapshot().atlasPageCount == 1)
+    }
+
+    @Test func aLateOrSkippedFrameDoesNotMoveThePresentedClock() async throws {
+        let renderer = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())))
+        // Seven frames, the last one skipped (time 0) and the one before it late.
+        for time in [1.0, 2, 3, 5, 4, 0] { await renderer.core.presented(at: time, clock: 10 * time) }
+        #expect(await renderer.lastPresentedClock == 50)
+        #expect(await renderer.frameTimingSnapshot().presentationIntervalUS == 2e6)
+    }
+
+    @Test func quietPostsRunInOrderBeforeALaterJob() async throws {
+        let core = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))).core
+        let (values, sink) = AsyncStream<Int>.makeStream()
+        let quietPost = await core.quietPost
+        for value in 1...3 { quietPost { sink.yield(value) } }
+        try await Task.sleep(for: .milliseconds(5))
+        core.thread.post { sink.finish() }
+        var seen = [Int]()
+        for await value in values { seen.append(value) }
+        #expect(seen == [1, 2, 3])
+    }
+
+    /// The statistics cost a frame nothing: nothing is sent, the getters ask each open view.
+    @Test func theContextSumsItsOpenViews() async throws {
+        let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
+        #expect(await context.frameTimingSnapshot() == FrameTimingSnapshot())
+        #expect(await context.resourceSnapshot().activeRendererCount == 0)
+        let first = try MetalBackgroundRenderer(context: context)
+        first.submit(scene: motionScene)
+        _ = try await first.measureSubmittedFrame()
+        // Something can still hold the core of a closed view.
+        let closed: RenderCore
+        do {
+            let second = try MetalBackgroundRenderer(context: context)
+            second.submit(scene: motionScene)
+            _ = try await second.measureSubmittedFrame()
+            let one = await second.resourceSnapshot(), both = await context.resourceSnapshot()
+            #expect(one.activeRendererCount == 1 && both.activeRendererCount == 2)
+            #expect(one.glyphBufferBytes > 0 && both.glyphBufferBytes == 2 * one.glyphBufferBytes)
+            #expect(both.pipelineCount == one.pipelineCount)
+            // The newest frame of all views.
+            #expect(await context.frameTimingSnapshot() == second.frameTimingSnapshot())
+            _ = try await first.measureSubmittedFrame()
+            #expect(await context.frameTimingSnapshot() == first.frameTimingSnapshot())
+            _ = try await second.measureSubmittedFrame()
+            closed = second.core
+        }
+        for _ in 0..<200 {
+            if await context.resourceSnapshot().activeRendererCount == 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await context.resourceSnapshot() == first.resourceSnapshot())
+        #expect(await context.frameTimingSnapshot() == first.frameTimingSnapshot())
+        withExtendedLifetime(closed) {}
     }
 
     /// The number of frames between two repacks decides, so a view that draws something else for a second keeps its small page.
@@ -1179,7 +1251,7 @@ extension SwiftalMetalTests {
             scene.textRuns = [TextRun(text: letters, frame: Rect2D(width: 4000, height: 120), font: .init(size: 80))]
             renderer.submit(scene: scene)
             _ = try await renderer.measureSubmittedFrame()
-            return renderer.resourceSnapshot().atlasBytes
+            return await renderer.resourceSnapshot().atlasBytes
         }
         _ = try await draw("ABCDEFGHIJKLM")
         for _ in 0..<60 { #expect(try await draw("NOPQRSTUVWXYZ") == 512 * 512) }
@@ -1218,7 +1290,7 @@ extension SwiftalMetalTests {
             let scene = RenderScene(viewport: Size2D(width: 700, height: 300), scale: 2, clearColor: .black,
                                     textRuns: runs, numericTextSlots: slots)
             let image = try await renderer.renderOffscreen(scene: scene, numericStreams: streams)
-            return (Pixels(image), renderer.resourceSnapshot().atlasBytes)
+            return (Pixels(image), await renderer.resourceSnapshot().atlasBytes)
         }
         let rows = ["ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz"]
         let runs = rows.enumerated().map { row, text in
@@ -1337,33 +1409,33 @@ extension SwiftalMetalTests {
 
     @Test func slotsShareTheAtlasOfTheirView() throws {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
-        let atlas = GlyphAtlas(), owner = ObjectIdentifier(atlas)
+        let atlas = GlyphAtlas()
         let slots = (0..<3).map { _ in FrameBuffers() }
         var scene = motionScene
         for slot in slots {
-            _ = try slot.prepare(scene, serial: 1, context: context, owner: owner, atlas: atlas)
+            _ = try slot.prepare(scene, serial: 1, device: context.device, atlas: atlas)
         }
         #expect(slots.allSatisfy { $0.page != nil && $0.page === slots[0].page })
         #expect(atlas.shapeMissCount == 1)
-        #expect(context.resourceSnapshot().atlasPageCount == 1)
-        #expect(context.resourceSnapshot().atlasBytes == 256 * 256)
+        #expect(atlas.livePages.count == 1)
+        #expect(atlas.livePages[0].bytes == 256 * 256)
 
         // A command that still reads the old page keeps it in the count.
         var lease = slots[0].page?.lease
         weak let old = slots[0].page
         scene.textRuns[0].font = .init(size: 480)
-        _ = try slots[0].prepare(scene, serial: 2, context: context, owner: owner, atlas: atlas)
+        _ = try slots[0].prepare(scene, serial: 2, device: context.device, atlas: atlas)
         #expect(old == nil && slots[1].page == nil && slots[0].page != nil)
-        #expect(context.resourceSnapshot().atlasPageCount == 2)
+        #expect(atlas.livePages.count == 2)
         #expect(lease?.bytes == 256 * 256)
         lease = nil
-        #expect(context.resourceSnapshot().atlasPageCount == 1)
+        #expect(atlas.livePages.count == 1)
         scene.scale = 1
-        _ = try slots[0].prepare(scene, serial: 3, context: context, owner: owner, atlas: atlas)
-        #expect(context.resourceSnapshot().atlasPageCount == 1)
+        _ = try slots[0].prepare(scene, serial: 3, device: context.device, atlas: atlas)
+        #expect(atlas.livePages.count == 1)
         scene.textRuns = []
-        _ = try slots[0].prepare(scene, serial: 4, context: context, owner: owner, atlas: atlas)
-        #expect(context.resourceSnapshot().atlasPageCount == 0)
+        _ = try slots[0].prepare(scene, serial: 4, device: context.device, atlas: atlas)
+        #expect(atlas.livePages.count == 0)
     }
 
     /// Two sets of texts that do not fit on one 512 page take turns.
@@ -1395,7 +1467,7 @@ extension SwiftalMetalTests {
 
     @Test func digitsFollowThePageOfAnotherSlot() throws {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
-        let atlas = GlyphAtlas(), owner = ObjectIdentifier(atlas)
+        let atlas = GlyphAtlas()
         let slots = (0..<2).map { _ in FrameBuffers() }
         let stream = GPUNumericStream(initial: "42%", maxSlots: 4)
         let box = Rect2D(width: 200, height: 40)
@@ -1406,14 +1478,14 @@ extension SwiftalMetalTests {
             try slot.numeric.update(slot.numericSlots, tables: slot.numericTables, streams: [stream.id: stream], device: context.device)
             return slot.numeric.uploadBytes
         }
-        _ = try slots[0].prepare(scene, serial: 1, context: context, owner: owner, atlas: atlas)
+        _ = try slots[0].prepare(scene, serial: 1, device: context.device, atlas: atlas)
         #expect(try update(slots[0]) > 0)
         #expect(try update(slots[0]) == 0)
         scene.textRuns[0].font = .init(size: 480)
-        _ = try slots[1].prepare(scene, serial: 2, context: context, owner: owner, atlas: atlas)
+        _ = try slots[1].prepare(scene, serial: 2, device: context.device, atlas: atlas)
         #expect(try update(slots[1]) > 0)
         // The slots of the scene did not change, but the digits moved.
-        _ = try slots[0].prepare(scene, serial: 2, context: context, owner: owner, atlas: atlas, sharing: slots[1])
+        _ = try slots[0].prepare(scene, serial: 2, device: context.device, atlas: atlas, sharing: slots[1])
         #expect(slots[0].page === slots[1].page && slots[0].numericTables[0] === slots[1].numericTables[0])
         #expect(try update(slots[0]) > 0)
     }
@@ -1436,28 +1508,29 @@ extension SwiftalMetalTests {
         do {
             defer { gate.commit() }
             for layer in layers {
-                let bytes = renderer.resourceSnapshot().glyphBufferBytes
+                let bytes = await renderer.resourceSnapshot().glyphBufferBytes
                 for _ in 0..<200 {
                     if await renderer.render(to: layer) { break }
                     try await Task.sleep(for: .milliseconds(1))
                 }
-                for _ in 0..<200 where renderer.resourceSnapshot().glyphBufferBytes == bytes {
+                for _ in 0..<200 {
+                    if await renderer.resourceSnapshot().glyphBufferBytes > bytes { break }
                     try await Task.sleep(for: .milliseconds(1))
                 }
-                try #require(renderer.resourceSnapshot().glyphBufferBytes > bytes)
+                try #require(await renderer.resourceSnapshot().glyphBufferBytes > bytes)
             }
             #expect(await renderer.metrics.frameCounter == 0)
-            #expect(context.resourceSnapshot().atlasPageCount == 1)
-            #expect(context.resourceSnapshot().atlasBytes == 256 * 256)
+            #expect(await context.resourceSnapshot().atlasPageCount == 1)
+            #expect(await context.resourceSnapshot().atlasBytes == 256 * 256)
             var runs = scene.textRuns
             runs[0].font = .init(size: 480)
             try await renderer.core.repack(runs, scale: scene.scale)
-            #expect(context.resourceSnapshot().atlasPageCount == 2)
+            #expect(await context.resourceSnapshot().atlasPageCount == 2)
         }
         await renderer.releaseResources(.allRecreatable)
         #expect(await renderer.metrics.frameCounter == 3)
-        #expect(context.resourceSnapshot().atlasPageCount == 0)
-        #expect(context.resourceSnapshot().glyphBufferBytes == 0)
+        #expect(await context.resourceSnapshot().atlasPageCount == 0)
+        #expect(await context.resourceSnapshot().glyphBufferBytes == 0)
     }
 
     @Test func releaseAndReopen() async throws {
@@ -1465,16 +1538,16 @@ extension SwiftalMetalTests {
         let renderer = try MetalBackgroundRenderer(context: context)
         let scene = motionScene
         let before = Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT()))
-        let live = renderer.resourceSnapshot()
+        let live = await renderer.resourceSnapshot()
         #expect(live.intermediateTextureBytes > 0 && live.geometryBufferBytes > 0 && live.glyphBufferBytes > 0)
         await renderer.releaseResources(.allRecreatable)
-        let empty = context.resourceSnapshot()
+        let empty = await context.resourceSnapshot()
         #expect(empty.intermediateTextureBytes == 0 && empty.geometryBufferBytes == 0)
         #expect(empty.glyphBufferBytes == 0 && empty.atlasBytes == 0)
         let after = Pixels(try await renderer.renderOffscreen(scene: scene, screenEffect: .cyberpunkCRT()))
         #expect(CFEqual(before.data, after.data))
         _ = try await renderer.renderOffscreen(scene: scene)
-        #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
+        #expect(await renderer.resourceSnapshot().intermediateTextureBytes == 0)
     }
 
     /// Times in refreshes, taken from measured runs: when the link calls, and when the frame ends.
@@ -1549,24 +1622,24 @@ extension SwiftalMetalTests {
         task.cancel()
         #expect(try await task.value.width == 200)
         await renderer.releaseResources()
-        #expect(renderer.resourceSnapshot().geometryBufferBytes == 0)
+        #expect(await renderer.resourceSnapshot().geometryBufferBytes == 0)
     }
 
     @Test func anEffectThatEndsAtOnceStillFreesItsTextures() async throws {
         let renderer = try MetalBackgroundRenderer()
         renderer.submit(scene: motionScene)
         _ = try await renderer.measureSubmittedFrame(screenEffect: .cyberpunkCRT())
-        #expect(renderer.resourceSnapshot().intermediateTextureBytes > 0)
+        #expect(await renderer.resourceSnapshot().intermediateTextureBytes > 0)
         renderer.setScreenEffect(.cyberpunkCRT())
         renderer.setScreenEffect(.off)
         _ = await renderer.frameSerials()
-        #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
+        #expect(await renderer.resourceSnapshot().intermediateTextureBytes == 0)
         // The effect is off already, but an offscreen frame used one.
         _ = try await renderer.renderOffscreen(scene: motionScene, screenEffect: .cyberpunkCRT())
-        #expect(renderer.resourceSnapshot().intermediateTextureBytes > 0)
+        #expect(await renderer.resourceSnapshot().intermediateTextureBytes > 0)
         renderer.setScreenEffect(.off)
         _ = await renderer.frameSerials()
-        #expect(renderer.resourceSnapshot().intermediateTextureBytes == 0)
+        #expect(await renderer.resourceSnapshot().intermediateTextureBytes == 0)
     }
 
     /// The main thread never suspends while the window is open: a late `CFRunLoopStop` of AppKit would end the main run
@@ -1583,12 +1656,7 @@ extension SwiftalMetalTests {
         window.orderFrontRegardless()
         view.submit(scene: motionScene)
         CATransaction.flush()
-        for _ in 0..<200 where renderer.resourceSnapshot().geometryBufferBytes == 0 {
-            // The SwiftPM test runner has no NSApplication event loop to process occlusion changes.
-            _ = NSApp.nextEvent(matching: [], until: .distantPast, inMode: .default, dequeue: false)
-            runMainLoop(for: 0.01)
-        }
-        let drawn = renderer.resourceSnapshot().geometryBufferBytes > 0
+        let drawn = runMainLoop(until: core) { $0.geometryBufferBytes > 0 }
         // The observers run on the render thread, which must work while the main thread sleeps.
         let stall = Task.detached(executorPreference: executor) {
             try await Task.sleep(for: .milliseconds(50))
@@ -1620,6 +1688,7 @@ extension SwiftalMetalTests {
         print("[SwiftalMetalTests] 150ms MainActor stall: \(after - before) completed, \(timing.mainActorCallbacks) main callbacks, presentation interval \(timing.presentationIntervalUS) us")
         #expect(after - before >= 3)
         #expect(timing.presentationIntervalUS > 0)
+        #expect(timing.schedulingDelayUS > 0)
         #expect(timing.mainActorCallbacks == 0)
         #expect(timing.sceneRebuilds == 1)
         let (paused, later) = try await pause.value
@@ -1660,11 +1729,7 @@ extension SwiftalMetalTests {
             .init(frame: box, kind: .sparklineSlot, fill: .white, param0: 2, streamID: stream.id)
         ]))
         CATransaction.flush()
-        for _ in 0..<200 where renderer.resourceSnapshot().streamBufferBytes == 0 {
-            _ = NSApp.nextEvent(matching: [], until: .distantPast, inMode: .default, dequeue: false)
-            runMainLoop(for: 0.01)
-        }
-        let drawn = renderer.resourceSnapshot().streamBufferBytes > 0
+        let drawn = runMainLoop(until: core) { $0.streamBufferBytes > 0 }
         /// Calls `write` on the shared pool and counts the frames from its start until all is quiet again.
         func frames(_ write: @escaping @Sendable () async throws -> Void) -> Task<UInt64, any Error> {
             Task.detached(executorPreference: executor) {
@@ -1711,18 +1776,16 @@ extension SwiftalMetalTests {
 
     @Test func scrollingSlotsShareImmutableGeometryUntilWrite() throws {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
-        let renderer = try MetalBackgroundRenderer(context: context)
-        let owner = renderer.core.owner
         let atlas = GlyphAtlas(), first = FrameBuffers(), next = FrameBuffers()
         var scene = motionScene
         scene.scrollViewport = Rect2D(origin: .zero, size: scene.viewport)
         scene.scrollContentHeight = scene.viewport.height * 3
-        _ = try first.prepare(scene, serial: 1, context: context, owner: owner, atlas: atlas)
-        let shared = try next.prepare(scene, serial: 1, context: context, owner: owner, atlas: atlas, sharing: first)
+        _ = try first.prepare(scene, serial: 1, device: context.device, atlas: atlas)
+        let shared = try next.prepare(scene, serial: 1, device: context.device, atlas: atlas, sharing: first)
         #expect(!shared.rebuilt)
         #expect(first.glyphs === next.glyphs && first.shapes === next.shapes)
         scene.textRuns[0].text = "Replaced"
-        _ = try first.prepare(scene, serial: 2, context: context, owner: owner, atlas: atlas)
+        _ = try first.prepare(scene, serial: 2, device: context.device, atlas: atlas)
         #expect(first.glyphs !== next.glyphs && first.shapes !== next.shapes)
         #expect(next.serial == 1)
     }

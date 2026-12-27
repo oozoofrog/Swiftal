@@ -21,9 +21,6 @@ struct LockLintTests {
             "Sources/SwiftalBench/VideoBench.swift": 8,
             "Sources/SwiftalMetal/PreviewFrameTap.swift": 2,
             "Sources/SwiftalMetal/PreviewSurfaceTap.swift": 2,
-            "Sources/SwiftalMetal/SwiftalMetalContext.swift": 1,
-            "Sources/SwiftalMetal/SwiftalShaders.swift": 1,
-            "Sources/SwiftalMetal/TextureRegistry.swift": 1,
             "Sources/SwiftalPreview/LiveVideoCodec.swift": 5,
             "Sources/SwiftalPreview/PreviewLiveSession.swift": 1,
             "Sources/SwiftalPreview/PreviewQUICLink.swift": 5,
@@ -71,7 +68,7 @@ struct LockLintTests {
             "Sources/SwiftalBench/main.swift": 1,
             "Sources/SwiftalDemo/main.swift": 3,
             // The one exception: each view draws on its own thread, because the shared pool can be full.
-            "Sources/SwiftalMetal/RenderThread.swift": 11
+            "Sources/SwiftalMetal/RenderThread.swift": 15
         ])
 
     /// `@unchecked Sendable` stays legal on a struct that holds an immutable system handle.
@@ -83,8 +80,6 @@ struct LockLintTests {
             "Sources/SwiftalCore/GPUDataStream.swift": 1,
             "Sources/SwiftalMetal/PreviewFrameTap.swift": 2,
             "Sources/SwiftalMetal/PreviewSurfaceTap.swift": 2,
-            "Sources/SwiftalMetal/SwiftalShaders.swift": 1,
-            "Sources/SwiftalMetal/TextureRegistry.swift": 1,
             "Sources/SwiftalPreview/LiveVideoCodec.swift": 4,
             "Sources/SwiftalPreview/PreviewQUICLink.swift": 3,
             "Sources/SwiftalPreview/PreviewXPC.swift": 1

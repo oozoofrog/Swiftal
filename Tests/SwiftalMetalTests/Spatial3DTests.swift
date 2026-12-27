@@ -162,7 +162,7 @@ private func restSpaces(_ scene: RenderScene, spatial: [String: Transform3D] = [
         let engine = SwiftalEngine(root: Deck(taps: .init([])), consumer: renderer,
                                          viewport: Size2D(width: 400, height: 300), scale: 1)
         _ = try await renderer.renderOffscreen(scene: engine.buildScene())
-        let snapshot = renderer.context.resourceSnapshot()
+        let snapshot = await renderer.context.resourceSnapshot()
         #expect(snapshot.usedPrecompiledLibrary)
         // 5 base + 7 lazily built depth-pass pipelines (the 2D image pipeline stays unloaded: no images here).
         #expect(snapshot.pipelineCount == 5 + SwiftalShaders.Spatial.pipelineCount)
@@ -219,11 +219,11 @@ private func restSpaces(_ scene: RenderScene, spatial: [String: Transform3D] = [
             let scene = await explicit.buildScene()
             for cycle in 0..<3 {
                 _ = try await renderer.renderOffscreen(scene: scene, screenEffect: cycle == 1 ? .cyberpunkCRT() : .off)
-                let live = renderer.resourceSnapshot()
+                let live = await renderer.resourceSnapshot()
                 #expect(live.depthTextureBytes >= 400 * 2 * 300 * 2 * 4, "cycle \(cycle)")
                 #expect(live.meshBufferBytes > 0 && live.geometryBufferBytes > 0)
                 await renderer.releaseResources(.allRecreatable)
-                let empty = context.resourceSnapshot()
+                let empty = await context.resourceSnapshot()
                 #expect(empty.depthTextureBytes == 0 && empty.meshBufferBytes == 0, "cycle \(cycle)")
                 #expect(empty.intermediateTextureBytes == 0 && empty.atlasBytes == 0 && empty.glyphBufferBytes == 0)
             }
@@ -231,24 +231,25 @@ private func restSpaces(_ scene: RenderScene, spatial: [String: Transform3D] = [
             renderer.submit(scene: scene)
             _ = try await renderer.measureSubmittedFrame(screenEffect: .cyberpunkCRT())
             renderer.setScreenEffect(.cyberpunkCRT())
-            #expect(renderer.resourceSnapshot().meshBufferBytes > 0)
+            #expect(await renderer.resourceSnapshot().meshBufferBytes > 0)
             renderer.setScreenEffect(.off)
             _ = await renderer.frameSerials() // drains the render queue
-            let dropped = renderer.resourceSnapshot()
+            let dropped = await renderer.resourceSnapshot()
             #expect(dropped.depthTextureBytes == 0 && dropped.meshBufferBytes == 0 && dropped.intermediateTextureBytes == 0)
 
             // `.automatic` depth on Apple GPUs is memoryless: never resident, counted as 0 bytes.
             let automatic = SwiftalEngine(root: Deck(taps: .init([])), consumer: renderer,
                                                 viewport: Size2D(width: 400, height: 300), scale: 2)
             _ = try await renderer.renderOffscreen(scene: automatic.buildScene())
-            #expect(renderer.resourceSnapshot().depthTextureBytes == (memoryless ? 0 : 400 * 2 * 300 * 2 * 4))
+            #expect(await renderer.resourceSnapshot().depthTextureBytes == (memoryless ? 0 : 400 * 2 * 300 * 2 * 4))
             await renderer.releaseResources(.allRecreatable)
             withExtendedLifetime((explicit, automatic)) {}
         }
-        for _ in 0..<200 where context.resourceSnapshot().activeRendererCount > 0 {
+        for _ in 0..<200 {
+            if await context.resourceSnapshot().activeRendererCount == 0 { break }
             try await Task.sleep(for: .milliseconds(5))
         }
-        let final = context.resourceSnapshot()
+        let final = await context.resourceSnapshot()
         #expect(final.activeRendererCount == 0)
         #expect(final.depthTextureBytes == 0 && final.meshBufferBytes == 0 && final.atlasBytes == 0)
         #expect(final.intermediateTextureBytes == 0)
@@ -532,17 +533,18 @@ private func restSpaces(_ scene: RenderScene, spatial: [String: Transform3D] = [
             #expect(floorCenter.z > 120 && floorCenter.x < 60, "well floor \(floorCenter)")
             let dieTop = right.rgb(Int(WellAndDie.die.midX * 2), Int(WellAndDie.die.midY * 2))
             #expect(dieTop.x > 120 && dieTop.y < 60, "die top \(dieTop)")
-            let live = bench.resourceSnapshot()
+            let live = await bench.resourceSnapshot()
             #expect(live.depthTextureBytes > 0 && live.meshBufferBytes > 0)
             await bench.releaseResources(.allRecreatable)
-            let empty = context.resourceSnapshot()
+            let empty = await context.resourceSnapshot()
             #expect(empty.depthTextureBytes == 0 && empty.meshBufferBytes == 0 && empty.geometryBufferBytes == 0)
             #expect(empty.intermediateTextureBytes == 0 && empty.atlasBytes == 0 && empty.glyphBufferBytes == 0)
         }
-        for _ in 0..<200 where context.resourceSnapshot().activeRendererCount > 0 {
+        for _ in 0..<200 {
+            if await context.resourceSnapshot().activeRendererCount == 0 { break }
             try await Task.sleep(for: .milliseconds(5))
         }
-        #expect(context.resourceSnapshot().activeRendererCount == 0)
+        #expect(await context.resourceSnapshot().activeRendererCount == 0)
         #expect(MemoryLayout<SpatialLayerGPU>.stride == 80 && MemoryLayout<MeshUniforms>.stride == 192)
     }
 }

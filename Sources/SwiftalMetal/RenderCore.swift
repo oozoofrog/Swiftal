@@ -621,8 +621,8 @@ actor RenderCore {
              presentation: RenderPresentation, frame: ParticleAttraction.Frame?, active: Bool) {
             guard active, !effect.reduceMotion, let flow = scene.particleAttraction, let frame,
                   flow.strength.isFinite, flow.strength > 0, flow.protectedRadius.isFinite,
-                  Int(flow.scrollGroup) < spaces.count, flow.clipRect.contains(flow.center) else { return }
-            let space = spaces[Int(flow.scrollGroup)]
+                  flow.clipRect.contains(flow.center) else { return }
+            let space = spaces.space(flow.scrollGroup)
             let center = space.toView(flow.center)
             let size = scene.viewport
             let bounds = Rect2D(x: 0, y: 0, width: size.width, height: size.height)
@@ -657,8 +657,8 @@ actor RenderCore {
             }
             let repeats = flow.playback == .repeating
             if repeats { pointer = presentation.glassPointer }
-            if repeats, let node = presentation.focus, Int(node.scrollGroup) < spaces.count {
-                let rect = spaces[Int(node.scrollGroup)].visible(node.frame)
+            if repeats, let node = presentation.focus {
+                let rect = spaces.space(node.scrollGroup).visible(node.frame)
                 if rect.width > 0 && rect.height > 0 {
                     focus = SIMD4(rect.x - 7, rect.y - 7, rect.maxX + 7, rect.maxY + 7)
                 }
@@ -804,7 +804,8 @@ actor RenderCore {
         let peer = needsSlot && movable ? frames.first { $0.serial == serial } : nil
         takesTexts = false
         atlas.frame = sequence
-        let (rebuilt, page) = try frame.prepare(scene, serial: serial, device: device, atlas: atlas, sharing: peer)
+        let spaces = scene.hasCoordinateSpaces ? presentation.spaces(for: scene, at: animationClock) : Self.identityTransforms
+        let (rebuilt, page) = try frame.prepare(scene, serial: serial, spaceCount: spaces.count, device: device, atlas: atlas, sharing: peer)
         var presentation = presentation
         if let transition = presentation.transition, transition.kind != .powerOff,
            animationClock >= transition.timeline.end {
@@ -814,7 +815,6 @@ actor RenderCore {
         // Impact is a pure envelope flash: no black clear, no emission pass, no post-process.
         let impact = presentation.transition?.kind == .impact
         let power = presentation.transition != nil && !glitch && !impact
-        let spaces = scene.hasCoordinateSpaces ? presentation.spaces(for: scene, at: animationClock) : Self.identityTransforms
         // A transition must not expose an already vacated screen.
         let canEmit = !power && !impact
         let particleFrame = scene.particleAttraction?.frame(at: animationClock)
@@ -825,8 +825,8 @@ actor RenderCore {
             let pose = presentation.spatial.transform(id: id, declared: Transform3D(), at: animationClock)
             particles.fold.w = min(1, max(0, (pose.scale.x - 1) / 0.30))
             particles.pointer = presentation.glassPointer
-            if let node = presentation.focus, Int(node.scrollGroup) < spaces.count,
-               spaces[Int(node.scrollGroup)].visible(node.frame).contains(.init(x: particles.field.x, y: particles.field.y)) {
+            if let node = presentation.focus,
+               spaces.space(node.scrollGroup).visible(node.frame).contains(.init(x: particles.field.x, y: particles.field.y)) {
                 particles.fold.w = 1
             }
         }
@@ -970,7 +970,7 @@ actor RenderCore {
                 encoding = false
                 var copies: GlassCopies?
                 if case .pyramid(let blur) = frame.bands[band].backdrop {
-                    copies = try frame.drawCopies(of: picture, for: blur, in: blur.space < spaces.count ? spaces[blur.space] : nil,
+                    copies = try frame.drawCopies(of: picture, for: blur, in: spaces[blur.space],
                                                   viewport: scene.viewport, viewScale: scene.scale, squash: uniforms.scale,
                                                   isMoving: power && !tube, command: command, shaders: shaders)
                 }
@@ -1226,7 +1226,8 @@ actor RenderCore {
             if !meshes.isEmpty { try drawOrderedMeshes(upTo: frame.lineOrder.count) }
             if let focus = presentation.focus {
                 drawOverlay(RenderPrimitive(frame: focus.frame, kind: .roundedRect, borderColor: .cyan,
-                    borderWidth: 2, cornerRadius: 4, clipRect: focus.clipRect, scrollGroup: focus.scrollGroup))
+                    borderWidth: 2, cornerRadius: 4, clipRect: focus.clipRect,
+                    scrollGroup: Int(focus.scrollGroup) < spaces.count ? focus.scrollGroup : 0))
             }
             if (power && !tube) || crtEnvelope.phosphor != nil {
                 encoder.setRenderPipelineState(spatial?.emission ?? shaders.emission)
@@ -1494,11 +1495,27 @@ struct FramePacer {
 /// Hands a layer to the render thread, which only takes drawables from it.
 struct RenderLayer: @unchecked Sendable { let layer: CAMetalLayer }
 
+private extension [SpaceTransform] {
+    /// The space of an item. An item in a space that the scene does not declare is on the view.
+    func space(_ group: UInt32) -> SpaceTransform { Int(group) < count ? self[Int(group)] : .identity }
+}
+
 extension RenderScene {
     /// False for flat scenes: every primitive maps 1:1 to the view (the v0.6 fast path).
     var hasCoordinateSpaces: Bool {
         !scrollRegions.isEmpty || !transformRegions.isEmpty || scrollViewport.height > 0 || scrollContentHeight > 0
             || has3D
+    }
+
+    /// Items in a space that the scene does not declare are on the view, as they are for `hitRegion(at:spaces:)`.
+    func movingToView(spacesFrom count: UInt32) -> RenderScene {
+        guard primitives.contains(where: { $0.scrollGroup >= count }) || textRuns.contains(where: { $0.scrollGroup >= count })
+            || numericTextSlots.contains(where: { $0.scrollGroup >= count }) else { return self }
+        var scene = self
+        for i in primitives.indices where primitives[i].scrollGroup >= count { scene.primitives[i].scrollGroup = 0 }
+        for i in textRuns.indices where textRuns[i].scrollGroup >= count { scene.textRuns[i].scrollGroup = 0 }
+        for i in numericTextSlots.indices where numericTextSlots[i].scrollGroup >= count { scene.numericTextSlots[i].scrollGroup = 0 }
+        return scene
     }
 
     var animatedPrimitiveCount: Int {

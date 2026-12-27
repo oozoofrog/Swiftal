@@ -273,8 +273,10 @@ final class FrameBuffers {
         return start..<runGlyphEnds[runs.upperBound - 1]
     }
 
+    /// `spaceCount` is the length of the table of spaces. The shaders read it without a check.
     @discardableResult
-    func prepare(_ scene: RenderScene, serial: UInt64?, device: MTLDevice, atlas: GlyphAtlas, sharing peer: FrameBuffers? = nil) throws -> (rebuilt: Bool, page: GlyphPage?) {
+    func prepare(_ scene: RenderScene, serial: UInt64?, spaceCount: Int, device: MTLDevice, atlas: GlyphAtlas,
+                 sharing peer: FrameBuffers? = nil) throws -> (rebuilt: Bool, page: GlyphPage?) {
         var current = page
         if let serial, serial == self.serial, (glyphCount == 0 && numericSlots.isEmpty) || current != nil {
             return (false, current)
@@ -322,6 +324,7 @@ final class FrameBuffers {
                 return (false, sharedPage)
             }
         }
+        let scene = scene.movingToView(spacesFrom: UInt32(spaceCount))
         burstPoints = nil
         if let flow = scene.particleAttraction, flow.playback == .burst,
            let source = flow.burstSource, source.emitterCount > 0, source.scale.isFinite, source.scale > 0 {

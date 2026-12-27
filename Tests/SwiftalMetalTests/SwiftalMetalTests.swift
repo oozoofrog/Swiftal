@@ -908,6 +908,87 @@ private struct Pixels {
         }
     }
 
+    /// The view shows an item in a space that the scene does not declare, as if it had no space.
+    @Test(arguments: [false, true]) func anUnknownSpaceIsTheView(_ hasGroup: Bool) async throws {
+        let stream = GPURingStream(capacity: 8), number = GPUNumericStream(initial: "42%", maxSlots: 4)
+        for value: Float in [0, 1, 0.3, 0.8] { stream.push(value) }
+        let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice())), key: TextureKey = "unknown.space"
+        let bitmap = try #require(CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        bitmap.setFillColor(CGColor(red: 1, green: 0.5, blue: 0, alpha: 1))
+        bitmap.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        #expect(try context.textures.register(try #require(bitmap.makeImage()), for: key))
+        let places = (0..<7).map { Rect2D(x: 8 + 56 * Float($0), y: 8, width: 48, height: 40) }
+        func inner(_ index: Int) -> Rect2D { Rect2D(x: places[index].x + 8, y: 16, width: 32, height: 24) }
+        func render(_ group: UInt32, only: Int? = nil, others: UInt32 = 0) async throws -> Pixels {
+            func space(_ index: Int) -> UInt32 { only == nil || only == index ? group : others }
+            var morph = RenderPrimitive(frame: places[3], kind: .circle, scrollGroup: space(3))
+            morph.styleFlags |= RenderPrimitive.morphBit
+            var glass = RenderPrimitive(frame: inner(2), kind: .glassPanel, param0: 1, scrollGroup: space(2))
+            glass.glassProfile = .macOSRegular
+            var scene = RenderScene(viewport: .init(width: 400, height: 56), scale: 2, clearColor: .black, primitives: [
+                .init(frame: places[0], kind: .roundedRect, fill: .cyan, cornerRadius: 9, scrollGroup: space(0)),
+                .init(frame: places[1], kind: .image, fill: .white, streamID: key.id, scrollGroup: space(1)),
+                .init(frame: places[2], kind: .roundedRect, fill: .cyan), glass, morph,
+                .init(frame: places[4], kind: .sparklineSlot, fill: .white, param0: 2, streamID: stream.id, scrollGroup: space(4))
+            ], textRuns: [.init(text: "Word", frame: places[5], scrollGroup: space(5))])
+            scene.numericTextSlots = [NumericTextSlot(streamID: number.id, frame: places[6], scrollGroup: space(6), maxSlots: 4)]
+            let cloud = ParticleCloud(points: [[0, 0], [0.5, 0.5]])
+            var effect = ParticleMorph(from: cloud, to: cloud, startTime: 0)
+            effect.radius = 6
+            scene.particleMorphs = [effect]
+            scene.accessibilityNodes = [AccessibilityNode(id: 1, frame: Rect2D(x: 3, y: 3, width: 394, height: 50), scrollGroup: space(7), focusID: "box")]
+            if hasGroup {
+                scene.transformRegions = [TransformRegionInfo(id: "group", groupId: 1, frame: Rect2D(width: 400, height: 56),
+                                                              declared: GroupTransform(scale: 0.5))]
+            }
+            return Pixels(try await MetalBackgroundRenderer(context: context).renderOffscreen(scene: scene, streams: [stream], numericStreams: [number],
+                                                                                              focusedID: "box"))
+        }
+        let view = try await render(0)
+        for place in places { #expect(view.lit(2 * Int(place.x)..<2 * Int(place.maxX), 16..<96) > 20, "\(place)") }
+        for group: UInt32 in hasGroup ? [2, 3, 900, 0xFFFF, .max] : [1, 3, 900, 0xFFFF, .max] {
+            #expect(try await render(group).differences(from: view, 0..<800, 0..<112) == 0, "space \(group)")
+        }
+        // Item 7 is the box around the focus.
+        #expect(view.lit(20..<780, 4..<12) > 700)
+        for index in 0...places.count {
+            #expect(try await render(3, only: index).differences(from: view, 0..<800, 0..<112) == 0, "item \(index)")
+        }
+        guard hasGroup else { return }
+        #expect(try await render(1).differences(from: view, 0..<800, 0..<112) > 1000)
+        // The items of a known space stay there.
+        for index in [0, 5, 6] {
+            let mixed = try await render(0, only: index, others: 1)
+            #expect(try await render(3, only: index, others: 1).differences(from: mixed, 0..<800, 0..<112) == 0, "item \(index)")
+        }
+    }
+
+    /// The same is true for a particle field and for the focused item that it leaves in place.
+    @Test func aParticleFieldInAnUnknownSpaceIsOnTheView() async throws {
+        let renderer = try MetalBackgroundRenderer()
+        func render(field: UInt32?, focus: UInt32? = nil) async throws -> Pixels {
+            var scene = RenderScene(viewport: .init(width: 200, height: 120), scale: 2, clearColor: .black, primitives: [
+                RenderPrimitive(frame: .init(x: 4, y: 0, width: 40, height: 120), kind: .roundedRect, fill: ColorRGBA(hex: 0xff0000))
+            ])
+            if let field {
+                scene.particleAttraction = ParticleAttraction(center: .init(x: 100, y: 60), protectedRadius: 10, strength: 1, pulseStart: 255.5)
+                scene.particleAttraction?.scrollGroup = field
+            }
+            if let focus {
+                scene.accessibilityNodes = [AccessibilityNode(id: 1, frame: Rect2D(x: 8, y: 44, width: 28, height: 32), scrollGroup: focus, focusID: "box")]
+            }
+            return Pixels(try await renderer.renderOffscreen(scene: scene, focusedID: focus == nil ? nil : "box", animationClock: 267.5))
+        }
+        let still = try await render(field: nil), view = try await render(field: 0), kept = try await render(field: 0, focus: 0)
+        #expect(view.differences(from: still, 0..<400, 0..<240) > 1000)
+        #expect(kept.differences(from: view, 24..<64, 96..<144) > 500)
+        for group: UInt32 in [1, 900, .max] {
+            #expect(try await render(field: group).differences(from: view, 0..<400, 0..<240) == 0)
+            #expect(try await render(field: 0, focus: group).differences(from: kept, 0..<400, 0..<240) == 0)
+        }
+    }
+
     @Test func glassPointerFollowsPressAtRetinaScale() async throws {
         let renderer = try MetalBackgroundRenderer()
         let panel = RenderPrimitive(frame: .init(x: 20, y: 10, width: 220, height: 100),
@@ -1844,7 +1925,7 @@ extension SwiftalMetalTests {
         let slots = (0..<3).map { _ in FrameBuffers() }
         var scene = motionScene
         for slot in slots {
-            _ = try slot.prepare(scene, serial: 1, device: context.device, atlas: atlas)
+            _ = try slot.prepare(scene, serial: 1, spaceCount: 1, device: context.device, atlas: atlas)
         }
         #expect(slots.allSatisfy { $0.page != nil && $0.page === slots[0].page })
         #expect(atlas.shapeMissCount == 1)
@@ -1855,17 +1936,17 @@ extension SwiftalMetalTests {
         var lease = slots[0].page?.lease
         weak let old = slots[0].page
         scene.textRuns[0].font = .init(size: 480)
-        _ = try slots[0].prepare(scene, serial: 2, device: context.device, atlas: atlas)
+        _ = try slots[0].prepare(scene, serial: 2, spaceCount: 1, device: context.device, atlas: atlas)
         #expect(old == nil && slots[1].page == nil && slots[0].page != nil)
         #expect(atlas.livePages.count == 2)
         #expect(lease?.bytes == 256 * 256)
         lease = nil
         #expect(atlas.livePages.count == 1)
         scene.scale = 1
-        _ = try slots[0].prepare(scene, serial: 3, device: context.device, atlas: atlas)
+        _ = try slots[0].prepare(scene, serial: 3, spaceCount: 1, device: context.device, atlas: atlas)
         #expect(atlas.livePages.count == 1)
         scene.textRuns = []
-        _ = try slots[0].prepare(scene, serial: 4, device: context.device, atlas: atlas)
+        _ = try slots[0].prepare(scene, serial: 4, spaceCount: 1, device: context.device, atlas: atlas)
         #expect(atlas.livePages.count == 0)
     }
 
@@ -1909,14 +1990,14 @@ extension SwiftalMetalTests {
             try slot.numeric.update(slot.numericSlots, tables: slot.numericTables, streams: [stream.id: stream], device: context.device)
             return slot.numeric.uploadBytes
         }
-        _ = try slots[0].prepare(scene, serial: 1, device: context.device, atlas: atlas)
+        _ = try slots[0].prepare(scene, serial: 1, spaceCount: 1, device: context.device, atlas: atlas)
         #expect(try update(slots[0]) > 0)
         #expect(try update(slots[0]) == 0)
         scene.textRuns[0].font = .init(size: 480)
-        _ = try slots[1].prepare(scene, serial: 2, device: context.device, atlas: atlas)
+        _ = try slots[1].prepare(scene, serial: 2, spaceCount: 1, device: context.device, atlas: atlas)
         #expect(try update(slots[1]) > 0)
         // The slots of the scene did not change, but the digits moved.
-        _ = try slots[0].prepare(scene, serial: 2, device: context.device, atlas: atlas, sharing: slots[1])
+        _ = try slots[0].prepare(scene, serial: 2, spaceCount: 1, device: context.device, atlas: atlas, sharing: slots[1])
         #expect(slots[0].page === slots[1].page && slots[0].numericTables[0] === slots[1].numericTables[0])
         #expect(try update(slots[0]) > 0)
     }
@@ -2461,12 +2542,12 @@ extension SwiftalMetalTests {
         var scene = motionScene
         scene.scrollViewport = Rect2D(origin: .zero, size: scene.viewport)
         scene.scrollContentHeight = scene.viewport.height * 3
-        _ = try first.prepare(scene, serial: 1, device: context.device, atlas: atlas)
-        let shared = try next.prepare(scene, serial: 1, device: context.device, atlas: atlas, sharing: first)
+        _ = try first.prepare(scene, serial: 1, spaceCount: 1, device: context.device, atlas: atlas)
+        let shared = try next.prepare(scene, serial: 1, spaceCount: 1, device: context.device, atlas: atlas, sharing: first)
         #expect(!shared.rebuilt)
         #expect(first.glyphs === next.glyphs && first.shapes === next.shapes)
         scene.textRuns[0].text = "Replaced"
-        _ = try first.prepare(scene, serial: 2, device: context.device, atlas: atlas)
+        _ = try first.prepare(scene, serial: 2, spaceCount: 1, device: context.device, atlas: atlas)
         #expect(first.glyphs !== next.glyphs && first.shapes !== next.shapes)
         #expect(next.serial == 1)
     }

@@ -745,6 +745,8 @@ private func restSpaces(_ scene: RenderScene, spatial: [String: Transform3D] = [
         #expect(pushedIDs.contains("surface3d.front") && !pushedIDs.contains("front.card"))
         let hidden = restSpaces(scene, spatial: ["front": Transform3D(opacity: 0)])
         #expect(!Set(scene.accessibleNodes(spaces: hidden).compactMap(\.identifier)).contains("front.card"))
+        // The low bits of an unknown space can look like a known one.
+        #expect(scene.spaceChain(front.scrollGroup).contains(UInt16(front.scrollGroup)) && scene.spaceChain(0x10000 + front.scrollGroup).isEmpty)
         #expect(engine.layoutPassCount == 1)
     }
 

@@ -642,8 +642,8 @@ extension RenderScene {
 
     /// Ancestor chain of `group` (innermost first), excluding 0.
     public func spaceChain(_ group: UInt32) -> [UInt16] {
+        guard var current = UInt16(exactly: group) else { return [] }
         var chain = [UInt16]()
-        var current = UInt16(truncatingIfNeeded: group)
         var guardCount = 0
         while current != 0 && guardCount < 1024 {
             chain.append(current)

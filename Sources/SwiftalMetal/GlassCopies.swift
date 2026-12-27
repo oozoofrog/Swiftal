@@ -252,11 +252,11 @@ extension FrameBuffers {
     /// A pass costs the CPU more than its pixels, so there are as few passes as possible. All are render passes: after a blit or
     /// a compute pass the driver keeps about 70 MB more while frames are drawn.
     /// `squash` is the scale of the picture around its center. While the screen turns on or off (`isMoving`) the shader changes it.
-    func drawCopies(of picture: MTLTexture, for blur: GlassBlur, in space: SpaceTransform?, viewport: Size2D, viewScale: Float,
+    func drawCopies(of picture: MTLTexture, for blur: GlassBlur, in space: SpaceTransform, viewport: Size2D, viewScale: Float,
                     squash: SIMD2<Float>, isMoving: Bool, command: MTLCommandBuffer, shaders: SwiftalShaders.Extras.Glass) throws -> GlassCopies? {
         let last = GlassLevels.last(for: picture), whole = SIMD2(picture.width, picture.height)
-        let pixels = isMoving && space?.projection != nil ? nil
-            : space?.pixelsPerPoint(in: blur.frame, viewScale: viewScale, target: SIMD2<Float>(whole) * squash)
+        let pixels = isMoving && space.projection != nil ? nil
+            : space.pixelsPerPoint(in: blur.frame, viewScale: viewScale, target: SIMD2<Float>(whole) * squash)
         // Without bounds draw each level.
         let needed = pixels.map { blur.levels(pixelsPerPoint: $0, last: last) } ?? 0...last
         guard needed.upperBound > 0 else { return nil }
@@ -270,7 +270,7 @@ extension FrameBuffers {
             encoder.endEncoding()
         }
 
-        if let space, let pixels, !isMoving, squash == SIMD2(1, 1), needed.lowerBound > (needed.upperBound > 2 ? 1 : 0),
+        if let pixels, !isMoving, squash == SIMD2(1, 1), needed.lowerBound > (needed.upperBound > 2 ? 1 : 0),
            let part = blur.part(of: whole, in: space, viewport: viewport, pixelsPerPoint: pixels, viewScale: viewScale) {
             // Glass on a patch takes two samples for one, because the hardware cannot mix two levels there. On a small panel
             // this costs the GPU less than more passes cost the CPU.

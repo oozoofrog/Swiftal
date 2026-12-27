@@ -50,6 +50,8 @@ actor RenderCore {
     /// A scene up to this serial waits for the main actor.
     private var heldSerial: UInt64 = 0
     private(set) var atlas = GlyphAtlas()
+    /// Until the first frame, a release or the end, this view can take the texts of others.
+    private var takesTexts = true
     private var frameTap: PreviewFrameTap?
     private var surfaceTap: PreviewSurfaceTap?
     /// Waits until a preview client can get the last frame that it missed.
@@ -131,6 +133,7 @@ actor RenderCore {
         previewRetry?.cancel()
         trim?.cancel()
         isClosed = true
+        takesTexts = false
         bell.ring()
         atlas = GlyphAtlas()
     }
@@ -463,8 +466,14 @@ actor RenderCore {
     /// Scene serial of every flight slot (nil = not prepared). Camera and layer updates never change them.
     func frameSerials(_ latest: RenderInput) -> [UInt64?] { receive(latest); return frames.map(\.serial) }
 
-    /// Nil after the view closed.
-    func resources() -> MetalResourceSnapshot? {
+    /// For a view that opens now. Nil without texts.
+    func sharedTexts() -> SharedTexts? { atlas.share() }
+    func adopt(_ texts: SharedTexts) { if takesTexts { atlas.adopt(texts) } }
+
+    func resources() -> MetalResourceSnapshot? { resourcesAndPages()?.resources }
+
+    /// Nil after the view closed. Views can share a page.
+    func resourcesAndPages() -> (resources: MetalResourceSnapshot, pages: [GlyphPage.Lease])? {
         guard !isClosed else { return nil }
         var resources = MetalResourceSnapshot()
         resources.activeRendererCount = 1
@@ -476,7 +485,7 @@ actor RenderCore {
         var counted = Set<ObjectIdentifier>()
         for frame in frames { frame.addResources(to: &resources, counted: &counted) }
         resources.intermediateTextureBytes += frameTap?.bytes ?? 0
-        return resources
+        return (resources, pages)
     }
 
     private func beginOffscreen() async {
@@ -496,6 +505,7 @@ actor RenderCore {
         await beginOffscreen()
         receive(latest)
         releases += 1
+        takesTexts = false
         defer { releases -= 1; reconcile(); endOffscreen() }
         while let flight = flights.compactMap({ $0 }).first {
             _ = try? await finish(flight)
@@ -792,6 +802,7 @@ actor RenderCore {
         let movable = scene.scrollOverflow > 0 || !scene.scrollRegions.isEmpty || !scene.transformRegions.isEmpty
             || scene.has3D
         let peer = needsSlot && movable ? frames.first { $0.serial == serial } : nil
+        takesTexts = false
         atlas.frame = sequence
         let (rebuilt, page) = try frame.prepare(scene, serial: serial, device: device, atlas: atlas, sharing: peer)
         var presentation = presentation

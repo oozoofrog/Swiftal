@@ -37,9 +37,11 @@ public final class SwiftalMetalContext: Sendable {
     }
     @MainActor private var views = [View]()
 
-    @MainActor func add(_ core: RenderCore) {
-        views.removeAll { $0.core == nil }
-        views.append(View(core: core))
+    /// Returns the other open views.
+    @MainActor func add(_ core: RenderCore) -> [RenderCore] {
+        let others = views.compactMap(\.core)
+        views = (others + [core]).map { View(core: $0) }
+        return others
     }
 
     /// Creates the pipelines of another device on the thread of the caller. Views of the default device share one context.
@@ -62,15 +64,17 @@ public final class SwiftalMetalContext: Sendable {
     /// Asks one open view after the other, and each finishes its frame first. So views that change meanwhile can give a sum
     /// that was not true at any one moment.
     @MainActor public func resourceSnapshot() async -> MetalResourceSnapshot {
-        var total = MetalResourceSnapshot()
+        var total = MetalResourceSnapshot(), pages = Set<ObjectIdentifier>()
         total.pipelineCount = SwiftalShaders.sharedPipelineCount
         total.usedPrecompiledLibrary = shaders.usedPrecompiledLibrary
         for view in views {
-            guard let local = await view.core?.resources() else { continue }
+            guard let (local, open) = await view.core?.resourcesAndPages() else { continue }
+            for page in open where pages.insert(page.texture).inserted {
+                total.atlasBytes += page.bytes
+                total.atlasPageCount += 1
+            }
             total.activeRendererCount += 1
             total.pipelineCount += local.pipelineCount - SwiftalShaders.sharedPipelineCount
-            total.atlasBytes += local.atlasBytes
-            total.atlasPageCount += local.atlasPageCount
             total.geometryBufferBytes += local.geometryBufferBytes
             total.glyphBufferBytes += local.glyphBufferBytes
             total.streamBufferBytes += local.streamBufferBytes

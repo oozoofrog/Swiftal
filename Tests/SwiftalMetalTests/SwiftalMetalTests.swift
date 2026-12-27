@@ -1186,6 +1186,14 @@ extension RenderCore {
     fileprivate func repack(_ runs: [TextRun], scale: Float) throws {
         _ = try atlas.prepare(runs, scale: scale, device: context.device)
     }
+
+    fileprivate func textCounts() -> (shaped: UInt64, drawn: UInt64) { (atlas.shapeMissCount, atlas.glyphRasterMissCount) }
+
+    fileprivate struct Texts: Equatable {
+        let page: ObjectIdentifier?
+        let lines: Int
+    }
+    fileprivate func texts() -> Texts { Texts(page: atlas.page?.lease.texture, lines: atlas.keptLines) }
 }
 
 extension SwiftalMetalTests {
@@ -1245,6 +1253,7 @@ extension SwiftalMetalTests {
     @Test func eachViewOwnsItsGlyphPages() async throws {
         let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
         let first = try MetalBackgroundRenderer(context: context), second = try MetalBackgroundRenderer(context: context)
+        await texts(of: first, reach: second)
         for renderer in [first, second] {
             renderer.submit(scene: motionScene)
             _ = try await renderer.measureSubmittedFrame()
@@ -1257,6 +1266,119 @@ extension SwiftalMetalTests {
         #expect(await second.resourceSnapshot().atlasPageCount == 0)
         #expect(await context.resourceSnapshot().atlasPageCount == 1)
         #expect(await first.resourceSnapshot().atlasPageCount == 1)
+    }
+
+    /// A new view gets the texts of the open ones. After this it has them: the thread of the open view starts the task,
+    /// answers and sends the answer, and each thread runs its jobs in order.
+    private func texts(of open: MetalBackgroundRenderer, reach new: MetalBackgroundRenderer) async {
+        for renderer in [open, open, open, new] { _ = await renderer.core.input }
+    }
+
+    @Test func aNewViewStartsWithTheTextsOfAnOpenOne() async throws {
+        func scene(_ texts: [String], scale: Float = 2) -> RenderScene {
+            let runs = texts.enumerated().map { i, text in
+                TextRun(text: text, frame: Rect2D(x: 4, y: Float(4 + 24 * i), width: 192, height: 20), font: FontSpec(size: 14), color: .white)
+            }
+            return RenderScene(viewport: Size2D(width: 200, height: 100), scale: scale, clearColor: .black, textRuns: runs)
+        }
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let old = scene(["anchor 0123", "beacon 4567"]), changed = scene(["anchor 0123", "QUARTZ 89 xyz"])
+        let alone = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: device))
+        let expected = (Pixels(try await alone.renderOffscreen(scene: old)), Pixels(try await alone.renderOffscreen(scene: changed)))
+
+        let context = try SwiftalMetalContext(device: device)
+        let first = try MetalBackgroundRenderer(context: context)
+        #expect(Pixels(try await first.renderOffscreen(scene: old)).differences(from: expected.0, 0..<400, 0..<200) == 0)
+        let second = try MetalBackgroundRenderer(context: context)
+        await texts(of: first, reach: second)
+        #expect(await second.core.texts() == first.core.texts())
+        #expect(await context.resourceSnapshot().atlasPageCount == 1)
+        #expect(Pixels(try await second.renderOffscreen(scene: old)).differences(from: expected.0, 0..<400, 0..<200) == 0)
+        var counts = await second.core.textCounts()
+        #expect(counts.shaped == 0 && counts.drawn == 0)
+        #expect(await context.resourceSnapshot().atlasPageCount == 1)
+
+        // New glyphs go to a copy, so the page of the first view stays as it was.
+        #expect(Pixels(try await second.renderOffscreen(scene: changed)).differences(from: expected.1, 0..<400, 0..<200) == 0)
+        counts = await second.core.textCounts()
+        #expect(counts.shaped == 1 && counts.drawn > 0)
+        #expect(await context.resourceSnapshot().atlasPageCount == 2)
+        #expect(await second.resourceSnapshot().atlasPageCount == 1)
+        #expect(Pixels(try await first.renderOffscreen(scene: old)).differences(from: expected.0, 0..<400, 0..<200) == 0)
+
+        // The lines also fit another scale, the glyphs do not.
+        let third = try MetalBackgroundRenderer(context: context)
+        await texts(of: first, reach: third)
+        await texts(of: second, reach: third)
+        #expect(await third.core.texts().page != nil)
+        #expect(Pixels(try await third.renderOffscreen(scene: scene(["anchor 0123", "beacon 4567"], scale: 1)))
+            .differences(from: Pixels(try await alone.renderOffscreen(scene: scene(["anchor 0123", "beacon 4567"], scale: 1))), 0..<200, 0..<100) == 0)
+        counts = await third.core.textCounts()
+        #expect(counts.shaped == 0 && counts.drawn > 0)
+
+        // An answer that comes after the first frame or after a release changes nothing.
+        let many = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: device))
+        _ = try await many.renderOffscreen(scene: scene((0..<9).map { "label \($0) abcdefghijklmnop" }))
+        let late = try #require(await many.core.sharedTexts())
+        for renderer in [first, second] {
+            let before = await renderer.core.texts()
+            await renderer.core.adopt(late)
+            #expect(await renderer.core.texts() == before)
+        }
+        let released = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: device))
+        await released.releaseResources(.allRecreatable)
+        await released.core.adopt(late)
+        #expect(await released.core.texts() == .init(page: nil, lines: 0))
+        // Without the release it takes them, and a scene without text drops them.
+        let shapes = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: device))
+        await shapes.core.adopt(late)
+        #expect(await shapes.core.texts() == many.core.texts())
+        #expect(await shapes.core.texts().lines == 9)
+        // A smaller answer does not replace a larger one.
+        await shapes.core.adopt(try #require(await first.core.sharedTexts()))
+        #expect(await shapes.core.texts() == many.core.texts())
+        _ = try await shapes.renderOffscreen(scene: scene([]))
+        #expect(await shapes.core.texts() == .init(page: nil, lines: 0))
+        #expect(await shapes.resourceSnapshot().atlasPageCount == 0)
+    }
+
+    /// The first color glyph starts a new page, which must not have the size of the page of another view.
+    @Test func aSmallViewDoesNotTakeTheSizeOfALargePage() async throws {
+        let device = try #require(MTLCreateSystemDefaultDevice()), context = try SwiftalMetalContext(device: device)
+        func scene(_ text: String, size: Float) -> RenderScene {
+            let box = Rect2D(width: 600, height: 300)
+            return RenderScene(viewport: box.size, scale: 2, textRuns: [TextRun(text: text, frame: box, font: FontSpec(size: size), color: .white)])
+        }
+        let large = try MetalBackgroundRenderer(context: context)
+        _ = try await large.renderOffscreen(scene: scene("abcdefghijklmnopqrstuvwxyz", size: 60))
+        #expect(await large.resourceSnapshot().atlasBytes > 256 * 256)
+        let small = try MetalBackgroundRenderer(context: context)
+        await texts(of: large, reach: small)
+        #expect(await small.core.texts().page != nil)
+        _ = try await small.renderOffscreen(scene: scene("🙂", size: 12))
+        #expect(await small.resourceSnapshot().atlasBytes == 256 * 256 * 4)
+        // A page with colors stays with its view, its lines do not.
+        let other = try MetalBackgroundRenderer(context: SwiftalMetalContext(device: device))
+        await other.core.adopt(try #require(await small.core.sharedTexts()))
+        #expect(await other.core.texts() == .init(page: nil, lines: small.core.texts().lines))
+    }
+
+    /// The first frame comes without the answer of a busy view, and the thread of a closed view ends without it.
+    @Test func aNewViewDoesNotWaitForABusyOne() async throws {
+        let context = try SwiftalMetalContext(device: #require(MTLCreateSystemDefaultDevice()))
+        let open = try MetalBackgroundRenderer(context: context), gate = GPURingStream(capacity: 1)
+        _ = try await open.renderOffscreen(scene: motionScene)
+        open.core.thread.post { for _ in 0..<10_000 where gate.generation == 0 { usleep(1000) } }
+        weak var thread: RunLoopExecutor?
+        do {
+            let new = try MetalBackgroundRenderer(context: context)
+            thread = new.core.thread
+            _ = try await new.renderOffscreen(scene: motionScene)
+            #expect(await new.core.textCounts().shaped == 1)
+        }
+        for _ in 0..<800 where thread != nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(thread == nil)
+        gate.push(1)
     }
 
     @Test func aLateOrSkippedFrameDoesNotMoveThePresentedClock() async throws {
@@ -1351,6 +1473,78 @@ extension SwiftalMetalTests {
         }
         _ = try atlas.prepare([TextRun(text: "W", frame: frame)], scale: 2, device: device)
         #expect(atlas.page?.texture.width == 256)
+        // A view that never drew a text keeps none of another view.
+        let new = GlyphAtlas()
+        new.adopt(try #require(atlas.share()))
+        #expect(throws: MetalRenderError.self) {
+            try new.prepare([TextRun(text: "W", frame: frame, font: .init(size: 9000))], scale: 2, device: device)
+        }
+        #expect(new.page == nil && new.keptLines == 0)
+        atlas.release()
+        #expect(atlas.page == nil && atlas.keptLines == 1)
+    }
+
+    /// A page with colors stays with its view, so the lines and the page can come from two views.
+    @Test(arguments: [false, true]) func theLargestTablesOfAllViewsStay(isReversed: Bool) throws {
+        let device = try #require(MTLCreateSystemDefaultDevice()), frame = Rect2D(width: 200, height: 20)
+        func atlas(_ texts: [String]) throws -> GlyphAtlas {
+            let atlas = GlyphAtlas()
+            _ = try atlas.prepare(texts.map { TextRun(text: $0, frame: frame) }, scale: 2, device: device)
+            return atlas
+        }
+        let colors = try atlas(["🙂"] + (0..<9).map { "a\($0)" }), plain = try atlas(["abc"]), new = GlyphAtlas()
+        let answers = try [colors, plain, atlas(["a"])].map { try #require($0.share()) }
+        for answer in isReversed ? answers.reversed() : answers { new.adopt(answer) }
+        #expect(new.page?.texture === plain.page?.texture && new.keptLines == 10)
+        // An answer that waits does not keep the old page in the count of its view.
+        _ = try plain.prepare([TextRun(text: "xyz", frame: frame)], scale: 2, device: device)
+        withExtendedLifetime(answers) { #expect(plain.livePages.count == 1) }
+    }
+
+    /// The first texts of a view do not fit on the page of another one. Then nothing of that page stays, also not its size.
+    @Test func aFullPageOfAnotherViewDoesNotMakeThisOneLarge() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        func atlas(_ text: Substring) throws -> GlyphAtlas {
+            let atlas = GlyphAtlas()
+            _ = try atlas.prepare([run(text)], scale: 1, device: device)
+            return atlas
+        }
+        func run(_ text: Substring) -> TextRun {
+            TextRun(text: String(text), frame: Rect2D(width: 40000, height: 300), font: .init(size: 200))
+        }
+        let letters = "ABCDEFGHKLMNOPQRSTUVWXYZabcdefghkmnopqrsuvwxyz0123456789"
+        var open = try atlas(letters.prefix(1)), count = 1
+        while count < letters.count, case let next = try atlas(letters.prefix(count + 1)), next.page?.texture.width ?? 0 <= 1024 { (open, count) = (next, count + 1) }
+        #expect(open.page?.texture.width == 1024)
+        let new = GlyphAtlas()
+        new.adopt(try #require(open.share()))
+        #expect(new.page?.texture === open.page?.texture)
+        _ = try new.prepare([run(letters.dropFirst(count).prefix(1))], scale: 1, device: device)
+        #expect(new.page?.texture.width == 256)
+    }
+
+    /// A space has no place on the page, so nothing has to stay beside it when the page grows.
+    @Test func aSpaceDoesNotMakeThePageLarger() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        for text in ["EF", " EF"] {
+            let atlas = GlyphAtlas()
+            _ = try atlas.prepare([TextRun(text: text, frame: Rect2D(width: 4000, height: 600), font: .init(size: 380))], scale: 1, device: device)
+            #expect(atlas.page?.texture.width == 512)
+        }
+    }
+
+    /// Both texts are equal strings with equal ranges, but only one shows a bold X.
+    @Test func boldRangesFollowTheFormOfTheText() throws {
+        let runs = ["**\u{E9}X**", "**e\u{301}**X"].map { source in
+            let markdown = Markdown(source)
+            var run = TextRun(text: markdown.text, frame: Rect2D(width: 200, height: 20))
+            run.spans = markdown.spans
+            return run
+        }
+        #expect(runs[0].text == runs[1].text && runs[0].spans == runs[1].spans)
+        let atlas = GlyphAtlas()
+        _ = try atlas.prepare(runs, scale: 2, device: #require(MTLCreateSystemDefaultDevice()))
+        #expect(atlas.shapeMissCount == 2)
     }
 
     /// Each reference draws one part alone, so its page never grows.
@@ -1837,9 +2031,15 @@ extension SwiftalMetalTests {
             try await Task.sleep(for: .milliseconds(50))
             let before = await core.currentMetrics().frameCounter
             try await Task.sleep(for: .milliseconds(150))
-            return (before, await core.currentMetrics().frameCounter, await core.currentTiming())
+            let after = await core.currentMetrics().frameCounter
+            // A busy window server shows the first frames late.
+            for _ in 0..<60 {
+                if await core.currentTiming().presentationIntervalUS > 0 { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            return (before, after, await core.currentTiming())
         }
-        usleep(300_000)
+        usleep(600_000)
         view.frameRatePolicy = .onDemand
         let pause = Task.detached(executorPreference: executor) {
             try await Task.sleep(for: .milliseconds(100))

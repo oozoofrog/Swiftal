@@ -42,7 +42,12 @@ final class GlyphPage {
     /// Lives as long as the page or a submitted command that reads its texture. Counts the memory of replaced pages.
     final class Lease: Sendable {
         let bytes: Int
-        init(bytes: Int) { self.bytes = bytes }
+        /// Views can share a texture.
+        let texture: ObjectIdentifier
+        init(_ texture: MTLTexture) {
+            bytes = texture.width * texture.height * (texture.pixelFormat == .rgba8Unorm ? 4 : 1)
+            self.texture = ObjectIdentifier(texture)
+        }
     }
 
     let texture: MTLTexture
@@ -52,41 +57,63 @@ final class GlyphPage {
     init(_ texture: MTLTexture, scale: Float) {
         self.texture = texture
         self.scale = scale
-        lease = Lease(bytes: texture.width * texture.height * (texture.pixelFormat == .rgba8Unorm ? 4 : 1))
+        lease = Lease(texture)
     }
+}
+
+/// The glyph page and the shaped lines of one view, for another view that opens with the same texts. Nothing changes them:
+/// the tables are values, fonts are immutable, and a published page gets no new glyphs.
+struct SharedTexts: @unchecked Sendable {
+    fileprivate let lines, olderLines: [GlyphAtlas.ShapedKey: [GlyphAtlas.ShapedLine]]
+    fileprivate let glyphs: GlyphAtlas.Glyphs?
 }
 
 /// The glyph page and the shaped lines of one view. Only the `RenderCore` of the view uses it.
 final class GlyphAtlas {
-    private struct Key: Hashable {
+    fileprivate struct Key: Hashable {
         let font: CTFont
         let glyph: CGGlyph
     }
-    private struct Entry {
+    fileprivate struct Entry {
         let offset, uv: SIMD4<Float>
     }
-    private struct ShapedKey: Hashable {
+    fileprivate struct ShapedKey: Hashable {
         let text: String
         let font: FontSpec
         let width: Float
         let limit: Int?
         let mode: TextTruncationMode
         let spans: [Markdown.Span]
+
+        /// Two forms of `é` are equal strings, but the ranges of the spans count UTF-16 units.
+        static func == (a: Self, b: Self) -> Bool {
+            a.text == b.text && a.font == b.font && a.width == b.width && a.limit == b.limit && a.mode == b.mode
+                && a.spans == b.spans && (a.spans.isEmpty || a.text.utf16.elementsEqual(b.text.utf16))
+        }
     }
-    private struct ShapedGlyph {
+    fileprivate struct ShapedGlyph {
         let font: CTFont
         let glyph: CGGlyph
         let intrinsicColor: Bool
         let x: CGFloat
         let y: CGFloat
     }
-    private struct ShapedLine {
+    /// The texture of a published page and the places on it. Not the page itself: its lease counts for its own view.
+    fileprivate struct Glyphs {
+        let texture: MTLTexture
+        let scale: Float
+        let entries: [Key: Entry]
+        let x, y, shelf, oldSide, oldHeight, drawnHeight: Int
+    }
+    fileprivate struct ShapedLine {
         let width: CGFloat
         let baseline: CGFloat
         let glyphs: [ShapedGlyph]
     }
     private enum Packing: Error { case full, needsColor }
     private var usesRGBA = false
+    /// The view prepared a batch. Before that, everything here comes from other views.
+    private var isUsed = false
 
     private static let minLines = 256
     private static let firstSide = 256
@@ -122,6 +149,8 @@ final class GlyphAtlas {
     private var oldSide = 0, oldHeight = 0
     /// The rows of the texture that have pixels. The glyphs in `waiting` can have places below them.
     private var drawnHeight = 0
+    /// `entries` also has the glyphs without pixels, which need no place.
+    private var hasGlyphs: Bool { drawnHeight > 0 || !waiting.isEmpty }
     private var scale: CGFloat = 0
     private var quads = [GlyphQuad]()
     private var runEnds = [Int]()
@@ -134,6 +163,29 @@ final class GlyphAtlas {
     private(set) var shapeMissCount: UInt64 = 0
     private(set) var glyphRasterMissCount: UInt64 = 0
     private(set) var glyphDrawCallCount: UInt64 = 0
+
+    /// A page above 1 MB stays with its view, because one new glyph copies it. A page with colors would make every page of
+    /// a view without emoji four times as large.
+    func share() -> SharedTexts? {
+        var glyphs: Glyphs?
+        if let page, waiting.isEmpty, !usesRGBA, page.lease.bytes <= 1 << 20 {
+            glyphs = Glyphs(texture: page.texture, scale: page.scale, entries: entries, x: x, y: y, shelf: shelf,
+                            oldSide: oldSide, oldHeight: oldHeight, drawnHeight: drawnHeight)
+        }
+        return glyphs == nil && keptLines == 0 ? nil : SharedTexts(lines: lines, olderLines: olderLines, glyphs: glyphs)
+    }
+
+    /// Call it before the first batch, once for each other view. The largest tables stay.
+    func adopt(_ texts: SharedTexts) {
+        if texts.lines.count + texts.olderLines.count > keptLines { (lines, olderLines) = (texts.lines, texts.olderLines) }
+        guard let glyphs = texts.glyphs, glyphs.entries.count > entries.count else { return }
+        let page = GlyphPage(glyphs.texture, scale: glyphs.scale)
+        (self.page, texture, side, scale) = (page, page.texture, page.texture.width, CGFloat(page.scale))
+        entries = glyphs.entries
+        (x, y, shelf) = (glyphs.x, glyphs.y, glyphs.shelf)
+        (oldSide, oldHeight, drawnHeight) = (glyphs.oldSide, glyphs.oldHeight, glyphs.drawnHeight)
+        leases = [WeakLease(lease: page.lease)]
+    }
 
     private func clear() {
         page = nil
@@ -152,8 +204,13 @@ final class GlyphAtlas {
         drawnHeight = 0
     }
 
-    /// Frees everything but the shaped lines and the fonts.
+    /// Frees everything but the fonts and the shaped lines of this view.
     func release() {
+        releaseGlyphs()
+        if !isUsed { (lines, olderLines) = ([:], [:]) }
+    }
+
+    private func releaseGlyphs() {
         clear()
         entries = [:]
         waiting = []
@@ -170,7 +227,7 @@ final class GlyphAtlas {
     private func grow() throws {
         guard side < 8192 else { throw MetalRenderError.allocation }
         side *= 2
-        guard !entries.isEmpty else { return }
+        guard hasGlyphs else { return }
         // The largest page starts empty, because its shelves then leave the least space unused.
         if side == 8192 { return clear() }
         (oldSide, oldHeight) = (side / 2, max(oldHeight, y + shelf))
@@ -220,11 +277,11 @@ final class GlyphAtlas {
         lastNumericKeys.removeAll(keepingCapacity: true)
         lastNumericTables.removeAll(keepingCapacity: true)
         if self.scale != CGFloat(scale) {
-            release()
+            releaseGlyphs()
             self.scale = CGFloat(scale)
         }
         maxLines = max(Self.minLines, runs.count)
-        var hasOldGlyphs = !entries.isEmpty
+        var hasOldGlyphs = hasGlyphs
         while true {
             quads.removeAll(keepingCapacity: true)
             runEnds.removeAll(keepingCapacity: true)
@@ -248,12 +305,15 @@ final class GlyphAtlas {
                 lastRuns = runs
                 lastNumericKeys = numericKeys
                 lastNumericTables = tables
+                isUsed = true
                 // Do not keep the lines of a much larger document.
                 if keptLines > 4 * maxLines { (lines, olderLines) = ([:], [:]) }
                 return (quads, runEnds, tables, true)
             } catch Packing.needsColor {
                 // Repack once on the first color glyph. Plain-text pages stay single-channel.
                 clear()
+                // The page of another view can be larger than this one needs.
+                if !isUsed { side = Self.firstSide }
                 usesRGBA = true
                 hasOldGlyphs = false
             } catch Packing.full {
@@ -267,7 +327,7 @@ final class GlyphAtlas {
                     }
                 } else {
                     clear()
-                    lastOverflow = frame
+                    if isUsed { lastOverflow = frame } else { side = Self.firstSide }
                     hasOldGlyphs = false
                 }
             } catch {
@@ -423,7 +483,11 @@ final class GlyphAtlas {
         glyphRasterMissCount &+= 1
         var glyph = key.glyph
         let box = CTFontGetBoundingRectsForGlyphs(key.font, .horizontal, &glyph, nil, 1)
-        if box.isEmpty { return Entry(offset: .zero, uv: .zero) }
+        if box.isEmpty {
+            let blank = Entry(offset: .zero, uv: .zero)
+            entries[key] = blank
+            return blank
+        }
         let left = floor(box.minX * scale) - 1
         let top = ceil(box.maxY * scale) + 1
         let bottom = floor(box.minY * scale) - 1

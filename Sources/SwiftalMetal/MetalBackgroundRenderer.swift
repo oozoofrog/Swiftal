@@ -117,12 +117,19 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, EarlySceneCons
         let (scenes, sceneSink) = AsyncStream<EarlyScene>.makeStream(bufferingPolicy: .bufferingNewest(2))
         earlyScenes = sceneSink
         input.textures = context.textures.table
-        context.add(core)
+        let others = context.add(core)
         context.textures.add(self)
         // Detached: a plain task would start on the main actor and wait for it.
         Task.detached(executorPreference: core.taskExecutor, priority: .high) { await core.follow(inputs) }
         Task.detached(executorPreference: core.taskExecutor, priority: .high) { await core.follow(scenes) }
         Task.detached(executorPreference: core.taskExecutor, priority: .high) { await core.followBell() }
+        // The texts of a new view are often on the screen already. The first frame does not wait for them. The threads of
+        // the open views do the asking, so a busy one does not keep the thread of this view after it closes.
+        for other in others {
+            Task.detached(executorPreference: other.taskExecutor, priority: .high) { [weak core] in
+                if let texts = await other.sharedTexts() { await core?.adopt(texts) }
+            }
+        }
     }
 
     deinit {

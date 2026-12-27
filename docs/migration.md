@@ -308,9 +308,10 @@ let context = try SwiftalMetalContext(device: device)
 
 ### Each view has its own glyph page
 
-Views of one `SwiftalMetalContext` no longer share glyph pages. `atlasBytes` and `atlasPageCount` of a context are the sums of its
-views. The snapshot of one renderer now counts only its own pages. `SwiftalMetalContext.purgeUnusedResources()` is gone, because
-each view frees its own page and text caches.
+Views of one `SwiftalMetalContext` no longer add glyphs to one common page. A new view can start with the page of an
+open one and keeps it until it draws another glyph. `atlasBytes` and `atlasPageCount` of a context count each page once,
+and the snapshot of one renderer counts only the pages that it uses. `SwiftalMetalContext.purgeUnusedResources()` is gone,
+because each view frees its own page and text caches.
 
 ```swift
 // Before

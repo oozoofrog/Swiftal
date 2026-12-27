@@ -878,6 +878,36 @@ private struct Pixels {
         #expect(independent.rgba(72, 38) == 0)
     }
 
+    /// A particle batch, an image and a sparkline are no shapes. Glass that is merged after them keeps its contours.
+    @Test func mergedGlassKeepsItsContoursAfterAMorph() async throws {
+        func render(before: Int, between: Int) async throws -> Pixels {
+            var left = RenderPrimitive(frame: .init(x: 8, y: 8, width: 60, height: 60),
+                                       kind: .glassPanel, fill: .white, cornerRadius: 30, param1: 1, param2: 5)
+            left.glassGroup = 1
+            var right = left
+            right.frame.x = left.frame.maxX + 8
+            // The second pair has its own contours.
+            var others = [left, right]
+            for i in others.indices {
+                others[i].frame.y = 84
+                others[i].glassGroup = 2
+            }
+            var morph = RenderPrimitive(frame: .init(x: 150, y: 150, width: 20, height: 20), kind: .circle)
+            morph.styleFlags |= RenderPrimitive.morphBit
+            let batches = [RenderPrimitive](repeating: morph, count: before), later = [RenderPrimitive](repeating: morph, count: between)
+            var scene = RenderScene(viewport: .init(width: 180, height: 180), scale: 1, clearColor: .clear,
+                                    primitives: batches + [left, right] + later + others)
+            scene.particleMorphs = [ParticleMorph(from: ParticleCloud(points: [[0, 0]]), to: ParticleCloud(points: [[0, 0]]), startTime: 0)]
+            return Pixels(try await MetalBackgroundRenderer().renderOffscreen(scene: scene))
+        }
+        let plain = try await render(before: 0, between: 0)
+        // The bridge between the two circles of each pair.
+        #expect(plain.rgba(72, 38) == 0xffffffff && plain.rgba(72, 114) == 0xffffffff)
+        for (before, between) in [(1, 0), (0, 1), (2, 3)] {
+            #expect(try await render(before: before, between: between).differences(from: plain, 0..<148, 0..<148) == 0)
+        }
+    }
+
     @Test func glassPointerFollowsPressAtRetinaScale() async throws {
         let renderer = try MetalBackgroundRenderer()
         let panel = RenderPrimitive(frame: .init(x: 20, y: 10, width: 220, height: 100),

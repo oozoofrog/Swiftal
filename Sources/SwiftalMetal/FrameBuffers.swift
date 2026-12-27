@@ -66,8 +66,10 @@ final class FrameBuffers {
     /// Coalesce only the material. Children keep their own layout, hit regions and paint order.
     private func mergeGlass(_ items: [RenderPrimitive]) -> [RenderPrimitive] {
         guard let first = items.firstIndex(where: { $0.glassGroup != 0 && $0.requiresBackdrop }) else { return items }
+        // The items that `prepare` puts into the buffer of the shapes.
+        func isShape(_ item: RenderPrimitive) -> Bool { !item.isMorph && item.kind != .image && item.kind != .sparklineSlot }
         var result = Array(items[..<first])
-        var shape = result.reduce(0) { $0 + ($1.kind == .image || $1.kind == .sparklineSlot ? 0 : 1) }
+        var shape = result.count(where: isShape)
         var leaders = [GlassKey: (item: Int, shape: Int)]()
         for item in items[first...] {
             if item.glassGroup != 0 && item.requiresBackdrop && item.opacity > 0 {
@@ -86,7 +88,7 @@ final class FrameBuffers {
                 leaders[key] = leader
             }
             result.append(item)
-            if item.kind != .image && item.kind != .sparklineSlot { shape += 1 }
+            if isShape(item) { shape += 1 }
         }
         return result
     }

@@ -315,7 +315,7 @@ struct SwiftalShaders {
         }
         typealias LazyPipeline = Lazy<MTLRenderPipelineState>
 
-        let morph, morphDepth, glass, glassDepth, copyScene, halveScene, attraction, tileRays, glyphDepth, glyphSurface, image: LazyPipeline
+        let morph, morphDepth, glass, glassDepth, copyScene, shrinkScene, attraction, tileRays, glyphDepth, glyphSurface, image: LazyPipeline
         let spatial: Lazy<Spatial>
         let flatSpatial: Lazy<FlatSpatial>
 
@@ -331,9 +331,9 @@ struct SwiftalShaders {
                 try Recipe(vertex, fragment, blend: blend, depth: depth).compile(from: library)
             }
             // The first glass panel also needs the passes that copy the scene behind it.
-            let copy = Recipe("screenVertex", "copyScene", blend: false), halve = Recipe("screenVertex", "halveScene", blend: false)
+            let copy = Recipe("screenVertex", "copyScene", blend: false), shrink = Recipe("screenVertex", "shrinkScene", blend: false)
             func glassPipeline(depth: Bool) throws -> MTLRenderPipelineState {
-                SwiftalShaders.prepare([copy, halve], from: library)
+                SwiftalShaders.prepare([copy, shrink], from: library)
                 return try pipeline("shapeVertex", "glassFragment", blend: false, depth: depth)
             }
             morph = LazyPipeline { try pipeline("morphVertex", "morphFragment") }
@@ -345,7 +345,7 @@ struct SwiftalShaders {
             attraction = LazyPipeline { try pipeline("particleVertex", "particleInk") }
             tileRays = LazyPipeline { try pipeline("tileRayVertex", "tileRayInk") }
             copyScene = LazyPipeline { try copy.compile(from: library) }
-            halveScene = LazyPipeline { try halve.compile(from: library) }
+            shrinkScene = LazyPipeline { try shrink.compile(from: library) }
             image = LazyPipeline { try pipeline("shapeVertex", "image") }
             spatial = Lazy {
                 func depthState(write: Bool) throws -> MTLDepthStencilState {

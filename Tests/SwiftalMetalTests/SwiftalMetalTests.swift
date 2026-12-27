@@ -670,7 +670,7 @@ private struct Pixels {
         #expect(await renderer.resourceSnapshot().intermediateTextureBytes == 0)
     }
 
-    /// The render passes that copy the backdrop give the picture a blit and `generateMipmaps` give.
+    /// The levels that this glass reads are the picture that a blit and `generateMipmaps` give.
     @Test(arguments: [(192, 96), (193, 97), (75, 131), (1, 40)])
     func backdropPyramidMatchesABlit(_ width: Int, _ height: Int) async throws {
         let renderer = try MetalBackgroundRenderer()
@@ -699,7 +699,21 @@ private struct Pixels {
         }
         #expect(wrong == 0 && colors.count > 3)
         #expect(differences.count == min(7, Int.bitWidth - max(width, height).leadingZeroBitCount))
-        #expect(differences.allSatisfy { $0 <= 2 }, "\(differences)")
+        // Blurs of 5.9 and 16.05 points at 1x are between the levels 2 and 3, and 4 and 5.
+        #expect((2...5).allSatisfy { differences[$0] <= 2 }, "\(differences)")
+        // On the way to the first level that window glass reads, two steps are made at once.
+        for first in 1...5 {
+            var window = panel
+            window.styleFlags |= RenderPrimitive.windowGlassBit
+            window.param2 = 1.4 * Float(1 << first) / 1.2
+            scene.primitives[scene.primitives.count - 1] = window
+            await renderer.releaseResources(.allRecreatable)
+            _ = try await renderer.renderOffscreen(scene: scene)
+            let (_, differences) = try await pyramid(renderer.core)
+            for level in [first, first + 1] where level < differences.count {
+                #expect(differences[level] <= 2, "level \(level) of \(differences)")
+            }
+        }
     }
 
     /// The bytes of the largest level of the backdrop, and the largest difference of a colour byte for each level.

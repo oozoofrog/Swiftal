@@ -2462,11 +2462,21 @@ fragment float4 copyScene(float4 pixel [[position]], texture2d<float> scene [[te
     return scene.read(uint2(pixel.xy));
 }
 
-// One step of the glass pyramid: the mean of four pixels of the level above.
-fragment float4 halveScene(float4 pixel [[position]], texture2d<float> above [[texture(0)]]) {
+// One or two steps of the glass pyramid. A step takes the mean of four pixels with one linear sample.
+fragment float4 shrinkScene(float4 pixel [[position]], texture2d<float> larger [[texture(0)]],
+                            constant uint &steps [[buffer(0)]]) {
     constexpr sampler linear(filter::linear, address::clamp_to_edge);
-    float2 size = max(floor(float2(above.get_width(), above.get_height()) / 2), 1);
-    return above.sample(linear, pixel.xy / size);
+    uint2 full = uint2(larger.get_width(), larger.get_height());
+    float2 next = float2(max(full >> 1, 1u));
+    if (steps == 1) return larger.sample(linear, pixel.xy / next);
+    // The second step reads four pixels of the first one. For odd sizes their weights differ.
+    float2 middle = pixel.xy / float2(max(full >> 2, 1u)) * next - .5f, low = floor(middle), part = middle - low;
+    float4 sum = 0;
+    for (uint i = 0; i < 4; ++i) {
+        float2 high = float2(i & 1, i >> 1), share = mix(1 - part, part, high);
+        sum += share.x * share.y * larger.sample(linear, (clamp(low + high, 0.f, next - 1) + .5f) / next);
+    }
+    return sum;
 }
 
 // Independent fits to phase and contrast probes. All distances are local points.

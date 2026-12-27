@@ -43,6 +43,42 @@ private struct Raster {
     }
 }
 
+/// `small`: a view of 3.125 points has a target of 4 pixels at 1x. `thin`: a projection is never thinner than a point.
+/// `squashed`, `starting`: the screen turns on.
+enum GlassPlace: CaseIterable, Sendable { case flat, zoomed, layer, tilted, small, thin, squashed, starting }
+
+/// A glass panel over colored stripes: on the view, in a group at twice its size, or on a 3D layer.
+private struct GlassSample: SwiftalView {
+    let place: GlassPlace
+
+    var body: some SwiftalView {
+        switch place {
+        case .flat: panel
+        case .zoomed: TransformGroup(id: "zoom", scale: 2) { panel }
+        case .layer, .small, .thin, .squashed, .starting: layer(.identity)
+        case .tilted: layer(Transform3D(translation: SIMD3(0, 0, 60), rotationEuler: SIMD3(0.4, 1, 0)))
+        }
+    }
+
+    private func layer(_ transform: Transform3D) -> some SwiftalView {
+        Viewport3D(id: "space") { Surface3D(id: "panel", transform: transform, accessibilitySummary: "Panel") { panel } }
+    }
+
+    @ViewBuilder private var panel: some SwiftalView {
+        ZStack(alignment: .topLeading) {
+            HStack(spacing: 5) {
+                for color in [ColorRGBA.white, .cyan, .init(r: 1, g: 0.3, b: 0), .white, .init(r: 0.2, g: 1, b: 0.1)] {
+                    RoundedRect(cornerRadius: 0, fill: color).frame(width: 9, height: 70)
+                }
+            }
+            VStack(spacing: 6) {
+                for _ in 0..<7 { RoundedRect(cornerRadius: 0, fill: .init(r: 0.1, g: 0, b: 0.4)).frame(width: 7, height: 4) }
+            }
+            GlassPanel(profile: .macOSRegular, cornerRadius: 8) { Spacer() }.frame(width: 80, height: 70)
+        }
+    }
+}
+
 /// Viewport 400 × 300 (standard camera: fov 38°, D ≈ 435.6). Back stratum recessed 400 pt (projected scale ≈ 0.52),
 /// front stratum on the z = 0 plane (1:1 with the 2D layout).
 private struct Deck: SwiftalView {
@@ -167,6 +203,153 @@ private func restSpaces(_ scene: RenderScene, spatial: [String: Transform3D] = [
         // 5 base + 7 lazily built depth-pass pipelines (the 2D image pipeline stays unloaded: no images here).
         #expect(snapshot.pipelineCount == 5 + SwiftalShaders.Spatial.pipelineCount)
         #expect(SwiftalShaders.Spatial.pipelineCount == 7)
+    }
+
+    /// The levels of the backdrop that a glass does not need keep old content. Whatever they hold, the picture stays the same.
+    @Test(arguments: GlassPlace.allCases) @MainActor func glassReadsOnlyTheLevelsDrawnForIt(_ place: GlassPlace) async throws {
+        // The thin view is one pixel wide at 1x and 2x and shows a single color.
+        for scale: Float in place == .thin ? [3] : [1, 2, 3] {
+            let renderer = try privateRenderer()
+            let size = switch place {
+            case .small: Size2D(width: 3.125, height: 3.125)
+            case .thin: Size2D(width: 0.5, height: 64)
+            default: Size2D(width: 200, height: 160)
+            }
+            let engine = SwiftalEngine(root: GlassSample(place: place), consumer: renderer, viewport: size, scale: scale)
+            var scene = await engine.buildScene()
+            let index = try #require(scene.primitives.firstIndex { $0.kind == .glassPanel })
+            let envelope = place == .squashed ? CRTEnvelope(scaleX: 0.2, scaleY: 0.3) : .identity
+            let start = CRTTransition(kind: .powerOn, timeline: GPUTimeline(startTime: 0, duration: 1))
+            func draw() async throws -> Data {
+                Raster(try await renderer.renderOffscreen(scene: scene, crtEnvelope: envelope, transition: place == .starting ? start : nil,
+                                                          animationClock: 0.6)).data as Data
+            }
+            var pictures = Set<Data>()
+            func check(_ name: String, _ change: (inout RenderPrimitive) -> Void) async throws {
+                change(&scene.primitives[index])
+                var seen = Set<Data>()
+                for gray in [0.0, 1.0] {
+                    _ = try await draw()
+                    try await fillBackdrops(renderer.core, gray: gray)
+                    let picture = try await draw()
+                    seen.insert(picture)
+                    pictures.insert(picture)
+                }
+                #expect(seen.count == 1, "\(name) at \(scale)x")
+            }
+            for profile in GlassProfile.allCases {
+                for appearance in [GlassAppearance.light, .dark] {
+                    try await check("\(profile) \(appearance)") {
+                        $0.glassProfile = profile
+                        $0.glassAppearance = appearance
+                    }
+                }
+            }
+            for blur: Float in [0, 0.3, 1.5, 2, 3.4, 10, 26, 64] {
+                try await check("window glass, blur \(blur)") {
+                    $0.glassProfile = .macOSRegular
+                    $0.styleFlags |= RenderPrimitive.windowGlassBit
+                    $0.param2 = blur
+                }
+            }
+            #expect(pictures.count > (place == .small || place == .thin ? 1 : 12))
+        }
+    }
+
+    /// Compares the bounds with the differences of neighbor pixels, which the shader uses, on 600 random layers.
+    @Test func pixelsPerPointBoundsEachPixelOfALayer() {
+        var seed: UInt64 = 7
+        func random(_ range: ClosedRange<Float>) -> Float {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return range.lowerBound + (range.upperBound - range.lowerBound) * Float(seed >> 40) / Float(1 << 24)
+        }
+        let view = Size2D(width: 60, height: 48)
+        var bounded = 0, pixels = 0, wrong = 0
+        for round in 0..<600 {
+            let distance = random(30...160), steep = round % 3 == 0 ? Float(1.5) : 0.6
+            let camera = simd_float4x4(rows: [SIMD4(2 * distance / view.width, 0, 0, 0), SIMD4(0, -2 * distance / view.height, 0, 0),
+                                              SIMD4(0, 0, 0, 0), SIMD4(0, 0, -1, distance)])
+            let model = Transform3D(translation: SIMD3(random(-20...20), random(-20...20), random(-60...20)),
+                                    rotationEuler: SIMD3(random(-steep...steep), random(-steep...steep), random(-3...3)),
+                                    scale: SIMD3(repeating: random(0.3...2))).modelMatrix(pivot: .zero)
+            let projection = SpaceProjection(viewProjection: camera, model: model, origin: SIMD2(30, 24), viewport: view, opacity: 1,
+                                             interactive: true, layerSlot: 1, center: Point2D(x: 30, y: 24))
+            let space = SpaceTransform(scale: random(0.5...3), translation: Point2D(x: random(-9...9), y: random(-9...9)),
+                                       projection: projection)
+            let longest: Float = round % 2 == 0 ? 50 : 2
+            let frame = Rect2D(x: random(-20...40), y: random(-20...40), width: random(0.5...longest), height: random(0.5...longest))
+            let target = SIMD2(random(0.4...3), random(0.4...3))
+            guard let range = space.pixelsPerPoint(in: frame, viewScale: 1, target: target * SIMD2(view.width, view.height)) else { continue }
+            let border = 1 / (space.scale * max(projection.minScale, 1e-3))
+            let quad = Rect2D(x: frame.x - border, y: frame.y - border, width: frame.width + 2 * border, height: frame.height + 2 * border)
+            bounded += 1
+            func point(_ x: Int, _ y: Int) -> SIMD2<Float>? {
+                projection.unproject(view: Point2D(x: (Float(x) + 0.5) / target.x, y: (Float(y) + 0.5) / target.y))
+                    .map { SIMD2($0.flat.x - space.translation.x, $0.flat.y - space.translation.y) / space.scale }
+            }
+            for y in 0..<Int(view.height * target.y) {
+                for x in 0..<Int(view.width * target.x) {
+                    guard let here = point(x, y), quad.contains(Point2D(x: here.x, y: here.y)) else { continue }
+                    pixels += 1
+                    for side in [-1, 1] {
+                        for row in [-1, 1] {
+                            // A GPU takes the differences of four pixels in the row and the column of any of them.
+                            guard let across = point(x + side, y), let down = point(x, y + row), let last = point(x + side, y + row)
+                            else { wrong += 1; continue }
+                            for dx in [simd_distance(here, across), simd_distance(down, last)] {
+                                for dy in [simd_distance(here, down), simd_distance(across, last)] {
+                                    let size = 1 / max(dx, dy)
+                                    if size < range.lowerBound * 0.999 || size > range.upperBound * 1.001 { wrong += 1 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #expect(wrong == 0)
+        #expect(bounded > 200 && pixels > 20_000, "\(bounded) layers, \(pixels) pixels")
+        // A Float near 600,000 has steps of a 16th of a point.
+        let front = SpaceProjection(viewProjection: matrix_identity_float4x4, model: matrix_identity_float4x4, origin: .zero, viewport: view,
+                                    opacity: 1, interactive: true, layerSlot: 1, center: .zero)
+        func range(at x: Float) -> ClosedRange<Float>? {
+            SpaceTransform(translation: Point2D(x: -x, y: 0), projection: front)
+                .pixelsPerPoint(in: Rect2D(x: x, y: 0, width: 2, height: 2), viewScale: 1, target: SIMD2(view.width, view.height))
+        }
+        #expect(range(at: 600) != nil && range(at: 600_000) == nil)
+    }
+
+    /// Dark macOS glass at 2x reads the levels 3 to 5, and level 2 is on the way. A layer that faces the camera needs no other ones.
+    @Test(arguments: [GlassPlace.flat, .layer]) @MainActor func glassDrawsFewLevels(_ place: GlassPlace) async throws {
+        let renderer = try privateRenderer()
+        let engine = SwiftalEngine(root: GlassSample(place: place), consumer: renderer,
+                                   viewport: Size2D(width: 200, height: 160), scale: 2)
+        var scene = await engine.buildScene()
+        let index = try #require(scene.primitives.firstIndex { $0.kind == .glassPanel })
+        var draws = [Int]()
+        for profile in [nil, GlassProfile.macOSRegular] {
+            scene.primitives[index].glassProfile = profile
+            scene.primitives[index].glassAppearance = .dark
+            scene.primitives[index].param2 = 2
+            renderer.submit(scene: scene)
+            draws.append(try await renderer.measureSubmittedFrame().drawCallCount)
+        }
+        #expect(draws[1] - draws[0] == 4)
+    }
+
+    private func fillBackdrops(_ core: isolated RenderCore, gray: Double) throws {
+        let levels = core.frames.filter { $0.backdrop != nil }.map(\.backdropLevels)
+        #expect(levels.count == 1)
+        let command = try #require(core.context.device.makeCommandQueue()?.makeCommandBuffer())
+        for level in levels.joined() {
+            let pass = try #require(level.pass.copy() as? MTLRenderPassDescriptor)
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(gray, gray, gray, gray)
+            try #require(command.makeRenderCommandEncoder(descriptor: pass)).endEncoding()
+        }
+        command.commit()
+        command.waitUntilCompleted()
+        #expect(command.status == .completed)
     }
 
     @Test @MainActor func cameraAndSpatialFlightsNeverLayOut() async throws {

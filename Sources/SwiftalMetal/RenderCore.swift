@@ -953,21 +953,44 @@ actor RenderCore {
                 if let spatial { encoder.setDepthStencilState(spatial.translucent) }
             }
             try bindScene()
-            func captureBackdrop(_ sceneTexture: MTLTexture, mipmapped: Bool) throws {
+            func captureBackdrop(_ sceneTexture: MTLTexture, for kind: DrawBand.Backdrop) throws {
                 // A glass band above an isolated overlay needs a separate read target.
                 if let foreground, foreground === frame.backdrop { frame.dropBackdrop() }
                 let snapshot = try frame.backdropTexture(for: sceneTexture)
                 encoder.endEncoding()
                 encoding = false
-                // Render passes only: after a blit the driver keeps about 70 MB more while frames are drawn.
-                for (pass, above) in frame.backdropPasses.prefix(mipmapped ? .max : 1) {
-                    let state = try (above == nil ? extras.copyScene : extras.halveScene).get()
-                    guard let copy = command.makeRenderCommandEncoder(descriptor: pass) else { throw MetalRenderError.allocation }
+                // Render passes only: after a blit or a compute pass the driver keeps about 70 MB more while frames are drawn.
+                func draw(_ level: Int, from source: MTLTexture, _ pipeline: SwiftalShaders.Extras.LazyPipeline, steps: Int = 0) throws {
+                    let state = try pipeline.get()
+                    guard let copy = command.makeRenderCommandEncoder(descriptor: frame.backdropLevels[level].pass) else {
+                        throw MetalRenderError.allocation
+                    }
                     copy.setRenderPipelineState(state)
-                    copy.setFragmentTexture(above ?? sceneTexture, index: 0)
+                    copy.setFragmentTexture(source, index: 0)
+                    var steps = UInt32(steps)
+                    copy.setFragmentBytes(&steps, length: 4, index: 0)
                     copy.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                     copy.endEncoding()
                     stats.drawCallCount += 1
+                }
+                try draw(0, from: sceneTexture, extras.copyScene)
+                let last = frame.backdropLevels.count - 1
+                if case .pyramid(let blur) = kind, last > 0 {
+                    // A pass costs more than its pixels, so draw only the levels that this glass reads.
+                    let space = blur.space < spaces.count ? spaces[blur.space] : nil
+                    // The shader squashes a 3D layer while the screen turns on or off. Then draw each level.
+                    let isMoving = space?.projection != nil && power && !tube
+                    let size = SIMD2(Float(sceneTexture.width), Float(sceneTexture.height)) * uniforms.scale
+                    let pixels = isMoving ? nil : space?.pixelsPerPoint(in: blur.frame, viewScale: scene.scale,
+                                                                        target: size)
+                    let levels = pixels.map { blur.levels(pixelsPerPoint: $0, last: last) } ?? 1...last
+                    var level = 0
+                    while level < levels.upperBound {
+                        // Two steps at once take the GPU as long as one after the other. Three take longer.
+                        let next = level < levels.lowerBound ? min(level + 2, levels.lowerBound) : level + 1
+                        try draw(next, from: frame.backdropLevels[level].view, extras.shrinkScene, steps: next - level)
+                        level = next
+                    }
                 }
                 attachment.loadAction = .load
                 if useDepth { pass.depthAttachment.loadAction = .load }
@@ -1132,7 +1155,7 @@ actor RenderCore {
                     var state = shapeState
                     if band.backdrop != .none, let intermediate {
                         state = try (useDepth ? extras.glassDepth : extras.glass).get()
-                        try captureBackdrop(foreground ?? intermediate, mipmapped: band.backdrop == .pyramid)
+                        try captureBackdrop(foreground ?? intermediate, for: band.backdrop)
                         let contours = frame.glassContours[band.shapes.lowerBound] ?? []
                         var controls = presentation.glassPointer
                         // xy in view points, z = inactive / hover / pressed, w = contour count.

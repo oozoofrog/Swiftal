@@ -48,7 +48,7 @@ public final class SwiftalMetalView: UIView {
         center.addObserver(self, selector: #selector(deactivate), name: UIScene.willDeactivateNotification, object: scene)
         let shown = RenderSurface(view: self, layer: surface, core: renderer.core)
         self.shown = shown
-        renderer.attach(shown)
+        renderer.attach(shown, size: drawableSize)
         setNeedsLayout()
         updatePolicy()
     }
@@ -65,17 +65,22 @@ public final class SwiftalMetalView: UIView {
         renderer.setPolicy(visible: active && !isHidden && !bounds.isEmpty, fps: animationSuspended ? 0 : fps, for: shown)
     }
 
+    private var displayScale: CGFloat { max(1, traitCollection.displayScale) }
+    private var drawableSize: CGSize {
+        CGSize(width: ceil(bounds.width * displayScale), height: ceil(bounds.height * displayScale))
+    }
+
     public override func layoutSubviews() {
         super.layoutSubviews()
         let size = Size2D(width: Float(bounds.width), height: Float(bounds.height))
-        let nextScale = max(1, traitCollection.displayScale)
-        guard size != viewport || nextScale != scale else { return }
+        guard size != viewport || displayScale != scale else { return }
         viewport = size
-        scale = nextScale
+        scale = displayScale
+        // In a window only the render thread changes the size of the layer.
+        if let shown { renderer.resize(shown, to: drawableSize) } else { surface.drawableSize = drawableSize }
         updatePolicy()
         guard !bounds.isEmpty else { return }
         contentScaleFactor = scale
-        surface.drawableSize = CGSize(width: ceil(bounds.width * scale), height: ceil(bounds.height * scale))
         onViewportChange?(size, Float(scale))
     }
 }

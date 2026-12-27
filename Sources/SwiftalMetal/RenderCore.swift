@@ -70,6 +70,12 @@ actor RenderCore {
     private var wasAnimating = false
     private var currentFPS = 0
     private var pacer = FramePacer()
+    /// The size that this thread gave the layer.
+    private var layerSize = CGSize.zero
+    /// Nothing was drawn since the view gave its memory back.
+    private var isTrimmed = false
+    /// Waits until the view has rested long enough to give memory back.
+    private var trim: Task<Void, Never>?
     /// Ticks draw nothing while `releaseResources` waits for the GPU.
     private var releases = 0
     /// Offscreen work and releases run one after the other, so waiting requests hold no targets and never share a slot.
@@ -123,6 +129,7 @@ actor RenderCore {
         frameTap = nil
         surfaceTap = nil
         previewRetry?.cancel()
+        trim?.cancel()
         isClosed = true
         bell.ring()
         atlas = GlyphAtlas()
@@ -165,8 +172,14 @@ actor RenderCore {
         input = next
         if old.drawRevision != next.drawRevision || old.serial != next.serial { dirty = true }
         if old.surface?.link !== next.surface?.link {
-            old.surface?.link.invalidate()
+            if let old = old.surface {
+                old.link.invalidate()
+                if old.layer !== next.surface?.layer { giveBack(old.layer) }
+            }
+            trim?.cancel()
+            trim = nil
             next.surface?.attach()
+            layerSize = .zero
             currentFPS = 0
             pacer = FramePacer()
         }
@@ -225,7 +238,50 @@ actor RenderCore {
             link.preferredFrameRateRange = CAFrameRateRange(minimum: min(15, Float(fps)),
                                                             maximum: Float(fps), preferred: Float(fps))
         }
-        if link.isPaused == active { link.isPaused = !active }
+        guard link.isPaused == active else { return }
+        link.isPaused = !active
+        if !active { trimLater() }
+    }
+
+    // MARK: Rest
+
+    /// One second after its last frame a view gives back the drawables that are not on the screen and its offscreen textures.
+    /// One task per view sleeps at a time, also when frames come and go.
+    private func trimLater(after wait: Double = 1) {
+        guard trim == nil, !isTrimmed, !isClosed, input.surface?.link.isPaused == true else { return }
+        trim = Task(executorPreference: taskExecutor) { [weak self] in
+            guard (try? await Task.sleep(for: .seconds(wait), tolerance: .milliseconds(100))) != nil else { return }
+            await self?.trimAtRest()
+        }
+    }
+
+    private func trimAtRest() {
+        // The view that started a cancelled task is gone.
+        guard !Task.isCancelled else { return }
+        trim = nil
+        guard let surface = input.surface, surface.link.isPaused else { return }
+        let wait = lastFrame + 1 - CACurrentMediaTime()
+        guard wait <= 0 else { return trimLater(after: wait) }
+        giveBack(surface.layer)
+        isTrimmed = true
+    }
+
+    private func giveBack(_ layer: CAMetalLayer) {
+        // The layer keeps the drawable on the screen and frees the others when its size changes.
+        resize(layer, to: CGSize(width: 1, height: 1))
+        // Commands that the GPU still runs hold their textures.
+        for frame in frames {
+            frame.dropIntermediate()
+            frame.dropDepth()
+        }
+    }
+
+    private func resize(_ layer: CAMetalLayer, to size: CGSize) {
+        layerSize = size
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if layer.drawableSize != size { layer.drawableSize = size }
+        CATransaction.commit()
     }
 
     func tick(due: CFTimeInterval, target: CFTimeInterval) {
@@ -263,11 +319,14 @@ actor RenderCore {
         guard let scene = input.scene, scene.viewport.width > 0, scene.viewport.height > 0, scene.scale > 0 else {
             return true
         }
+        // A view without a size shows nothing. A size comes with the next input.
+        if layer === input.surface?.layer, input.drawableSize.width <= 0 || input.drawableSize.height <= 0 { return true }
         guard let slot = takeSlot() else {
             metrics.skippedTicks &+= 1
             return false
         }
         return autoreleasepool {
+            if layer === input.surface?.layer, layerSize != input.drawableSize { resize(layer, to: input.drawableSize) }
             let drawSignpost = SwiftalSignpost.begin("NextDrawable")
             let drawStart = CACurrentMediaTime()
             let drawable = layer.nextDrawable()
@@ -293,7 +352,10 @@ actor RenderCore {
 
     func render(to surface: RenderLayer, latest: RenderInput, at timestamp: CFTimeInterval) -> Bool {
         receive(latest)
-        defer { retryPreviews() }
+        defer {
+            retryPreviews()
+            trimLater()
+        }
         return releases == 0 && render(to: surface.layer, at: timestamp)
     }
 
@@ -426,6 +488,7 @@ actor RenderCore {
     }
 
     private func endOffscreen() {
+        trimLater()
         if offscreenQueue.isEmpty { isOffscreenBusy = false } else { offscreenQueue.removeFirst().resume() }
     }
 
@@ -719,6 +782,7 @@ actor RenderCore {
                         screenEffect: CRTScreenEffect = .off, animationClock: Double = 0,
                         drawableWaitMS: Double = 0, slot index: Int, animatedCount: Int) throws -> Flight {
         let frame = frames[index]
+        isTrimmed = false
         var committed = false
         defer { if !committed { free.append(index) } }
         let encodeSignpost = SwiftalSignpost.begin("Encode")

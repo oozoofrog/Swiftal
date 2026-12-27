@@ -153,7 +153,17 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer, EarlySceneCons
     }
 
     /// The newest view shows this renderer. The display link of an older view ends.
-    func attach(_ surface: RenderSurface) { change { $0.surface = surface } }
+    func attach(_ surface: RenderSurface, size: CGSize) {
+        change {
+            $0.surface = surface
+            $0.drawableSize = size
+        }
+    }
+
+    func resize(_ surface: RenderSurface, to size: CGSize) {
+        guard input.surface == surface else { return }
+        change { $0.drawableSize = size }
+    }
 
     /// An older view can go away after a newer one took over.
     func detach(_ surface: RenderSurface) {

@@ -43,7 +43,7 @@ struct DrawBand: Equatable {
 final class FrameBuffers {
     private(set) var intermediate: MTLTexture?
 
-    private(set) var backdrop: MTLTexture?
+    private(set) var backdrop: MTLTexture? { didSet { if backdrop == nil { backdropPasses = [] } } }
     /// The passes that fill `backdrop`, one for each level. The first reads the scene, the others the level above.
     private(set) var backdropPasses = [(pass: MTLRenderPassDescriptor, above: MTLTexture?)]()
     private(set) var hasGlass = false
@@ -194,14 +194,8 @@ final class FrameBuffers {
     private var lastRuns = [TextRun]()
     private var lastNumericKeys = [NumericFontKey]()
 
-    func dropIntermediate() {
-        intermediate = nil
-        dropBackdrop()
-    }
-    func dropBackdrop() {
-        backdrop = nil
-        backdropPasses = []
-    }
+    func dropIntermediate() { intermediate = nil; backdrop = nil }
+    func dropBackdrop() { backdrop = nil }
 
     func addResources(to total: inout MetalResourceSnapshot, counted: inout Set<ObjectIdentifier>) {
         if counted.insert(ObjectIdentifier(shapes)).inserted {

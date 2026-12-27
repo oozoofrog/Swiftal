@@ -1762,11 +1762,12 @@ extension SwiftalMetalTests {
         let view = SwiftalMetalView(frame: .init(x: 0, y: 0, width: 10, height: 10), renderer: renderer)
         let old = RenderSurface(view: view, layer: CAMetalLayer(), core: renderer.core)
         let new = RenderSurface(view: view, layer: CAMetalLayer(), core: renderer.core)
-        renderer.attach(old)
-        renderer.attach(new)
+        renderer.attach(old, size: CGSize(width: 10, height: 10))
+        renderer.attach(new, size: CGSize(width: 10, height: 10))
         let revision = renderer.sentRevision
         renderer.detach(old)
         renderer.setPolicy(visible: false, fps: 0, for: old)
+        renderer.resize(old, to: CGSize(width: 20, height: 20))
         #expect(renderer.sentRevision == revision)
         renderer.detach(new)
         #expect(renderer.sentRevision == revision + 1)
@@ -1937,6 +1938,89 @@ extension SwiftalMetalTests {
         runMainLoop(for: 0.05)
         #expect(began && arrived)
         #expect(try await rest.value)
+    }
+
+    /// The main thread never suspends while the window is open, as in `displayDriverSurvivesMainActorStall`.
+    @MainActor @Test func aRestingViewGivesMemoryBack() async throws {
+        _ = NSApplication.shared
+        let renderer = try MetalBackgroundRenderer(), core = renderer.core
+        let rect = NSRect(x: 460, y: 100, width: 100, height: 60)
+        let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        let view = SwiftalMetalView(frame: rect, renderer: renderer), layer = try #require(view.layer as? CAMetalLayer)
+        view.frameRatePolicy = .capped(60)
+        window.contentView = view
+        window.orderFrontRegardless()
+        func show(_ shade: Float, motion: Bool = false) {
+            var panel = RenderPrimitive(frame: .init(width: 100, height: 60), kind: .glassPanel, param0: 1)
+            panel.glassProfile = .macOSRegular
+            var scene = motion ? motionScene : RenderScene(viewport: Size2D(width: 100, height: 60), scale: 2)
+            scene.clearColor = ColorRGBA(r: shade, g: shade, b: shade, a: 1)
+            scene.primitives.append(panel)
+            view.submit(scene: scene)
+            CATransaction.flush()
+        }
+        func state() -> (frames: UInt64, textures: Int, size: CGSize) {
+            let answer = GPUNumericStream(initial: "", maxSlots: 40)
+            Task.detached(executorPreference: core.taskExecutor) {
+                let frames = await core.currentMetrics().frameCounter
+                answer.set("\(frames) \(await core.resources()?.intermediateTextureBytes ?? -1)")
+            }
+            usleep(50_000)
+            let numbers = answer.currentText.split(separator: " ").compactMap { Int($0) }
+            return (UInt64(numbers.first ?? 0), numbers.last ?? -1, layer.drawableSize)
+        }
+        let scale = window.backingScaleFactor, small = CGSize(width: 1, height: 1)
+        show(0)
+        let drawn = runMainLoop(until: core) { $0.geometryBufferBytes > 0 }
+        usleep(300_000)
+        let first = state()
+        usleep(1_100_000)
+        let rested = state()
+        show(1)
+        usleep(200_000)
+        let second = state()
+        usleep(1_200_000)
+        let restedAgain = state()
+        view.setFrameSize(NSSize(width: 120, height: 70))
+        CATransaction.flush()
+        usleep(200_000)
+        let resized = state()
+        // The rest that began before the motion must not end in the middle of it.
+        show(0, motion: true)
+        usleep(300_000)
+        let began = Task.detached(executorPreference: core.taskExecutor) { await self.backdrops(core) }
+        usleep(1_200_000)
+        let moving = state()
+        let kept = Task.detached(executorPreference: core.taskExecutor) { await self.backdrops(core) }
+        usleep(50_000)
+        window.contentView = nil
+        CATransaction.flush()
+        usleep(50_000)
+        let gone = state()
+        window.orderOut(nil)
+        runMainLoop(for: 0.05)
+
+        try #require(drawn)
+        let full = CGSize(width: 100 * scale, height: 60 * scale)
+        #expect(first.size == full && first.textures > 0)
+        #expect(rested.size == small && rested.textures == 0 && rested.frames == first.frames)
+        #expect(second.size == full && second.textures > 0 && second.frames == first.frames + 1)
+        #expect(restedAgain.size == small && restedAgain.textures == 0 && restedAgain.frames == second.frames)
+        #expect(resized.size == CGSize(width: 120 * scale, height: 70 * scale) && resized.textures > 0)
+        #expect(moving.size == resized.size && moving.textures > 0 && moving.frames > resized.frames + 20)
+        #expect(gone.size == small && gone.textures == 0)
+        let (old, new) = await (began.value.textures, kept.value.textures)
+        // Slow frames can use a second and a third set of buffers later, so those start without a texture.
+        #expect(old.contains { $0 != nil } && zip(old, new).allSatisfy { $0 == nil || $0 === $1 })
+    }
+
+    /// Holds the textures, so a new one cannot get the address of an old one.
+    private struct Backdrops: @unchecked Sendable {
+        let textures: [(any MTLTexture)?]
+    }
+
+    private func backdrops(_ core: isolated RenderCore) -> Backdrops {
+        Backdrops(textures: core.frames.map(\.backdrop))
     }
 
     /// The main thread never suspends while the window is open, as in `displayDriverSurvivesMainActorStall`.

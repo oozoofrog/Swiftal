@@ -152,6 +152,8 @@ struct RenderInput: Sendable {
     var preview: PreviewClient?
     var surfacePreview: PreviewSurfaceClient?
     var surface: RenderSurface?
+    /// The size of the layer while the view draws. `RenderCore` makes the layer small when the view rests.
+    var drawableSize = CGSize.zero
     var visible = false
     /// Limit for continuous animation.
     var fps = 0

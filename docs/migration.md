@@ -320,6 +320,13 @@ context.purgeUnusedResources()
 await renderer.releaseResources(.allRecreatable)
 ```
 
+### A view that rests gives memory back
+
+One second after its last frame, a view in a window keeps only the drawable on the
+screen. It frees its other drawables and its offscreen textures, and the next frame
+makes them again. Do not read `drawableSize` from the layer of a `SwiftalMetalView`:
+it is 1 x 1 during a rest. Use the bounds and the scale of the view.
+
 ### The texture registry lives on the main actor
 
 `SwiftalTextureRegistry` and its members are main-actor isolated. From another thread, let `upload(_:for:)` copy the image there and

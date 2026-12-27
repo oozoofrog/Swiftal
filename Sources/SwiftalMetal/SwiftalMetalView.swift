@@ -156,7 +156,7 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer, EarlySceneCon
         lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
         let shown = RenderSurface(view: self, layer: surface, core: renderer.core)
         self.shown = shown
-        renderer.attach(shown)
+        renderer.attach(shown, size: drawableSize)
         NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged(_:)),
             name: NSWindow.didChangeOcclusionStateNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(powerStateChanged(_:)),
@@ -198,8 +198,13 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer, EarlySceneCon
         updateViewport()
     }
 
+    private var backingScale: CGFloat { window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1 }
+    private var drawableSize: CGSize {
+        CGSize(width: ceil(bounds.width * backingScale), height: ceil(bounds.height * backingScale))
+    }
+
     private func updateViewport() {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        let scale = backingScale
         let size = Size2D(width: Float(bounds.width), height: Float(bounds.height))
         guard size != lastSize || Float(scale) != lastScale else { return }
         lastSize = size
@@ -207,7 +212,8 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer, EarlySceneCon
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         surface.contentsScale = scale
-        surface.drawableSize = CGSize(width: ceil(bounds.width * scale), height: ceil(bounds.height * scale))
+        // In a window only the render thread changes the size of the layer.
+        if let shown { renderer.resize(shown, to: drawableSize) } else { surface.drawableSize = drawableSize }
         CATransaction.commit()
         invalidateFrame()
         onViewportChange?(size, lastScale)

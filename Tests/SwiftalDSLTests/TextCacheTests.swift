@@ -1,3 +1,4 @@
+import CoreGraphics
 import SwiftalCore
 import SwiftalDSL
 import Testing
@@ -75,13 +76,18 @@ struct TextCacheTests {
         #expect(caches.shapeCount == 1000)
     }
 
-    /// More sizes than one cache of 4,096 entries can hold.
+    /// More sizes than `TextCaches.capacity`.
     @Test func twoSetsThatTakeTurnsAreShapedOnce() {
         for _ in 0..<5 {
             pass(labels(0..<3000, "First"))
             pass(labels(0..<3000, "Second"))
         }
         #expect(caches.shapeCount == 6000)
+    }
+
+    @Test func twoLargeSetsStayWhenOneTextChanges() {
+        for round in 0..<8 { pass(labels(0..<3000, "Set \(round % 2)") + ["Update \(round)"]) }
+        #expect(caches.shapeCount == 6008)
     }
 
     @Test func fourSetsThatTakeTurnsAreShapedOnce() {
@@ -143,6 +149,71 @@ struct TextCacheTests {
             _ = long.measure(text, font: .body, maxWidth: nil, lineLimit: nil, truncationMode: .tail)
         }
         #expect(long.share() == nil)
+    }
+
+    /// Glyphs from another engine are the same objects, and a long text brings none.
+    @Test func anEngineTakesTheGlyphsOfAnotherOne() {
+        let other = TextCaches(), long = String(repeating: "long ", count: 80)
+        for text in ["Item", long] {
+            _ = other.measure(text, font: .body, maxWidth: nil, lineLimit: nil, truncationMode: .tail)
+        }
+        caches.beginPass(known: other.share()!)
+        #expect(caches.measured("Item", font: .body, maxWidth: nil, lineLimit: nil, truncationMode: .tail).shaped != nil)
+        #expect(caches.measured(long, font: .body, maxWidth: nil, lineLimit: nil, truncationMode: .tail).shaped == nil)
+        #expect(caches.shapeCount == 0)
+    }
+
+    @Test func theBytesOfATextCountItsLines() {
+        func bytes(_ text: String) -> Int {
+            caches.measured(text, font: .body, maxWidth: nil, lineLimit: nil, truncationMode: .tail).shaped?.bytes ?? 0
+        }
+        #expect(bytes("a") > 0)
+        #expect(bytes(String(repeating: "a\n", count: 100)) - bytes(String(repeating: "ab", count: 100)) >= 99 * MemoryLayout<ShapedText.Line>.stride)
+    }
+
+    /// `Float` has no room for the odd widths above 2^24, so the text does not fit into its own size.
+    @Test func aWidthThatRoundsDownKeepsNoGlyphs() throws {
+        let font = FontSpec(family: "Menlo", size: 2048, tracking: 131_072), text = String(repeating: "0", count: 129)
+        let layout = caches.layout(text, font: font, width: 20_000_000, limit: 1, mode: .tail)
+        try #require(layout.rows[0].width > CGFloat(layout.size.width))
+        let measured = caches.measured(text, font: font, maxWidth: 20_000_000, lineLimit: 1, truncationMode: .tail)
+        #expect(measured.shaped?.fits(measured.size.width) == false)
+        #expect(measured.shaped?.fits(20_000_000) == true)
+    }
+
+    /// The width of the frame rounds down here too, and the text is shaped once more for it.
+    @MainActor
+    @Test func aTextWithoutAProposedWidthBringsItsGlyphs() async throws {
+        for font in [FontSpec(size: 12), FontSpec(family: "Menlo", size: 2048, tracking: 131_072)] {
+            let scene = await SwiftalEngine(viewport: Size2D(width: 400, height: 400), scale: 1) {
+                HStack { Text(String(repeating: "0", count: 129)); Text("ABC", lineLimit: 1) }.font(font)
+            }.buildScene()
+            #expect(scene.textRuns.count == 2 && scene.textRuns.allSatisfy { $0.glyphs.shaped?.fits($0.frame.width) == true })
+        }
+    }
+
+    /// The first engine can close before the second one, which only used its texts, ends its first pass.
+    @Test func anEngineSharesTheTextsThatItTook() {
+        #expect(caches.share() == nil)
+        let known = pass(labels(0..<20)), other = TextCaches()
+        other.beginPass(known: known)
+        _ = other.measure("Item 3", font: .body, maxWidth: nil, lineLimit: nil, truncationMode: .tail)
+        #expect(other.shapeCount == 0 && other.share()?.count == 1 && other.share() == nil)
+    }
+
+    /// The renderer shapes such a text for each frame, and the layout pass must not add more than its own measuring.
+    @MainActor
+    @Test func aFontThatIsNotThereIsMeasuredOnce() async {
+        let round = Signal(0), counts = BodyLog<Int>()
+        let engine = SwiftalEngine(viewport: Size2D(width: 400, height: 400), scale: 1) {
+            let _ = LayoutDomain.current.map { domain in counts.append(domain.assumeIsolated { $0.text.shapeCount }) }
+            let _ = round.value
+            HStack { Text("ABC", lineLimit: 1) }.font(FontSpec(family: "NoSuchFont-Regular", size: 12))
+        }
+        #expect(await engine.buildScene().textRuns.first?.glyphs.shaped == nil)
+        round.value = 1
+        await engine.buildScene()
+        #expect(await counts.finish() == [0, 1])
     }
 
     /// A word cloud, or a body that looks for the font size that fits.

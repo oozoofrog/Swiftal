@@ -60,7 +60,7 @@ public final class SwiftalEngine {
     }
 
     private let domain = LayoutDomain()
-    /// Text sizes that one engine measured, for all others. Clients often build an engine for a view that another one shows.
+    /// Texts that one engine measured, for all others. Clients often build an engine for a view that another one shows.
     private static var knownSizes = TextSizes()
     /// Number of text sizes that all engines hold, and that this one holds. All engines share `TextCaches.capacity`, so
     /// more engines do not keep more sizes than they show.
@@ -149,7 +149,7 @@ public final class SwiftalEngine {
 
     isolated deinit {
         tracker.stop()
-        Self.textSizeCount -= textSizeCount
+        countTexts(0)
     }
 
     /// The compiler only warns about a synchronous call from a Dispatch closure. Each such method calls this, or reads
@@ -369,6 +369,13 @@ public final class SwiftalEngine {
         schedule()
     }
 
+    private func countTexts(_ count: Int) {
+        Self.textSizeCount += count - textSizeCount
+        textSizeCount = count
+        // The next view has to shape its texts anyway, and until then the glyphs would only take memory.
+        if Self.textSizeCount == 0 { Self.knownSizes = TextSizes() }
+    }
+
     private func runPass(in task: Task<Void, Never>) async {
         isPassRunning = true
         let update: UpdateRequest?, output: PassOutput
@@ -383,10 +390,9 @@ public final class SwiftalEngine {
             output = await domain.run(input(for: update), in: task)
         }
         layoutPassCount += 1
-        Self.textSizeCount += output.textSizeCount - textSizeCount
-        textSizeCount = output.textSizeCount
+        countTexts(output.textSizeCount)
         // A small engine, such as a tooltip, does not replace the sizes of a panel.
-        if let sizes = output.sizes, sizes.count >= 256 || 2 * sizes.textBytes >= Self.knownSizes.textBytes {
+        if let sizes = output.sizes, sizes.count >= 256 || 2 * sizes.bytes >= Self.knownSizes.bytes {
             Self.knownSizes = sizes
         }
         if let update {

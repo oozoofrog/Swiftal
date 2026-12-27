@@ -37,8 +37,11 @@ public final class CoreTextMeasurer: TextMeasurer {
 
     public func measure(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
                         truncationMode: TextTruncationMode = .tail) -> Size2D {
-        Self.withCaches {
-            $0.measure(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode)
+        guard let domain = LayoutDomain.current else {
+            return TextCaches().layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode).size
+        }
+        return domain.assumeIsolated {
+            $0.text.measure(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode)
         }
     }
 
@@ -74,8 +77,31 @@ public final class CoreTextMeasurer: TextMeasurer {
     }
 }
 
-/// Known text sizes. A view has many texts in few styles, so a size refers to its style by number. That takes 32 bytes
-/// per size instead of 80.
+/// The size of a text, and its glyphs if the text is short.
+package struct MeasuredText: Sendable {
+    package enum Glyphs: Sendable {
+        case shaped(ShapedText)
+        /// A long text, or one whose lines can end at another place in its frame.
+        case unknown
+        /// The font of the text is not registered yet. No cache keeps such a text.
+        case missingFont
+    }
+
+    package let size: Size2D
+    package let glyphs: Glyphs
+
+    package init(size: Size2D, glyphs: Glyphs = .unknown) {
+        self.size = size
+        self.glyphs = glyphs
+    }
+
+    package var shaped: ShapedText? {
+        if case .shaped(let shaped) = glyphs { shaped } else { nil }
+    }
+}
+
+/// Known texts. A view has many texts in few styles, so a text refers to its style by number. That takes 24 bytes per key
+/// instead of 72.
 package struct TextSizes: Sendable {
     package struct Style: Hashable, Sendable {
         let font: FontSpec
@@ -96,32 +122,36 @@ package struct TextSizes: Sendable {
         }
     }
 
-    private var sizes = [Key: Size2D]()
+    private var texts = [Key: MeasuredText]()
     private var styles = [Style: UInt32]()
     private var last: (style: Style, number: UInt32)?
 
-    /// UTF-8 length of all texts together.
-    package private(set) var textBytes = 0
+    /// UTF-8 length of all texts and the memory of their glyphs.
+    package private(set) var bytes = 0
 
     package init() {}
 
-    package var count: Int { sizes.count }
+    package var count: Int { texts.count }
 
-    package mutating func size(of text: String, width: Float?, style: Style) -> Size2D? {
+    package mutating func measured(_ text: String, width: Float?, style: Style) -> MeasuredText? {
         guard let number = number(of: style) else { return nil }
-        return sizes[Key(text, width, number)]
+        return texts[Key(text, width, number)]
     }
 
-    /// Call it only for a size that is not in the table.
-    package mutating func insert(_ size: Size2D, of text: String, width: Float?, style: Style) {
-        textBytes += text.utf8.count
+    /// Call it only for a text that is not in the table.
+    package mutating func insert(_ measured: MeasuredText, of text: String, width: Float?, style: Style) {
+        bytes += Self.bytes(of: measured, text)
         if let number = number(of: style) {
-            sizes[Key(text, width, number)] = size
+            texts[Key(text, width, number)] = measured
             return
         }
         let number = UInt32(styles.count)
         styles[style] = number
-        sizes[Key(text, width, number)] = size
+        texts[Key(text, width, number)] = measured
+    }
+
+    package static func bytes(of measured: MeasuredText, _ text: String) -> Int {
+        text.utf8.count + (measured.shaped?.bytes ?? 0)
     }
 
     private mutating func number(of style: Style) -> UInt32? {
@@ -138,26 +168,28 @@ package final class TextCaches {
     /// More sizes to look at before the running pass shapes a text: those of this engine before the last sweep, and those
     /// that another engine shared.
     private var older = TextSizes(), known = TextSizes()
-    /// Number of sizes that this pass and the one before it asked for, and the UTF-8 length of their texts.
+    /// Number of texts that this pass and the one before it asked for, and their `TextSizes.bytes`.
     private var requests = 0, lastRequests = 0, requestBytes = 0, lastRequestBytes = 0
     /// Number of sizes that all engines keep together, beyond what they show.
     package static let capacity = 4096
     private static let minEntries = 256
-    /// Long texts that are not on screen may take this many bytes per engine.
-    private static let maxBytes = 4 << 20
+    /// Texts that are not on screen may take this many bytes per engine.
+    private static let maxBytes = 2 << 20
+    /// The renderer shapes longer texts itself. A layout pass often measures them at more than one width.
+    package static let maxShapedLength = 256
     /// Number of texts shaped to learn their size, and the number at which the sizes are shared again.
     package private(set) var shapeCount = 0
-    private var nextShare = 1
+    private var nextShare = 0
 
     package init() {}
 
     /// Call before a pass. `room` is the part of `capacity` that the other engines leave. When the cache holds more than
-    /// that, and more than twice the sizes that one of the last two passes asked for, only the sizes that this pass asks
-    /// for stay. The same goes for the bytes of the texts and `maxBytes`. `known` comes from another engine.
+    /// that, and clearly more than twice the sizes that one of the last two passes asked for, only the sizes that this pass
+    /// asks for stay. Without the margin, two large screens that take turns would lose their sizes to one new text. The same goes for the bytes and `maxBytes`. `known` comes from another engine.
     package func beginPass(known: TextSizes = TextSizes(), room: Int = capacity) {
         self.known = known
-        if sizes.count > max(Self.minEntries, room, 2 * requests, 2 * lastRequests)
-            || sizes.textBytes > max(Self.maxBytes, 2 * requestBytes, 2 * lastRequestBytes) {
+        if sizes.count > max(room, 2 * max(requests, lastRequests) + Self.minEntries)
+            || sizes.bytes > max(Self.maxBytes, 2 * max(requestBytes, lastRequestBytes) + (1 << 16)) {
             older = sizes
             sizes = TextSizes()
         }
@@ -173,26 +205,53 @@ package final class TextCaches {
     /// The sizes for other engines, each time this engine has shaped twice as many texts as before. The next change
     /// copies a shared table, so that must stay rare. A large table is not shared: it would stay when the view is gone.
     package func share() -> TextSizes? {
-        guard shapeCount >= nextShare, sizes.count <= Self.capacity, sizes.textBytes <= 1 << 20 else { return nil }
-        nextShare = 2 * shapeCount
+        guard shapeCount >= nextShare, 1...Self.capacity ~= sizes.count, sizes.bytes <= 1 << 19 else { return nil }
+        nextShare = max(1, 2 * shapeCount)
         return sizes
     }
 
     package func measure(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
-                                  truncationMode: TextTruncationMode) -> Size2D {
-        requests += 1
-        requestBytes += text.utf8.count
+                         truncationMode: TextTruncationMode) -> Size2D {
+        measured(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode).size
+    }
+
+    package func measured(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
+                          truncationMode: TextTruncationMode) -> MeasuredText {
         let style = TextSizes.Style(font: font, limit: lineLimit, mode: truncationMode)
-        if let hit = sizes.size(of: text, width: maxWidth, style: style) { return hit }
-        if let hit = older.size(of: text, width: maxWidth, style: style) ?? known.size(of: text, width: maxWidth, style: style) {
+        let measured: MeasuredText
+        if let hit = sizes.measured(text, width: maxWidth, style: style) {
+            measured = hit
+        } else if let hit = older.measured(text, width: maxWidth, style: style) ?? known.measured(text, width: maxWidth, style: style) {
+            measured = hit
             sizes.insert(hit, of: text, width: maxWidth, style: style)
-            return hit
+        } else {
+            let layout = layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
+            let shaped = layout.cacheable && text.utf8.count <= Self.maxShapedLength ? layout.shaped(at: maxWidth) : nil
+            measured = MeasuredText(size: layout.size, glyphs: shaped.map { .shaped($0) } ?? (layout.cacheable ? .unknown : .missingFont))
+            shapeCount += 1
+            // A font with a NaN does not equal itself, so no lookup would find the size.
+            if layout.cacheable, style == style { sizes.insert(measured, of: text, width: maxWidth, style: style) }
         }
-        let layout = layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
-        shapeCount += 1
-        // A font with a NaN does not equal itself, so no lookup would find the size.
-        if layout.cacheable, style == style { sizes.insert(layout.size, of: text, width: maxWidth, style: style) }
-        return layout.size
+        requests += 1
+        requestBytes += TextSizes.bytes(of: measured, text)
+        return measured
+    }
+
+    package struct Layout {
+        package let rows: [Row]
+        package let size: Size2D
+        /// False when the font of the text is not there yet.
+        package let cacheable: Bool
+        /// No line ends because of the width, so every width from `size.width` to `noWidth` gives the same rows.
+        let isNatural: Bool
+        /// The width of a text without one.
+        static let noWidth = 1e9
+
+        /// The glyphs of a text that was laid out at `width`. Nil if a frame of the text can need other ones.
+        func shaped(at width: Float?) -> ShapedText? {
+            if isNatural { return ShapedText(rows, height: size.height, minWidth: size.width, maxWidth: Float(Self.noWidth)) }
+            return width.map { ShapedText(rows, height: size.height, minWidth: $0, maxWidth: $0) }
+        }
     }
 
     package struct Row {
@@ -201,8 +260,8 @@ package final class TextCaches {
     }
 
     package func layout(_ text: String, font: FontSpec, width: Float?, limit: Int?,
-                                 mode: TextTruncationMode, spans: [Markdown.Span] = []) -> (rows: [Row], size: Size2D, cacheable: Bool) {
-        let maxWidth = width.flatMap { $0.isFinite ? Double(max(0, $0)) : nil } ?? 1e9
+                                 mode: TextTruncationMode, spans: [Markdown.Span] = []) -> Layout {
+        let maxWidth = width.flatMap { $0.isFinite ? Double(max(0, $0)) : nil } ?? Layout.noWidth
         var (string, cacheable) = attributedStringWithCacheability(text, font: font)
         if !spans.isEmpty {
             let styled = NSMutableAttributedString(attributedString: string)
@@ -219,7 +278,7 @@ package final class TextCaches {
         var rows = [Row]()
         var offset = 0
         var height: CGFloat = 0, widest: CGFloat = 0
-        var constrained = false
+        var constrained = false, truncated = false
         let spacing = CGFloat(font.lineSpacing.isFinite ? max(0, font.lineSpacing) : 0)
         repeat {
             let remaining = source.length - offset
@@ -230,6 +289,7 @@ package final class TextCaches {
             let newline = count > 0 && CharacterSet.newlines.contains(UnicodeScalar(source.character(at: offset + count - 1)) ?? " ")
             if count < remaining && !newline { constrained = true }
             if last && mode != .none && (count < remaining || newline || CTLineGetTypographicBounds(line, nil, nil, nil) > maxWidth) {
+                truncated = true
                 let token = CTLineCreateWithAttributedString(attributedString("…", font: font))
                 let tail = NSMutableAttributedString(attributedString: (string as NSAttributedString)
                     .attributedSubstring(from: NSRange(location: offset, length: remaining)))
@@ -262,7 +322,10 @@ package final class TextCaches {
         } while true
         // Preserve the break width when the layout is replayed by the atlas.
         let measured = constrained && width?.isFinite == true ? maxWidth : min(maxWidth, ceil(widest))
-        return (rows, Size2D(width: Float(measured), height: Float(height)), cacheable)
+        let size = Size2D(width: Float(measured), height: Float(height))
+        // A very large width can get smaller as a `Float`.
+        return Layout(rows: rows, size: size, cacheable: cacheable,
+                      isNatural: !constrained && !truncated && widest <= CGFloat(size.width))
     }
 
     package func attributedString(_ text: String, font: FontSpec) -> CFAttributedString {

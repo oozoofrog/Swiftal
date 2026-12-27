@@ -201,15 +201,17 @@ public struct RenderPrimitive: Equatable, Sendable {
 }
 
 public struct TextRun: Equatable, Sendable {
-    package var spans: [Markdown.Span] = []
+    package var spans: [Markdown.Span] = [] { didSet { glyphs.shaped = nil } }
+    /// Set it last: another text or style needs other glyphs.
+    package var glyphs = RunGlyphs()
     public var scrollGroup: UInt32
     /// See `RenderPrimitive.paintSegment`.
     package var paintSegment: UInt32 = 0
-    public var lineLimit: Int?
-    public var truncationMode: TextTruncationMode
-    public var text: String
+    public var lineLimit: Int? { didSet { glyphs.shaped = nil } }
+    public var truncationMode: TextTruncationMode { didSet { glyphs.shaped = nil } }
+    public var text: String { didSet { glyphs.shaped = nil } }
     public var frame: Rect2D
-    public var font: FontSpec
+    public var font: FontSpec { didSet { glyphs.shaped = nil } }
     public var color: ColorRGBA
     public var alignment: TextAlignment
     public var opacity: Float

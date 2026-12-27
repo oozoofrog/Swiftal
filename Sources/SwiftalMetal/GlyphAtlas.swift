@@ -98,7 +98,7 @@ final class GlyphAtlas {
             }
         }
         /// A full table becomes `older`, and a text that is used again comes back.
-        private var table = [Key: [ShapedLine]](), older = [Key: [ShapedLine]]()
+        private var table = [Key: ShapedText](), older = [Key: ShapedText]()
         private var styles = [Style: UInt32]()
         /// The styles of the last lookups. A row of a list often has two or three.
         private var recent = [(style: Style, number: UInt32)]()
@@ -125,14 +125,14 @@ final class GlyphAtlas {
         }
 
         /// Texts that come back have the larger limit. So two sets of texts that take turns both stay.
-        mutating func lines(for key: Key, limit: Int) -> [ShapedLine]? {
+        mutating func lines(for key: Key, limit: Int) -> ShapedText? {
             if let hit = table[key] { return hit }
             guard let hit = older[key] else { return nil }
             keep(hit, for: key, limit: 2 * limit)
             return hit
         }
 
-        mutating func keep(_ shaped: [ShapedLine], for key: Key, limit: Int) {
+        mutating func keep(_ shaped: ShapedText, for key: Key, limit: Int) {
             if table.count >= limit {
                 swap(&table, &older)
                 // The next texts use the same block again, unless it is much too large.
@@ -141,17 +141,11 @@ final class GlyphAtlas {
             table[key] = shaped
         }
 
-        /// Keeps `limit` texts of a view that showed many more, and no styles that an animated font left behind.
+        /// Keeps `limit` texts of a view that showed many more, and no styles that an animated font left behind. The texts
+        /// never have more than `4 * limit` styles.
         mutating func trim(to limit: Int) {
-            if count > 4 * limit || styles.count > max(256, limit) { self = Lines() }
+            if max(count, styles.count) > 4 * limit { self = Lines() }
         }
-    }
-    fileprivate struct ShapedGlyph {
-        let font: CTFont
-        let glyph: CGGlyph
-        let intrinsicColor: Bool
-        let x: CGFloat
-        let y: CGFloat
     }
     /// The texture of a published page and the places on it. Not the page itself: its lease counts for its own view.
     fileprivate struct Glyphs {
@@ -159,11 +153,6 @@ final class GlyphAtlas {
         let scale: Float
         let entries: [Key: Entry]
         let x, y, shelf, oldSide, oldHeight, drawnHeight: Int
-    }
-    fileprivate struct ShapedLine {
-        let width: CGFloat
-        let baseline: CGFloat
-        let glyphs: [ShapedGlyph]
     }
     private enum Packing: Error { case full, needsColor }
     private var usesRGBA = false
@@ -209,6 +198,8 @@ final class GlyphAtlas {
     private var quads = [GlyphQuad]()
     private var runEnds = [Int]()
     private var lastRuns = [TextRun]()
+    /// The last batch shows a fallback for a font that is not registered yet. It must not be used again.
+    private(set) var hasMissingFont = false
     private var prewarmed = [NumericFontKey: PrewarmedFontTable]()
     private var lastNumericKeys = [NumericFontKey]()
     private var lastNumericTables = [PrewarmedFontTable]()
@@ -335,12 +326,14 @@ final class GlyphAtlas {
             self.scale = CGFloat(scale)
         }
         maxLines = max(Self.minLines, runs.count)
+        lines.trim(to: maxLines)
         var hasOldGlyphs = hasGlyphs
         while true {
             quads.removeAll(keepingCapacity: true)
             runEnds.removeAll(keepingCapacity: true)
             var tables = [PrewarmedFontTable]()
             tables.reserveCapacity(numericKeys.count)
+            hasMissingFont = false
             do {
                 for run in runs {
                     try append(run)
@@ -356,11 +349,8 @@ final class GlyphAtlas {
                     leases.append(WeakLease(lease: next.lease))
                     page = next
                 }
-                lastRuns = runs
-                lastNumericKeys = numericKeys
-                lastNumericTables = tables
+                if !hasMissingFont { (lastRuns, lastNumericKeys, lastNumericTables) = (runs, numericKeys, tables) }
                 isUsed = true
-                lines.trim(to: maxLines)
                 return (quads, runEnds, tables, true)
             } catch Packing.needsColor {
                 // Repack once on the first color glyph. Plain-text pages stay single-channel.
@@ -433,86 +423,71 @@ final class GlyphAtlas {
         if fonts.resolveFont(key.font).cacheable {
             if prewarmed.count >= 64 { prewarmed.removeAll(keepingCapacity: true) }
             prewarmed[key] = result
+        } else {
+            hasMissingFont = true
         }
         return result
     }
 
-    private func shapedLines(for run: TextRun) -> [ShapedLine] {
+    /// Only a text without glyphs from a layout pass is shaped here: one of a `Canvas`, a long one, or one of a scene that
+    /// a client made.
+    private func shaped(_ run: TextRun) -> ShapedText {
+        if let shaped = run.glyphs.shaped, shaped.fits(run.frame.width) {
+            shapedHitCount &+= 1
+            return shaped
+        }
         let key = lines.key(for: run)
         if let hit = lines.lines(for: key, limit: maxLines) {
             shapedHitCount &+= 1
             return hit
         }
         shapeMissCount &+= 1
-        let layout = fonts.layout(run.text, font: run.font, width: run.frame.width,
+        let width = run.frame.width
+        let layout = fonts.layout(run.text, font: run.font, width: width,
                                   limit: run.lineLimit, mode: run.truncationMode, spans: run.spans)
-        let result = layout.rows.map { row in
-            let line = row.line
-            var shapedGlyphs = [ShapedGlyph]()
-            // Plain CF calls: the bridges to Swift arrays and dictionaries cost more than the rest of this loop.
-            let runs = CTLineGetGlyphRuns(line)
-            for index in 0..<CFArrayGetCount(runs) {
-                let shaped = Unmanaged<CTRun>.fromOpaque(CFArrayGetValueAtIndex(runs, index)!).takeUnretainedValue()
-                let count = CTRunGetGlyphCount(shaped)
-                guard count > 0 else { continue }
-                let key = Unmanaged.passUnretained(kCTFontAttributeName).toOpaque()
-                let actual = Unmanaged<CTFont>.fromOpaque(CFDictionaryGetValue(CTRunGetAttributes(shaped), key)!)
-                    .takeUnretainedValue()
-                let intrinsic = CTFontGetSymbolicTraits(actual).contains(.traitColorGlyphs)
-                shapedGlyphs.reserveCapacity(shapedGlyphs.count + count)
-                withUnsafeTemporaryAllocation(of: CGGlyph.self, capacity: count) { glyphs in
-                    withUnsafeTemporaryAllocation(of: CGPoint.self, capacity: count) { positions in
-                        CTRunGetGlyphs(shaped, CFRange(), glyphs.baseAddress!)
-                        CTRunGetPositions(shaped, CFRange(), positions.baseAddress!)
-                        for i in 0..<count {
-                            shapedGlyphs.append(ShapedGlyph(font: actual, glyph: glyphs[i], intrinsicColor: intrinsic,
-                                                            x: positions[i].x, y: positions[i].y))
-                        }
-                    }
-                }
-            }
-            return ShapedLine(width: row.width, baseline: row.baseline - CGFloat(layout.size.height) / 2,
-                              glyphs: shapedGlyphs)
-        }
-        if layout.cacheable { lines.keep(result, for: key, limit: maxLines) }
-        return result
+        let shaped = ShapedText(layout.rows, height: layout.size.height, minWidth: width, maxWidth: width)
+        if layout.cacheable { lines.keep(shaped, for: key, limit: maxLines) } else { hasMissingFont = true }
+        return shaped
     }
 
     var keptLines: Int { lines.count }
 
     private func append(_ run: TextRun) throws {
-        for shaped in shapedLines(for: run) {
-            try append(shaped, in: run)
-        }
-    }
-
-    private func append(_ shaped: ShapedLine, in run: TextRun) throws {
-        let slack = CGFloat(run.frame.width) - shaped.width
-        let alignment: CGFloat = switch run.alignment {
-        case .leading: 0
-        case .center: slack / 2
-        case .trailing: slack
-        }
-        let left = CGFloat(run.frame.x) + alignment
-        let baseline = CGFloat(run.frame.midY) + shaped.baseline
+        let shaped = shaped(run)
         let color = run.color.opacity(run.opacity).simd
         let clip = run.clipRect.vector
         let scaleFloat = Float(scale)
-        for item in shaped.glyphs {
-            let intrinsic = item.intrinsicColor
-            if intrinsic && !usesRGBA { throw Packing.needsColor }
-            let entry = try place(Key(font: item.font, glyph: item.glyph))
-            guard entry.offset.z > 0 else { continue }
-            let px = ((left + item.x) * scale).rounded()
-            let py = ((baseline - item.y) * scale).rounded()
-            let frame = (entry.offset + SIMD4(Float(px), Float(py), 0, 0)) / scaleFloat
-            // Crop in content coordinates before applying the stationary viewport clip.
-            let crop = Rect2D(x: frame.x, y: frame.y, width: frame.z, height: frame.w).intersected(with: run.frame).vector
-            guard crop.z > 0, crop.w > 0 else { continue }
-            let ratio = SIMD4(entry.uv.z, entry.uv.w, entry.uv.z, entry.uv.w) / SIMD4(frame.z, frame.w, frame.z, frame.w)
-            let uv = entry.uv + (crop - frame) * ratio
-            quads.append(GlyphQuad(frame: crop, clip: clip, color: intrinsic ? SIMD4(1, 1, 1, color.w) : color,
-                                   uv: uv, scrollGroup: min(run.scrollGroup, 0xFFFF), intrinsicColor: intrinsic ? 1 : 0))
+        try shaped.withGlyphs { glyphs in
+            guard let first = glyphs.first else { return }
+            var next = 0, faceIndex = first.face, face = shaped.face(first.face)
+            for index in 0..<shaped.lineCount {
+                let line = shaped.line(index)
+                let slack = CGFloat(run.frame.width) - line.width
+                let alignment: CGFloat = switch run.alignment {
+                case .leading: 0
+                case .center: slack / 2
+                case .trailing: slack
+                }
+                let left = CGFloat(run.frame.x) + alignment
+                let baseline = CGFloat(run.frame.midY) + line.baseline
+                for item in glyphs[next..<line.end] {
+                    if item.face != faceIndex { (faceIndex, face) = (item.face, shaped.face(item.face)) }
+                    if face.hasColor && !usesRGBA { throw Packing.needsColor }
+                    let entry = try place(Key(font: face.font, glyph: item.glyph))
+                    guard entry.offset.z > 0 else { continue }
+                    let px = ((left + item.x) * scale).rounded()
+                    let py = ((baseline - item.y) * scale).rounded()
+                    let frame = (entry.offset + SIMD4(Float(px), Float(py), 0, 0)) / scaleFloat
+                    // Crop in content coordinates before applying the stationary viewport clip.
+                    let crop = Rect2D(x: frame.x, y: frame.y, width: frame.z, height: frame.w).intersected(with: run.frame).vector
+                    guard crop.z > 0, crop.w > 0 else { continue }
+                    let ratio = SIMD4(entry.uv.z, entry.uv.w, entry.uv.z, entry.uv.w) / SIMD4(frame.z, frame.w, frame.z, frame.w)
+                    let uv = entry.uv + (crop - frame) * ratio
+                    quads.append(GlyphQuad(frame: crop, clip: clip, color: face.hasColor ? SIMD4(1, 1, 1, color.w) : color,
+                                           uv: uv, scrollGroup: min(run.scrollGroup, 0xFFFF), intrinsicColor: face.hasColor ? 1 : 0))
+                }
+                next = line.end
+            }
         }
     }
 

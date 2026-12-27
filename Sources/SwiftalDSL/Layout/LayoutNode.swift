@@ -302,15 +302,17 @@ final class TextSizer {
         return measurer.measure(text, font: font, maxWidth: maxWidth)
     }
 
-    func size(of text: String, spans: [Markdown.Span], font: FontSpec, maxWidth: Float?, lineLimit: Int?,
-              truncationMode: TextTruncationMode) -> Size2D {
+    func measured(_ text: String, spans: [Markdown.Span], font: FontSpec, maxWidth: Float?, lineLimit: Int?,
+                  truncationMode: TextTruncationMode) -> MeasuredText {
         if !spans.isEmpty {
-            return caches.layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode, spans: spans).size
+            return MeasuredText(size: caches.layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode,
+                                                    spans: spans).size)
         }
         if isCoreText {
-            return caches.measure(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode)
+            return caches.measured(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode)
         }
-        return measurer.measure(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode)
+        return MeasuredText(size: measurer.measure(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit,
+                                                   truncationMode: truncationMode))
     }
 
     func fixedCellMetrics(for font: FontSpec) -> CoreTextMeasurer.FixedCellMetrics { caches.fixedCellMetrics(for: font) }
@@ -325,9 +327,9 @@ final class TextNode: LeafNode {
     let lineLimit: Int?
     let truncationMode: TextTruncationMode
     let sizer: TextSizer
-    /// Size without a line break. It holds for every width that the text fits into.
-    private var natural: Size2D?
-    private var last: (width: Float?, size: Size2D)?
+    /// The text without a line break. It holds for every width that the text fits into.
+    private var natural: MeasuredText?
+    private var last: (width: Float?, measured: MeasuredText)?
 
     init(id: UInt64, text: String, spans: [Markdown.Span] = [], font: FontSpec, color: ColorRGBA, alignment: TextAlignment,
          lineLimit: Int?, truncationMode: TextTruncationMode, sizer: TextSizer) {
@@ -345,17 +347,36 @@ final class TextNode: LeafNode {
     /// Single-line ideal size, wrapping only when a finite width smaller than the ideal is proposed.
     override func immediateSize(_ proposal: ProposedSize) -> Size2D {
         let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
-        if let natural, width.map({ $0 >= natural.width }) ?? true { return natural }
-        if let last, last.width == width { return last.size }
-        let size = sizer.size(of: text, spans: spans, font: font, maxWidth: width, lineLimit: lineLimit,
-                              truncationMode: truncationMode)
+        if let natural, width.map({ $0 >= natural.size.width }) ?? true { return natural.size }
+        if let last, last.width == width { return last.measured.size }
+        return measure(at: width).size
+    }
+
+    private func measure(at width: Float?) -> MeasuredText {
+        let measured = sizer.measured(text, spans: spans, font: font, maxWidth: width, lineLimit: lineLimit,
+                                      truncationMode: truncationMode)
         // Wrapped text is as wide as its proposal. A line limit can cut the text at a line break of its own.
-        if sizer.isCoreText, lineLimit == nil, width.map({ size.width < $0 }) ?? true {
-            natural = size
+        if sizer.isCoreText, lineLimit == nil, width.map({ measured.size.width < $0 }) ?? true {
+            natural = measured
         } else {
-            last = (width, size)
+            last = (width, measured)
         }
-        return size
+        return measured
+    }
+
+    /// The glyphs of the text in its frame. Nil for a text that the renderer has to shape.
+    private var shaped: ShapedText? {
+        for measured in [natural, last?.measured] {
+            switch measured?.glyphs {
+            case .shaped(let shaped) where shaped.fits(frame.width): return shaped
+            case .missingFont: return nil
+            default: break
+            }
+        }
+        guard sizer.isCoreText, spans.isEmpty, frame.width.isFinite, text.utf8.count <= TextCaches.maxShapedLength else {
+            return nil
+        }
+        return measure(at: frame.width).shaped.flatMap { $0.fits(frame.width) ? $0 : nil }
     }
 
     override func paint(_ emitter: Emitter) {
@@ -371,6 +392,7 @@ final class TextNode: LeafNode {
             nodeID: id, scrollGroup: emitter.space, lineLimit: lineLimit, truncationMode: truncationMode
         )
         run.spans = spans
+        run.glyphs.shaped = shaped
         emitter.textRuns.append(run)
     }
 }

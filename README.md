@@ -493,7 +493,7 @@ let json = try JSONEncoder().encode(report) // Codable for telemetry logs or CI 
 
 - **Instruments profiling**: Swiftal emits `OSSignposter` intervals under subsystem `"Swiftal"`, category `.pointsOfInterest` (`Layout`, `Prepare`, `NextDrawable`, `Encode`, `GPU`, `SceneSubmit`, `VsyncTick`), guarded by `poster.isEnabled` for near-zero overhead when detached.
 - **Process truth**: `SwiftalProcessProbe.sample()` reads `proc_pid_rusage(RUSAGE_INFO_V4)` in a single syscall (`userSeconds`, `systemSeconds`, `instructions`, `cycles`, `interruptWakeups`, `physicalFootprintMB`).
-- **Cached text pipeline**: Each engine's layout pass caches fonts and text measurements, `GlyphAtlas` caches both whole `TextRun` batches and per-run shaped `CTLine` glyphs, and `FrameBuffers` skips GPU buffer uploads when text runs are unchanged.
+- **Cached text pipeline**: The layout pass of an engine shapes each text once. It caches the size together with the glyphs and sends the glyphs to the renderer with the `TextRun`. `GlyphAtlas` shapes only the other texts (`Canvas`, texts above 256 UTF-8 bytes, Markdown spans, scenes that a client makes) and caches whole `TextRun` batches. `FrameBuffers` skips GPU buffer uploads when text runs are unchanged.
 
 ---
 

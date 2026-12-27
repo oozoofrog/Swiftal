@@ -431,8 +431,8 @@ final class FrameBuffers {
             }
             glyphCount = batch.quads.count
             runGlyphEnds = batch.runEnds
-            lastRuns = scene.textRuns
-            lastNumericKeys = numericKeys
+            lastRuns = atlas.hasMissingFont ? [] : scene.textRuns
+            lastNumericKeys = atlas.hasMissingFont ? [] : numericKeys
             numericTables = batch.numericTables
             if current !== next { numeric.invalidate() }
             current = next

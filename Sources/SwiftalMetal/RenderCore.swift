@@ -44,7 +44,11 @@ actor RenderCore {
     private var lastPresentedClock = 0.0
     private(set) lazy var quietPost = thread.makeQuietPost()
 
-    private var input = RenderInput()
+    private(set) var input = RenderInput()
+    /// A scene that the main actor did not submit yet. `input` contains it, or gets it with the next value from main.
+    private var early: ReadyScene?
+    /// A scene up to this serial waits for the main actor.
+    private var heldSerial: UInt64 = 0
     private(set) var atlas = GlyphAtlas()
     private var frameTap: PreviewFrameTap?
     private var surfaceTap: PreviewSurfaceTap?
@@ -90,6 +94,10 @@ actor RenderCore {
         close()
     }
 
+    func follow(_ scenes: AsyncStream<EarlyScene>) async {
+        for await next in scenes { receive(next) }
+    }
+
     func followBell() async {
         for await _ in bell.rings {
             if isClosed { break }
@@ -110,6 +118,7 @@ actor RenderCore {
     @inline(never) private func close() {
         input.surface?.link.invalidate()
         input = RenderInput()
+        early = nil
         followStreams()
         frameTap = nil
         surfaceTap = nil
@@ -121,9 +130,40 @@ actor RenderCore {
 
     private func receive(_ next: RenderInput) {
         guard next.revision > input.revision else { return }
+        // The early scene knows only the streams of its pass, so look at them when it comes and when it goes.
+        let hadEarly = early != nil
+        if let early, early.serial > next.serial {
+            var next = next
+            if next.revision >= early.revision { next.show(early, serial: early.serial) }
+            use(next, lookAtStreams: true)
+        } else {
+            early = nil
+            use(next, lookAtStreams: hadEarly)
+        }
+    }
+
+    /// Shows a scene of the layout while the main actor is busy. Main submits it later with everything that belongs to it.
+    @inline(never) private func receive(_ next: EarlyScene) {
+        switch next {
+        case .hold(let serial):
+            heldSerial = max(heldSerial, serial)
+            // A scene that a frame can show already stays, as if main had submitted it just before.
+            if let early, early.serial <= serial, early.serial != input.serial { self.early = nil }
+        case .show(let next):
+            guard next.serial > max(input.serial, heldSerial), !isClosed else { return }
+            early = next
+            // What main sent before the pass is still on its way and brings the scene along.
+            guard input.revision >= next.revision else { return }
+            var latest = input
+            latest.show(next, serial: next.serial)
+            use(latest, lookAtStreams: true)
+        }
+    }
+
+    private func use(_ next: RenderInput, lookAtStreams: Bool) {
         let old = input
         input = next
-        if old.drawRevision != next.drawRevision { dirty = true }
+        if old.drawRevision != next.drawRevision || old.serial != next.serial { dirty = true }
         if old.surface?.link !== next.surface?.link {
             old.surface?.link.invalidate()
             next.surface?.attach()
@@ -131,7 +171,10 @@ actor RenderCore {
             pacer = FramePacer()
         }
         if old.effectEnds != next.effectEnds { dropIntermediates() }
-        if old.streamRevision != next.streamRevision { followStreams() }
+        if old.streamRevision != next.streamRevision
+            || (lookAtStreams && (old.streams.keys != next.streams.keys || old.numericStreams.keys != next.numericStreams.keys)) {
+            followStreams()
+        }
         if old.preview !== next.preview || old.surfacePreview !== next.surfacePreview {
             previewRetry?.cancel()
             previewRetry = nil

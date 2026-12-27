@@ -228,8 +228,20 @@ updateLabel()
 
 ### Do not occupy the main actor
 
-**Runtime:** A scene is published by a main-actor job. Swiftal cannot show a new scene while another main-actor job
-runs. `NSApplication.run()`, `NSAlert.runModal()` and similar nested loops are such a job if a `Task` or a top-level `await` starts
+**Runtime:** A scene is published by a main-actor job. While another main-actor job runs, Swiftal calls no callback and
+input works on the old scene. A frame can show a new scene in that time only if its layout pass has started. When more
+work follows your last write in the same turn, call `startLayout()` first:
+
+```swift
+total.value = newTotal
+host.engine.startLayout()
+rebuildIndex()  // long work on the main actor
+```
+
+A scene waits for the main actor in every case if the engine has an `onScenePublished` callback, if the scene comes from
+`update` or `buildScene`, while a native text editor is open, and with `usesWindowCompositor`.
+
+`NSApplication.run()`, `NSAlert.runModal()` and similar nested loops are such a job if a `Task` or a top-level `await` starts
 them. Call them from an event handler or from synchronous top-level code.
 
 ```swift

@@ -422,3 +422,200 @@ struct PublishingTests {
         #expect(consumer.calls == calls)
     }
 }
+
+/// Tells what the pass prepares before the engine publishes it.
+private final class EarlyConsumer: EarlySceneConsumer {
+    struct Prepared: Sendable {
+        let text: String?, serial: UInt64, isEarly: Bool, time: SuspendingClock.Instant
+    }
+    let log = BodyLog<Prepared>()
+    private(set) var submitted: [UInt64?] = []
+    private(set) var held: [UInt64] = []
+    private var serial: UInt64 = 0
+
+    func reservePlace() -> ScenePlace {
+        serial += 1
+        return ScenePlace(serial: serial) { [log, serial] scene, _, _, isEarly in
+            let prepared = Prepared(text: scene.textRuns.first?.text, serial: serial, isEarly: isEarly, time: .now)
+            log.append(prepared)
+            return prepared
+        }
+    }
+    func submit(_ prepared: any Sendable, at place: ScenePlace) {
+        #expect((prepared as? Prepared)?.serial == place.serial)
+        submitted.append(place.serial)
+    }
+    func submit(scene: RenderScene) { submitted.append(nil) }
+    func holdScene(at place: ScenePlace) { held.append(place.serial) }
+    func registerStream(_ stream: GPURingStream) {}
+    /// Texts that a frame can show before main publishes them.
+    func early() async -> [String?] { await log.finish().filter(\.isEarly).map(\.text) }
+}
+
+private struct Map: SwiftalView {
+    let value: Signal<Int>
+    var body: some SwiftalView { TransformGroup(id: "map") { Text("v\(value.value)") } }
+}
+
+@MainActor @Suite("Scenes that do not wait for the main actor", .timeLimit(.minutes(1)))
+struct EarlySceneTests {
+    private let value = Signal(0), deck = Signal(0), consumer = EarlyConsumer()
+
+    private func engine(gate: Gate? = nil) async -> SwiftalEngine {
+        let engine = makeEngine(Deck(value: value, deck: deck, gate: gate), consumer: consumer)
+        gate?.open()
+        engine.invalidate()
+        await engine.waitUntilIdle()
+        await gate?.arrival()
+        return engine
+    }
+
+    @Test func aStartedPassEndsWhileMainIsBusy() async throws {
+        let engine = await engine()
+        value.value = 1
+        engine.startLayout()
+        engine.startLayout()
+        usleep(300_000)
+        let end = SuspendingClock.now
+        value.value = 2  // too late for the pass that runs
+        await engine.waitUntilIdle()
+
+        #expect(engine.latestScene?.textRuns.first?.text == "v2 d0")
+        #expect(engine.layoutPassCount == 3)
+        #expect(consumer.submitted == [1, 2, 3] && consumer.held.isEmpty)
+        let log = await consumer.log.finish()
+        #expect(log.map(\.text) == ["v0 d0", "v1 d0", "v2 d0"])
+        #expect(log.map(\.isEarly) == [true, true, true])
+        try #require(log.count == 3)
+        #expect(log[1].time < end && log[2].time > end)
+    }
+
+    @Test func onlyScenesThatStandAloneComeEarly() async {
+        let engine = await engine()
+        await engine.update { value.value = 1 } apply: { commit in _ = commit() }
+        engine.onScenePublished = { _ in }
+        value.value = 2
+        await engine.waitUntilIdle()
+        engine.onScenePublished = nil
+        engine.hostFollowsScenes = true
+        value.value = 3
+        await engine.waitUntilIdle()
+        engine.hostFollowsScenes = false
+        engine.withBatchedUpdates {
+            value.value = 4
+            engine.startLayout()
+        }
+        await engine.waitUntilIdle()
+
+        #expect(consumer.submitted == [1, 2, 3, 4, 5] && consumer.held.isEmpty)
+        #expect(await consumer.early() == ["v0 d0", "v4 d0"])
+        #expect(engine.layoutPassCount == 5)
+    }
+
+    /// The new consumer needs the pan of the old one, and only main can send it.
+    @Test func aNewConsumerGetsItsStateFirst() async {
+        let second = EarlyConsumer()
+        let engine = makeEngine(Map(value: value), consumer: consumer)
+        engine.invalidate()
+        await engine.waitUntilIdle()
+        engine.setTransform(GroupTransform(offset: Point2D(x: 5, y: 0)), forGroup: "map")
+        engine.attach(consumer: second)
+        await engine.waitUntilIdle()
+        value.value = 1
+        await engine.waitUntilIdle()
+
+        #expect(second.submitted == [1, 2])
+        #expect(await second.early() == ["v1"])
+    }
+
+    /// Something that belongs to main can also start while a pass runs.
+    @Test func aRunningPassIsHeld() async {
+        let gate = Gate(), second = EarlyConsumer()
+        let engine = await engine(gate: gate)
+        func pass(_ next: Int, _ change: () async -> Void) async {
+            value.value = next
+            await gate.arrival()
+            await change()
+            gate.open()
+            await engine.waitUntilIdle()
+        }
+        await pass(1) { engine.onScenePublished = { _ in } }
+        engine.onScenePublished = nil
+        await pass(2) { engine.hostFollowsScenes = true }
+        engine.hostFollowsScenes = false
+        #expect(consumer.held == [2, 3] && consumer.submitted == [1, 2, 3])
+        await pass(3) {
+            engine.attach(consumer: second)
+            gate.open()  // the pass for the new consumer
+        }
+        // The old consumer would never hear of the scene again.
+        #expect(consumer.held == [2, 3, 4] && consumer.submitted == [1, 2, 3])
+        #expect(second.submitted == [nil, 1] && second.held.isEmpty)
+    }
+
+    @Test func anUpdateDropsAStartedPass() async {
+        let engine = await engine()
+        value.value = 1
+        engine.startLayout()
+        await engine.update { deck.value = 1 } apply: { commit in
+            #expect(engine.latestScene?.textRuns.first?.text == "v0 d0")
+            #expect(commit().textRuns.first?.text == "v1 d1")
+        }
+        await engine.waitUntilIdle()
+        #expect(consumer.held == [2] && consumer.submitted == [1, 3])
+        #expect(engine.layoutPassCount == 3)
+    }
+
+    /// A value that a write replaced ends together with the pass, in the middle of the publish. Its end can start a pass.
+    /// The passes of other engines also hold the values of all signals, so this needs a process without them.
+    @Test func aReplacedValueCannotStartAPassDuringAPublish() async {
+        await #expect(processExitsWith: .success) { @MainActor in
+            final class Last: Sendable {
+                let action: @MainActor @Sendable () -> Void
+                init(_ action: @escaping @MainActor @Sendable () -> Void) { self.action = action }
+                deinit { MainActor.assumeIsolated { action() } }
+            }
+            let scenes = EarlySceneTests(), gate = Gate(), engine = await scenes.engine(gate: gate)
+            let value = scenes.value
+            var ends = 0
+            let last = Signal<Last?>(nil)
+            last.value = Last {
+                ends += 1
+                value.value = 2
+                engine.startLayout()
+            }
+            value.value = 1
+            engine.startLayout()
+            await gate.arrival()
+            last.value = nil
+            #expect(ends == 0)
+            gate.open(2)
+            await engine.waitUntilIdle()
+            #expect(ends == 1 && scenes.consumer.submitted == [1, 2, 3])
+            #expect(engine.latestScene?.textRuns.first?.text == "v2 d0")
+        }
+    }
+
+    /// The same as `aTaskStartedInBodyDoesNotKeepTheSceneAlive`, for a pass that `startLayout()` started.
+    @Test func aTaskOfAStartedPassDoesNotKeepTheSceneAlive() async {
+        await #expect(processExitsWith: .success) { @MainActor in
+            final class Payload: Sendable {}
+            weak var shown: Payload?
+            let (stream, continuation) = AsyncStream.makeStream(of: Void.self)
+            do {
+                let payload = Payload()
+                shown = payload
+                let engine = SwiftalEngine {
+                    let _ = Task { for await _ in stream {} }
+                    Text("a").onTap { _ = payload }
+                }
+                engine.invalidate()
+                engine.startLayout()
+                await engine.waitUntilIdle()
+                #expect(shown != nil && engine.layoutPassCount == 1)
+            }
+            #expect(shown == nil)
+            continuation.finish()
+        }
+    }
+}

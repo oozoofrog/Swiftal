@@ -278,6 +278,10 @@ scene. `commit()` publishes the new scene and returns it. If `apply` does not ca
 old scene and viewport stay. Overlapping updates run in order.
 `waitUntilIdle()` suspends until all scheduled passes and updates are done.
 
+A pass starts when the main actor is free. If long work follows your last write in the same turn, call
+`host.engine.startLayout()` before that work. The pass then runs at once and the new scene appears while the main
+actor is still busy. Callbacks and input follow when it is free.
+
 ## Text input and Markdown
 
 Use a stable, unique ID for each field. Bind the source string through

@@ -5,7 +5,7 @@ import SwiftalCore
 
 /// Pure-Metal AppKit view. Every callback below is invoked on the main thread (AppKit event delivery).
 @MainActor
-public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
+public final class SwiftalMetalView: NSView, SwiftalSceneConsumer, EarlySceneConsumer {
     public nonisolated let renderer: MetalBackgroundRenderer
     public var onViewportChange: ((Size2D, Float) -> Void)? {
         didSet { lastSize = nil; updateViewport() }
@@ -104,6 +104,9 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer {
     public func beginUpdate() { renderer.beginUpdate() }
     public func endUpdate() { renderer.endUpdate() }
     public func submit(scene: RenderScene) { renderer.submit(scene: scene) }
+    package func reservePlace() -> ScenePlace { renderer.reservePlace() }
+    package func submit(_ prepared: any Sendable, at place: ScenePlace) { renderer.submit(prepared, at: place) }
+    package func holdScene(at place: ScenePlace) { renderer.holdScene(at: place) }
     public func playScrollTransition(_ transition: ScrollTransition) {
         renderer.playScrollTransition(transition)
     }

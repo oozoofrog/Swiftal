@@ -614,6 +614,30 @@ public protocol SwiftalSceneConsumer: AnyObject, Sendable {
     func setDebugDepthBuffer(_ enabled: Bool, forViewport id: String)
 }
 
+/// The place of the scene of one layout pass in its consumer.
+package struct ScenePlace: Sendable {
+    /// A later scene has a higher number.
+    package let serial: UInt64
+    /// The pass calls it once, outside the main actor, with all streams of the scene. With `isEarly` a frame can show the
+    /// scene at once. The result goes to `submit(_:at:)`.
+    package let prepare: @Sendable (RenderScene, [GPURingStream], [GPUNumericStream], _ isEarly: Bool) -> any Sendable
+
+    package init(serial: UInt64, prepare: @escaping @Sendable (RenderScene, [GPURingStream], [GPUNumericStream], _ isEarly: Bool) -> any Sendable) {
+        self.serial = serial
+        self.prepare = prepare
+    }
+}
+
+/// A consumer that prepares a scene in its layout pass and can draw it while the main actor is busy.
+@MainActor
+package protocol EarlySceneConsumer: SwiftalSceneConsumer {
+    func reservePlace() -> ScenePlace
+    /// Takes the place of `submit(scene:)`, together with the calls that belong to the scene.
+    func submit(_ prepared: any Sendable, at place: ScenePlace)
+    /// From now on the scene of `place` waits for `submit(_:at:)`. A frame can show it already.
+    func holdScene(at place: ScenePlace)
+}
+
 /// Per-frame transform and phosphor intensity for the rendered content.
 /// Clear color and interaction coordinates remain in the original viewport.
 public struct CRTEnvelope: Hashable, Sendable {

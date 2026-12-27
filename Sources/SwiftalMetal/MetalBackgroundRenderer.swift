@@ -70,7 +70,7 @@ public struct OffscreenBenchmark: Sendable {
 /// Owns the state of one view on the main actor and answers every question about it there. After each change it sends the
 /// whole state to a `RenderCore`, which draws on the thread of the view and never waits for the main actor.
 @MainActor
-public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
+public final class MetalBackgroundRenderer: SwiftalSceneConsumer, EarlySceneConsumer {
     typealias CRTControls = RenderCore.CRTControls
     typealias Uniforms = RenderCore.Uniforms
 
@@ -78,9 +78,14 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
     nonisolated public let context: SwiftalMetalContext
     nonisolated let core: RenderCore
     private let inputs: AsyncStream<SentInput>.Continuation
+    /// Layout passes send their scenes here.
+    private let earlyScenes: AsyncStream<EarlyScene>.Continuation
     private var input = RenderInput()
     private var updates = 0, changed = false
     private var tracksGlass = false
+    private var lastSerial: UInt64 = 0
+    /// `RenderCore` does not know the pointer, because the scene did not show it.
+    private var isPointerNew = false
     /// A newer CRT transition or envelope cancels the completion of the older one.
     private var generation: UInt64 = 0
     /// Bumped per camera / layer id so a newer request cancels an older flight's completion.
@@ -109,15 +114,21 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
         // Each value replaces an older one that the render thread did not read yet.
         let (inputs, inputSink) = AsyncStream<SentInput>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.inputs = inputSink
+        let (scenes, sceneSink) = AsyncStream<EarlyScene>.makeStream(bufferingPolicy: .bufferingNewest(2))
+        earlyScenes = sceneSink
         input.textures = context.textures.table
         context.add(core)
         context.textures.add(self)
         // Detached: a plain task would start on the main actor and wait for it.
         Task.detached(executorPreference: core.taskExecutor, priority: .high) { await core.follow(inputs) }
+        Task.detached(executorPreference: core.taskExecutor, priority: .high) { await core.follow(scenes) }
         Task.detached(executorPreference: core.taskExecutor, priority: .high) { await core.followBell() }
     }
 
-    deinit { inputs.finish() }
+    deinit {
+        inputs.finish()
+        earlyScenes.finish()
+    }
 
     // MARK: Changes
 
@@ -244,9 +255,12 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
     }
 
     public func setScrollOffsetY(_ offset: Float) {
+        let value = min(input.scene?.scrollOverflow ?? 0, max(0, offset))
+        // The engine sends the offsets, the focus and the transforms again with each scene. An equal value needs no frame.
+        guard input.presentation.scroll != nil || input.presentation.offset != value else { return }
         change { state in
             state.presentation.scroll = nil
-            state.presentation.offset = min(state.scene?.scrollOverflow ?? 0, max(0, offset))
+            state.presentation.offset = value
         }
     }
 
@@ -266,11 +280,14 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
 
     /// Scrolls region `id` without a layout pass. Offsets are clamped to the region's content.
     public func setScrollOffset(_ offset: Point2D, forRegion id: String) {
+        let region = input.scene?.effectiveScrollRegions.first { $0.id == id }
+        let value = region?.clamp(offset) ?? Point2D(x: max(0, offset.x), y: max(0, offset.y))
+        let isPrimary = region != nil && region?.id == input.scene?.primaryScrollRegion?.id
+        guard input.presentation.offsets[id] != value
+            || (isPrimary && (input.presentation.scroll != nil || input.presentation.offset != value.y)) else { return }
         change { state in
-            let region = state.scene?.effectiveScrollRegions.first { $0.id == id }
-            let value = region?.clamp(offset) ?? Point2D(x: max(0, offset.x), y: max(0, offset.y))
             state.presentation.offsets[id] = value
-            if let region, region.id == state.scene?.primaryScrollRegion?.id {
+            if isPrimary {
                 state.presentation.scroll = nil
                 state.presentation.offset = value.y
             }
@@ -287,10 +304,10 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
 
     /// Pans / zooms transform group `id` on the GPU with zero layout passes.
     public func setTransform(_ transform: GroupTransform, forGroup id: String) {
-        change { state in
-            let declared = state.scene?.transformRegions.first { $0.id == id }?.declared
-            state.presentation.transforms[id] = TransformOverride(value: transform, declared: declared)
-        }
+        let declared = input.scene?.transformRegions.first { $0.id == id }?.declared
+        let value = TransformOverride(value: transform, declared: declared)
+        guard input.presentation.transforms[id] != value else { return }
+        change { $0.presentation.transforms[id] = value }
     }
 
     /// Resolved coordinate spaces of the submitted scene at the current time.
@@ -304,11 +321,9 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
     }
 
     public func setFocus(id: String?) {
-        change { state in
-            state.presentation.focus = id.flatMap { key in
-                state.scene?.accessibilityNodes.first { $0.focusID == key && $0.isEnabled }
-            }
-        }
+        let focus = id.flatMap { key in input.scene?.accessibilityNodes.first { $0.focusID == key && $0.isEnabled } }
+        guard input.presentation.focus != focus else { return }
+        change { $0.presentation.focus = focus }
     }
 
     // MARK: CRT
@@ -369,12 +384,15 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
         let value = Self.pointerValue(point, pressed)
         guard input.presentation.glassPointer != value else { return }
         // A scene that does not show the pointer needs no frame. The next change takes the value along.
-        if tracksGlass || input.scene?.particleAttraction != nil {
+        if input.scene.map(showsPointer) == true {
             change { $0.presentation.glassPointer = value }
         } else {
             input.presentation.glassPointer = value
+            isPointerNew = true
         }
     }
+
+    private func showsPointer(_ scene: RenderScene) -> Bool { tracksGlass || scene.particleAttraction != nil }
 
     private static func pointerValue(_ point: Point2D?, _ pressed: Bool) -> SIMD4<Float> {
         guard let point, point.x.isFinite, point.y.isFinite else { return .zero }
@@ -383,60 +401,38 @@ public final class MetalBackgroundRenderer: SwiftalSceneConsumer {
 
     // MARK: Scene
 
-    public func submit(scene: RenderScene) {
-        var tracksGlass = false
-        let animated = scene.animatedPrimitiveCount
-        let end = scene.primitives.reduce(0.0) { end, item -> Double in
-            if item.requiresBackdrop { tracksGlass = true }
-            if item.motion.isAnimated { return .infinity }
-            guard let fx = item.effect, fx.needsAnimationFrames else { return end }
-            return fx.duration > 0 ? max(end, fx.startTime + Double(fx.duration)) : .infinity
-        }
-        // Inspect weights only on submission, never on the display-link path.
-        var inkViewports: [String: Bool] = [:]
-        for instance in scene.meshes3D where !instance.debugDepth {
-            let mesh = instance.mesh
-            guard let ink = mesh.reliefInk, ink.isEnabled, ink.animated, mesh.triangleCount > 0 else { continue }
-            if let glow = ink.anchoredParameters, glow.x == 0 || glow.y == 0 { continue }
-            guard inkViewports[instance.viewportID] == nil,
-                  let viewport = scene.viewports3D.first(where: { $0.id == instance.viewportID }),
-                  mesh.indices.contains(where: { index in
-                      Int(index) < mesh.vertices.count && mesh.vertices[Int(index)].emissive > 0
-                  }) else { continue }
-            inkViewports[instance.viewportID] = viewport.debugDepthBuffer
-        }
+    public func submit(scene: RenderScene) { submit(ReadyScene(scene, serial: nextSerial())) }
+
+    package func submit(_ prepared: any Sendable, at place: ScenePlace) {
+        if let next = prepared as? ReadyScene { submit(next) }
+    }
+
+    private func submit(_ next: ReadyScene) {
         SwiftalSignpost.event("SceneSubmit")
-        self.tracksGlass = tracksGlass
-        change { state in
-            state.animationEnd = end
-            state.inkViewports = inkViewports
-            state.presentation.offset = min(state.presentation.offset, scene.scrollOverflow)
-            state.presentation.scroll = state.presentation.scroll?.clamped(to: scene.scrollOverflow)
-            for region in scene.effectiveScrollRegions {
-                if let offset = state.presentation.offsets[region.id] {
-                    state.presentation.offsets[region.id] = region.clamp(offset)
-                }
-            }
-            for region in scene.transformRegions {
-                guard var o = state.presentation.transforms[region.id] else { continue }
-                if o.declared == nil {
-                    o.declared = region.declared
-                    state.presentation.transforms[region.id] = o
-                } else if o.declared != region.declared {
-                    state.presentation.transforms[region.id] = nil
-                }
-            }
-            if let id = state.presentation.focus?.focusID {
-                state.presentation.focus = scene.accessibilityNodes.first { $0.focusID == id && $0.isEnabled }
-            }
-            if scene.has3D || !state.presentation.spatial.isEmpty {
-                state.presentation.spatial.reconcile(with: scene, at: GPUMotionClock.now())
-            }
-            state.scene = scene
-            state.serial &+= 1
-            state.animatedPrimitiveCount = animated
+        tracksGlass = next.tracksGlass
+        // Another scene can come between the start and the end of a pass. The last one that main submits stays.
+        let serial = next.serial > input.serial ? next.serial : nextSerial()
+        // `RenderCore` draws a frame for a new serial, so it needs none for a scene that it has already.
+        change(needsFrame: isPointerNew && showsPointer(next.scene)) { $0.show(next, serial: serial) }
+        isPointerNew = false
+    }
+
+    private func nextSerial() -> UInt64 {
+        lastSerial &+= 1
+        return lastSerial
+    }
+
+    package func reservePlace() -> ScenePlace {
+        let serial = nextSerial(), revision = input.revision, isOpen = updates > 0
+        return ScenePlace(serial: serial) { [earlyScenes] scene, streams, numericStreams, isEarly in
+            let next = ReadyScene(scene, serial: serial, revision: revision, streams: streams, numericStreams: numericStreams)
+            // A scene does not come before the end of an open group.
+            if isEarly, !isOpen { earlyScenes.yield(.show(next)) }
+            return next
         }
     }
+
+    package func holdScene(at place: ScenePlace) { earlyScenes.yield(.hold(place.serial)) }
 
     // MARK: Streams and textures
 

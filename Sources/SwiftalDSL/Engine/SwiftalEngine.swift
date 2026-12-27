@@ -72,11 +72,21 @@ public final class SwiftalEngine {
 
     private var configuration: PassConfiguration
     private var consumer: (any SwiftalSceneConsumer)?
+    /// The consumer did not get a scene of this engine yet.
+    private var isConsumerNew = true
+    /// Where the consumer shows the scene of the running pass, and if a frame can show it before `publish`.
+    private var place: ScenePlace?
+    private var isEarly = false
+    /// The host moves native views together with each scene.
+    package var hostFollowsScenes = false { didSet { if hostFollowsScenes { holdScene() } } }
     private var registeredStreamIDs: Set<UInt32> = []
     private var registeredNumericStreamIDs: Set<UInt32> = []
 
     /// Runs the passes one after another and ends when no pass is due.
     private var loop: Task<Void, Never>?
+    /// A pass that `startLayout()` started and `loop` has to publish.
+    private var started: AsyncStream<PassOutput>?
+    private var isPassRunning = false
     /// Number of invalidations so far, and how many of them the published scene contains.
     private var invalidations: UInt64 = 0
     private var publishedInvalidations: UInt64 = 0
@@ -169,7 +179,10 @@ public final class SwiftalEngine {
     /// Replaces the consumer; streams are re-registered with it on the next pass.
     public func attach(consumer: (any SwiftalSceneConsumer)?) {
         requireMainActor()
+        holdScene()
         self.consumer = consumer
+        isConsumerNew = true
+        place = nil
         registeredStreamIDs.removeAll()
         registeredNumericStreamIDs.removeAll()
         invalidate()
@@ -226,6 +239,35 @@ public final class SwiftalEngine {
         schedule()
     }
 
+    /// Starts the layout now instead of at the end of the current turn of the main actor.
+    ///
+    /// Call it after the last write when more work follows in the same turn. The renderer then shows the new scene
+    /// while the main actor still works. A later write needs one more pass. The call does nothing without a due pass,
+    /// while a pass runs, in a batch and during an `update`. Do not call it inside `Signal.update(_:)`.
+    public func startLayout() {
+        requireMainActor()
+        guard started == nil, !isPassRunning, request == nil, isPassDue else { return }
+        // The pass needs the handle of its own task. A task that `body` starts can keep that handle for long, so the
+        // handle does not hold the result.
+        let (passes, pass) = AsyncStream<(PassInput, Task<Void, Never>)>.makeStream()
+        let (outputs, result) = AsyncStream<PassOutput>.makeStream()
+        let input = input(for: nil)
+        let task = Task.detached(priority: .interactive) { [domain] () -> Void in
+            result.yield(await Self.run(passes, on: domain))
+        }
+        pass.yield((input, task))
+        started = outputs
+    }
+
+    /// Releases the input before the main actor gets the result. The main actor is then the last owner of the values that
+    /// were replaced during the pass, as it is after a scheduled pass.
+    private nonisolated static func run(_ passes: AsyncStream<(PassInput, Task<Void, Never>)>,
+                                        on domain: LayoutDomain) async -> PassOutput {
+        var iterator = passes.makeAsyncIterator()
+        let (input, task) = await iterator.next()!  // `startLayout()` always sends one
+        return await domain.run(input, in: task)
+    }
+
     /// Suspends until every pass scheduled so far (including coalesced follow-ups) has been published and
     /// every running `update` has returned from `apply`.
     public func waitUntilIdle() async {
@@ -266,6 +308,7 @@ public final class SwiftalEngine {
         } else {
             isUpdating = true
         }
+        holdScene()
         changes()
         await runUpdate(UpdateArguments(viewport: viewport, scale: scale, clearColor: clearColor), apply: apply)
         if updateQueue.isEmpty {
@@ -321,15 +364,24 @@ public final class SwiftalEngine {
 
     private func runPasses() async {
         guard let task = loop else { return }
-        while isPassDue { await runPass(in: task) }
+        while started != nil || isPassDue { await runPass(in: task) }
         loop = nil
         schedule()
     }
 
     private func runPass(in task: Task<Void, Never>) async {
-        let update = request
-        request = nil
-        let output = await domain.run(input(for: update), in: task)
+        isPassRunning = true
+        let update: UpdateRequest?, output: PassOutput
+        if let started {
+            update = nil
+            var iterator = started.makeAsyncIterator()
+            output = await iterator.next()!  // `loop` is never cancelled
+            self.started = nil
+        } else {
+            update = request
+            request = nil
+            output = await domain.run(input(for: update), in: task)
+        }
         layoutPassCount += 1
         Self.textSizeCount += output.textSizeCount - textSizeCount
         textSizeCount = output.textSizeCount
@@ -344,16 +396,36 @@ public final class SwiftalEngine {
         } else {
             publish(output)
         }
+        // Only now: a callback or the end of a replaced value can call `startLayout()` while the engine publishes.
+        isPassRunning = false
     }
 
     private func input(for update: UpdateRequest?) -> PassInput {
         var configuration = configuration
         update?.arguments.apply(to: &configuration)
+        place = (consumer as? any EarlySceneConsumer)?.reservePlace()
+        isEarly = canShowEarly(update)
         return PassInput(root: root, measurer: measurer, configuration: configuration, invalidations: invalidations,
                          editingTextInputID: editingTextInputID, signals: tracker.beginPass(),
                          knownSizes: Self.knownSizes,
                          textRoom: TextCaches.capacity - (Self.textSizeCount - textSizeCount), retired: takeRetired(),
-                         activate: { [weak self] nodeID in _ = self?.activate(nodeID: nodeID) })
+                         place: place, isEarly: isEarly, activate: { [weak self] nodeID in _ = self?.activate(nodeID: nodeID) })
+    }
+
+    /// False when the scene has to come together with something that only the main actor can do: the window change of an
+    /// update, the calls of `onScenePublished`, the native views of the host, or the state that a new consumer lacks.
+    private func canShowEarly(_ update: UpdateRequest?) -> Bool {
+        guard update == nil, !isUpdating, onScenePublished == nil, !hostFollowsScenes, editingTextInputID == nil,
+              published?.richEditors.isEmpty ?? true else { return false }
+        return !isConsumerNew || (focusedID == nil && scroll == nil && scrollOffsets.isEmpty && transforms.isEmpty
+            && spatial.isEmpty)
+    }
+
+    /// The reason for `canShowEarly` can also come while the pass runs. Then its scene waits for `publish`.
+    private func holdScene() {
+        guard isEarly, let place, let consumer = consumer as? any EarlySceneConsumer else { return }
+        isEarly = false
+        consumer.holdScene(at: place)
     }
 
     // MARK: - Publishing
@@ -392,7 +464,9 @@ public final class SwiftalEngine {
 
         // A callback can replace the consumer. The next pass then registers every stream with the new one, so the
         // lists of registered streams must not change after the first call.
-        let consumer = consumer
+        let consumer = consumer, place = place
+        isConsumerNew = false
+        self.place = nil
         let streams = consumer == nil ? [] : output.streams.filter { registeredStreamIDs.insert($0.id).inserted }
         let numericStreams = consumer == nil ? []
             : output.numericStreams.filter { registeredNumericStreamIDs.insert($0.id).inserted }
@@ -400,7 +474,11 @@ public final class SwiftalEngine {
         if let consumer {
             for stream in streams { consumer.registerStream(stream) }
             for stream in numericStreams { consumer.registerNumericStream(stream) }
-            consumer.submit(scene: scene)
+            if let place, let prepared = output.prepared, let consumer = consumer as? any EarlySceneConsumer {
+                consumer.submit(prepared, at: place)
+            } else {
+                consumer.submit(scene: scene)
+            }
             if let focusedID { consumer.setFocus(id: focusedID) }
             if let scroll { consumer.playScrollTransition(scroll) }
             let primary = scene.primaryScrollRegion
@@ -429,6 +507,7 @@ public final class SwiftalEngine {
     /// Ends a pass whose result is not needed.
     private func drop(_ output: PassOutput) {
         tracker.endPass(publishing: nil)
+        place = nil
         retired = output.scene.revision
     }
 
@@ -464,7 +543,9 @@ public final class SwiftalEngine {
 
     /// Called once for every published scene, in publish order. The consumer calls that it makes belong to the
     /// same update as the scene.
-    public var onScenePublished: (@MainActor @Sendable (RenderScene) -> Void)?
+    public var onScenePublished: (@MainActor @Sendable (RenderScene) -> Void)? {
+        didSet { if onScenePublished != nil { holdScene() } }
+    }
 
     public var scrollRegions: [ScrollRegionInfo] { latestScene?.scrollRegions ?? [] }
 
@@ -979,6 +1060,7 @@ public final class SwiftalEngine {
         guard let region = textInputRegion(id: id) else { return false }
         let previous = editingTextInputID
         editingTextInputID = id
+        holdScene()
         if let previous, previous != id { onEndTextEditing?(previous) }
         if previous != id { invalidate() }
         onBeginTextEditing?(region)

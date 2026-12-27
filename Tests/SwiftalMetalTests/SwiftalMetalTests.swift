@@ -1088,12 +1088,12 @@ private struct Pixels {
 }
 
 /// `RunLoop.run` is unavailable in asynchronous functions.
-@MainActor private func runMainLoop(for seconds: Double) {
+@MainActor func runMainLoop(for seconds: Double) {
     RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds))
 }
 
 /// Runs the main run loop until `isDone`, for at most two seconds. The main actor never suspends here.
-@MainActor private func runMainLoop(until isDone: () -> Bool) -> Bool {
+@MainActor func runMainLoop(until isDone: () -> Bool) -> Bool {
     for _ in 0..<200 where !isDone() {
         // The SwiftPM test runner has no NSApplication event loop to process occlusion changes.
         _ = NSApp.nextEvent(matching: [], until: .distantPast, inMode: .default, dequeue: false)
@@ -1103,7 +1103,7 @@ private struct Pixels {
 }
 
 /// Waits until the view of `core` has the wanted resources. The answer comes through a stream, which any thread can read.
-@MainActor private func runMainLoop(until core: RenderCore, _ isReady: @escaping @Sendable (MetalResourceSnapshot) -> Bool) -> Bool {
+@MainActor func runMainLoop(until core: RenderCore, _ isReady: @escaping @Sendable (MetalResourceSnapshot) -> Bool) -> Bool {
     let answer = GPURingStream(capacity: 1)
     let watch = Task.detached(executorPreference: core.taskExecutor) {
         while !Task.isCancelled {

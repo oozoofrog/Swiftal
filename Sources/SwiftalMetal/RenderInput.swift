@@ -65,6 +65,60 @@ struct PresentationUniforms {
     var state, scrollTime, crtTime, crt: SIMD4<Float>
 }
 
+/// What a layout pass and the main actor send past `RenderInput`, in one stream, so a hold never waits behind a scene.
+enum EarlyScene: Sendable {
+    case show(ReadyScene)
+    /// The scene with this serial does not come early any more.
+    case hold(UInt64)
+}
+
+/// A scene and everything that only depends on it.
+final class ReadyScene: Sendable {
+    let scene: RenderScene
+    let serial: UInt64
+    /// The last `RenderInput` that main sent before the pass. An early scene never overtakes it.
+    let revision: UInt64
+    /// All streams of a scene that comes from the layout. The main actor registers them later.
+    let streams: [GPURingStream]
+    let numericStreams: [GPUNumericStream]
+    let animationEnd: Double
+    let inkViewports: [String: Bool]
+    let animatedPrimitiveCount: Int
+    let tracksGlass: Bool
+
+    init(_ scene: RenderScene, serial: UInt64, revision: UInt64 = 0, streams: [GPURingStream] = [],
+         numericStreams: [GPUNumericStream] = []) {
+        self.scene = scene
+        self.serial = serial
+        self.revision = revision
+        self.streams = streams
+        self.numericStreams = numericStreams
+        var tracksGlass = false
+        animatedPrimitiveCount = scene.animatedPrimitiveCount
+        animationEnd = scene.primitives.reduce(0.0) { end, item -> Double in
+            if item.requiresBackdrop { tracksGlass = true }
+            if item.motion.isAnimated { return .infinity }
+            guard let fx = item.effect, fx.needsAnimationFrames else { return end }
+            return fx.duration > 0 ? max(end, fx.startTime + Double(fx.duration)) : .infinity
+        }
+        self.tracksGlass = tracksGlass
+        // Inspect weights only once per scene, never on the display-link path.
+        var inkViewports: [String: Bool] = [:]
+        for instance in scene.meshes3D where !instance.debugDepth {
+            let mesh = instance.mesh
+            guard let ink = mesh.reliefInk, ink.isEnabled, ink.animated, mesh.triangleCount > 0 else { continue }
+            if let glow = ink.anchoredParameters, glow.x == 0 || glow.y == 0 { continue }
+            guard inkViewports[instance.viewportID] == nil,
+                  let viewport = scene.viewports3D.first(where: { $0.id == instance.viewportID }),
+                  mesh.indices.contains(where: { index in
+                      Int(index) < mesh.vertices.count && mesh.vertices[Int(index)].emissive > 0
+                  }) else { continue }
+            inkViewports[instance.viewportID] = viewport.debugDepthBuffer
+        }
+        self.inkViewports = inkViewports
+    }
+}
+
 /// One sent `RenderInput`. A stream of the plain value (1.5 KB) keeps several copies of it in the memory of its task.
 final class SentInput: Sendable {
     let value: RenderInput
@@ -80,7 +134,7 @@ struct RenderInput: Sendable {
     var drawRevision: UInt64 = 0
     var scene: RenderScene?
     var textures = TextureTable()
-    /// Increases with each submitted scene.
+    /// Increases with each scene.
     var serial: UInt64 = 0
     var presentation = RenderPresentation()
     var screenEffect = CRTScreenEffect.off
@@ -101,6 +155,44 @@ struct RenderInput: Sendable {
     var visible = false
     /// Limit for continuous animation.
     var fps = 0
+
+    /// The main actor and `RenderCore` both do this, so a scene that comes early looks the same after main submits it.
+    mutating func show(_ next: ReadyScene, serial: UInt64) {
+        let scene = next.scene
+        animationEnd = next.animationEnd
+        inkViewports = next.inkViewports
+        animatedPrimitiveCount = next.animatedPrimitiveCount
+        presentation.offset = min(presentation.offset, scene.scrollOverflow)
+        presentation.scroll = presentation.scroll?.clamped(to: scene.scrollOverflow)
+        for region in scene.effectiveScrollRegions {
+            if let offset = presentation.offsets[region.id] { presentation.offsets[region.id] = region.clamp(offset) }
+        }
+        for region in scene.transformRegions {
+            guard var o = presentation.transforms[region.id] else { continue }
+            if o.declared == nil {
+                o.declared = region.declared
+                presentation.transforms[region.id] = o
+            } else if o.declared != region.declared {
+                presentation.transforms[region.id] = nil
+            }
+        }
+        if let id = presentation.focus?.focusID {
+            presentation.focus = scene.accessibilityNodes.first { $0.focusID == id && $0.isEnabled }
+        }
+        if scene.has3D || !presentation.spatial.isEmpty {
+            presentation.spatial.reconcile(with: scene, at: GPUMotionClock.now())
+        }
+        for stream in next.streams where streams[stream.id] == nil {
+            streams[stream.id] = stream
+            streamRevision &+= 1
+        }
+        for stream in next.numericStreams where numericStreams[stream.id] == nil {
+            numericStreams[stream.id] = stream
+            streamRevision &+= 1
+        }
+        self.scene = scene
+        self.serial = serial
+    }
 
     var animatesInk: Bool {
         !screenEffect.reduceMotion && inkViewports.contains { id, debug in

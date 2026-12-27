@@ -41,6 +41,9 @@ struct PassInput: Sendable {
     let textRoom: Int
     /// Revision of a result to release before the pass.
     let retired: UInt64?
+    let place: ScenePlace?
+    /// A frame can show the scene before the main actor publishes it.
+    let isEarly: Bool
     /// Menus and text inputs need the host, so their accessibility press goes through the engine.
     let activate: @MainActor @Sendable (UInt64) -> Void
 }
@@ -55,6 +58,8 @@ final class PassOutput: Sendable {
     let numericStreams: [GPUNumericStream]
     let richEditors: [RichTextPlacement]
     let textInputs: [String: TextInputSpec]
+    /// The scene as the consumer needs it.
+    let prepared: (any Sendable)?
     /// Text sizes for other engines.
     let sizes: TextSizes?
     /// Number of text sizes that the engine holds after the pass.
@@ -67,6 +72,9 @@ final class PassOutput: Sendable {
         self.reads = reads
         self.scene = scene
         self.textInputs = textInputs
+        // The host moves its native text views together with the scene that main publishes.
+        prepared = input.place?.prepare(scene, emitter.streams, emitter.numericStreams,
+                                        input.isEarly && emitter.richEditors.isEmpty)
         handlers = emitter.handlers
         streams = emitter.streams
         numericStreams = emitter.numericStreams
@@ -78,7 +86,7 @@ final class PassOutput: Sendable {
 
 extension LayoutDomain {
     /// Runs one pass. `task` is the handle of the calling task.
-    func run(_ input: PassInput, in task: Task<Void, Never>) async -> PassOutput {
+    func run(_ input: PassInput, in task: some Sendable) async -> PassOutput {
         precondition(!isRunning, "A layout domain runs one pass at a time")
         isRunning = true
         if let retired = input.retired { release(retired) }

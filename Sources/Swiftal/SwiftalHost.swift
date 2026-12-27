@@ -30,10 +30,12 @@ public final class SwiftalHostView: NSView, NSTextFieldDelegate, NSTextViewDeleg
             guard newValue != usesWindowCompositor else { return }
             if newValue {
                 compositor = WindowGlassCompositor()
+                engine.hostFollowsScenes = compositor != nil
                 if compositor != nil { wantsLayer = true; updateWindowGlass() }
             } else {
                 compositor?.remove()
                 compositor = nil
+                engine.hostFollowsScenes = false
             }
         }
     }

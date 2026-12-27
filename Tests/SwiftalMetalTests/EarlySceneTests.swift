@@ -182,7 +182,7 @@ extension SwiftalMetalTests {
 
     /// One frame shows the scene, and none follows when main submits it.
     @MainActor @Test func aSceneThatCameEarlyIsDrawnOnce() async throws {
-        _ = NSApplication.shared
+        await startApplication()
         let renderer = try MetalBackgroundRenderer(), core = renderer.core
         let rect = NSRect(x: 100, y: 100, width: 40, height: 40)
         let view = SwiftalMetalView(frame: rect, renderer: renderer)
@@ -193,32 +193,42 @@ extension SwiftalMetalTests {
         window.orderFrontRegardless()
         CATransaction.flush()
         let drawn = runMainLoop(until: core) { $0.geometryBufferBytes > 0 }
-        runMainLoop(for: 0.2)
         let place = view.reservePlace()
+        let rests = GPURingStream(capacity: 1), isShown = GPURingStream(capacity: 1)
         let watch = Task.detached(executorPreference: core.taskExecutor) {
-            var counts = [await core.currentMetrics().frameCounter]
-            for _ in 0..<2 {
-                try await Task.sleep(for: .milliseconds(150))
-                counts.append(await core.currentMetrics().frameCounter)
+            let before = try await core.frameCountAtRest()
+            rests.push(1)
+            for _ in 0..<400 {
+                if await core.currentMetrics().frameCounter > before { break }
+                try await Task.sleep(for: .milliseconds(5))
             }
-            return counts
+            let early = await core.currentMetrics().frameCounter
+            isShown.push(1)
+            return (before, early, try await core.frameCountAtRest())
         }
-        usleep(20_000)
+        let isReady = sleep { rests.generation > 0 }
         let prepared = place.prepare(Self.earlyScene(20), [], [], true)
-        usleep(150_000)
+        let cameEarly = sleep { isShown.generation > 0 }
         view.submit(prepared, at: place)
         usleep(200_000)
         window.orderOut(nil)
         window.contentView = nil
         runMainLoop(for: 0.05)
-        try #require(drawn)
-        let counts = try await watch.value
-        #expect(counts[1] == counts[0] + 1 && counts[2] == counts[1])
+        try #require(drawn && isReady && cameEarly)
+        let (before, early, late) = try await watch.value
+        #expect(early == before + 1)
+        #expect(late == early)
+    }
+
+    /// Blocks the main thread until `isDone`, for at most four seconds.
+    @MainActor private func sleep(until isDone: () -> Bool) -> Bool {
+        for _ in 0..<800 where !isDone() { usleep(5_000) }
+        return isDone()
     }
 
     /// Like `displayDriverSurvivesMainActorStall`: the main thread never suspends while the window is open.
     @MainActor @Test func aSceneIsDrawnWhileMainIsBusy() async throws {
-        _ = NSApplication.shared
+        await startApplication()
         let renderer = try MetalBackgroundRenderer(), core = renderer.core
         let rect = NSRect(x: 100, y: 100, width: 100, height: 60)
         let view = SwiftalMetalView(frame: rect, renderer: renderer)
@@ -256,5 +266,19 @@ extension SwiftalMetalTests {
         #expect(shown == 20)
         await engine.waitUntilIdle()
         #expect(engine.latestScene?.primitives.first?.frame.width == 20)
+    }
+}
+
+extension RenderCore {
+    /// The number of frames after 150 ms without a new one, or after two seconds.
+    fileprivate func frameCountAtRest() async throws -> UInt64 {
+        var count = currentMetrics().frameCounter, waits = 0
+        for _ in 0..<200 where waits < 15 {
+            try await Task.sleep(for: .milliseconds(10))
+            let now = currentMetrics().frameCounter
+            waits = now == count ? waits + 1 : 0
+            count = now
+        }
+        return count
     }
 }

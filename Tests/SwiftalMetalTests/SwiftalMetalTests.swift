@@ -1276,6 +1276,24 @@ private struct Pixels {
     RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds))
 }
 
+/// Call this before a test opens a window. After the first `nextEvent`, AppKit stops the innermost main run loop for each
+/// event, also for one that comes after the window is closed. That ended the main run loop of the runner, and the process
+/// exited with status 0 in the middle of the run. The loop that starts here takes the stop in its place.
+@MainActor func startApplication() async {
+    _ = NSApplication.shared
+    await innerMainLoop.value
+}
+
+@MainActor private let innerMainLoop = Task {
+    await withCheckedContinuation { started in
+        let timer = Timer(timeInterval: 0, repeats: false) { _ in
+            started.resume()
+            while true { CFRunLoopRunInMode(.defaultMode, 1e9, false) }
+        }
+        RunLoop.main.add(timer, forMode: .default)
+    }
+}
+
 /// Runs the main run loop until `isDone`, for at most two seconds. The main actor never suspends here.
 @MainActor func runMainLoop(until isDone: () -> Bool) -> Bool {
     for _ in 0..<200 where !isDone() {
@@ -2132,7 +2150,7 @@ extension SwiftalMetalTests {
     /// The main thread never suspends while the window is open: a late `CFRunLoopStop` of AppKit would end the main run
     /// loop of the runner, and the process would exit with status 0 in the middle of the run.
     @MainActor @Test func displayDriverSurvivesMainActorStall() async throws {
-        _ = NSApplication.shared
+        await startApplication()
         let renderer = try MetalBackgroundRenderer()
         let core = renderer.core, executor = renderer.core.taskExecutor
         let rect = NSRect(x: 100, y: 100, width: 100, height: 60)
@@ -2208,7 +2226,7 @@ extension SwiftalMetalTests {
     /// The main thread never suspends while the window is open, as in `displayDriverSurvivesMainActorStall`.
     @MainActor @Test(arguments: [false, true], [false, true])
     func aPreviewClientGetsTheLastChange(asPixelBuffer: Bool, endsEmpty: Bool) async throws {
-        _ = NSApplication.shared
+        await startApplication()
         let renderer = try MetalBackgroundRenderer(), core = renderer.core
         let shades = GPURingStream(capacity: 64)
         if asPixelBuffer {
@@ -2260,7 +2278,7 @@ extension SwiftalMetalTests {
 
     /// The main thread never suspends while the window is open, as in `displayDriverSurvivesMainActorStall`.
     @MainActor @Test func aRestingViewGivesMemoryBack() async throws {
-        _ = NSApplication.shared
+        await startApplication()
         let renderer = try MetalBackgroundRenderer(), core = renderer.core
         let rect = NSRect(x: 460, y: 100, width: 100, height: 60)
         let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
@@ -2345,7 +2363,7 @@ extension SwiftalMetalTests {
 
     /// The main thread never suspends while the window is open, as in `displayDriverSurvivesMainActorStall`.
     @MainActor @Test func streamsDrawWithoutTheMainThreadAndOnlyWhenTheyChange() async throws {
-        _ = NSApplication.shared
+        await startApplication()
         let stream = GPURingStream(capacity: 8), number = GPUNumericStream(initial: "0", maxSlots: 4)
         stream.push(contentsOf: [0, 1])
         let renderer = try MetalBackgroundRenderer()

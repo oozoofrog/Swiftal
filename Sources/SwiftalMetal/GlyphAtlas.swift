@@ -64,7 +64,7 @@ final class GlyphPage {
 /// The glyph page and the shaped lines of one view, for another view that opens with the same texts. Nothing changes them:
 /// the tables are values, fonts are immutable, and a published page gets no new glyphs.
 struct SharedTexts: @unchecked Sendable {
-    fileprivate let lines, olderLines: [GlyphAtlas.ShapedKey: [GlyphAtlas.ShapedLine]]
+    fileprivate let lines: GlyphAtlas.Lines
     fileprivate let glyphs: GlyphAtlas.Glyphs?
 }
 
@@ -77,18 +77,73 @@ final class GlyphAtlas {
     fileprivate struct Entry {
         let offset, uv: SIMD4<Float>
     }
-    fileprivate struct ShapedKey: Hashable {
-        let text: String
-        let font: FontSpec
-        let width: Float
-        let limit: Int?
-        let mode: TextTruncationMode
-        let spans: [Markdown.Span]
+    /// The shaped lines of the last texts. A view has many texts in few styles, so a text refers to its style by number:
+    /// a key takes 32 bytes instead of 96, and most lookups hash no font.
+    fileprivate struct Lines {
+        private struct Style: Hashable {
+            let font: FontSpec
+            let limit: Int?
+            let mode: TextTruncationMode
+        }
+        struct Key: Hashable {
+            let text: String
+            let width: Float
+            let style: UInt32
+            let spans: [Markdown.Span]
 
-        /// Two forms of `é` are equal strings, but the ranges of the spans count UTF-16 units.
-        static func == (a: Self, b: Self) -> Bool {
-            a.text == b.text && a.font == b.font && a.width == b.width && a.limit == b.limit && a.mode == b.mode
-                && a.spans == b.spans && (a.spans.isEmpty || a.text.utf16.elementsEqual(b.text.utf16))
+            /// Two forms of `é` are equal strings, but the ranges of the spans count UTF-16 units.
+            static func == (a: Self, b: Self) -> Bool {
+                a.style == b.style && a.width == b.width && a.text == b.text
+                    && a.spans == b.spans && (a.spans.isEmpty || a.text.utf16.elementsEqual(b.text.utf16))
+            }
+        }
+        /// A full table becomes `older`, and a text that is used again comes back.
+        private var table = [Key: [ShapedLine]](), older = [Key: [ShapedLine]]()
+        private var styles = [Style: UInt32]()
+        /// The styles of the last lookups. A row of a list often has two or three.
+        private var recent = [(style: Style, number: UInt32)]()
+        private var oldest = 0
+
+        var count: Int { table.count + older.count }
+
+        mutating func key(for run: TextRun) -> Key {
+            let style = Style(font: run.font, limit: run.lineLimit, mode: run.truncationMode)
+            let number: UInt32
+            if let hit = recent.first(where: { $0.style == style }) {
+                number = hit.number
+            } else {
+                if let known = styles[style] {
+                    number = known
+                } else {
+                    number = UInt32(styles.count)
+                    styles[style] = number
+                }
+                if recent.count < 4 { recent.append((style, number)) } else { recent[oldest] = (style, number) }
+                oldest = (oldest + 1) % 4
+            }
+            return Key(text: run.text, width: run.frame.width, style: number, spans: run.spans)
+        }
+
+        /// Texts that come back have the larger limit. So two sets of texts that take turns both stay.
+        mutating func lines(for key: Key, limit: Int) -> [ShapedLine]? {
+            if let hit = table[key] { return hit }
+            guard let hit = older[key] else { return nil }
+            keep(hit, for: key, limit: 2 * limit)
+            return hit
+        }
+
+        mutating func keep(_ shaped: [ShapedLine], for key: Key, limit: Int) {
+            if table.count >= limit {
+                swap(&table, &older)
+                // The next texts use the same block again, unless it is much too large.
+                if table.capacity > 4 * limit { table = [:] } else { table.removeAll(keepingCapacity: true) }
+            }
+            table[key] = shaped
+        }
+
+        /// Keeps `limit` texts of a view that showed many more, and no styles that an animated font left behind.
+        mutating func trim(to limit: Int) {
+            if count > 4 * limit || styles.count > max(256, limit) { self = Lines() }
         }
     }
     fileprivate struct ShapedGlyph {
@@ -120,8 +175,7 @@ final class GlyphAtlas {
 
     private(set) var texture: MTLTexture?
     private var entries = [Key: Entry]()
-    /// A full table becomes `olderLines`, and a line that is used again comes back.
-    private var lines = [ShapedKey: [ShapedLine]](), olderLines = [ShapedKey: [ShapedLine]]()
+    private var lines = Lines()
     private var maxLines = minLines
     private let fonts = TextCaches()
     private(set) var page: GlyphPage?
@@ -172,12 +226,12 @@ final class GlyphAtlas {
             glyphs = Glyphs(texture: page.texture, scale: page.scale, entries: entries, x: x, y: y, shelf: shelf,
                             oldSide: oldSide, oldHeight: oldHeight, drawnHeight: drawnHeight)
         }
-        return glyphs == nil && keptLines == 0 ? nil : SharedTexts(lines: lines, olderLines: olderLines, glyphs: glyphs)
+        return glyphs == nil && keptLines == 0 ? nil : SharedTexts(lines: lines, glyphs: glyphs)
     }
 
     /// Call it before the first batch, once for each other view. The largest tables stay.
     func adopt(_ texts: SharedTexts) {
-        if texts.lines.count + texts.olderLines.count > keptLines { (lines, olderLines) = (texts.lines, texts.olderLines) }
+        if texts.lines.count > keptLines { lines = texts.lines }
         guard let glyphs = texts.glyphs, glyphs.entries.count > entries.count else { return }
         let page = GlyphPage(glyphs.texture, scale: glyphs.scale)
         (self.page, texture, side, scale) = (page, page.texture, page.texture.width, CGFloat(page.scale))
@@ -207,7 +261,7 @@ final class GlyphAtlas {
     /// Frees everything but the fonts and the shaped lines of this view.
     func release() {
         releaseGlyphs()
-        if !isUsed { (lines, olderLines) = ([:], [:]) }
+        if !isUsed { lines = Lines() }
     }
 
     private func releaseGlyphs() {
@@ -306,8 +360,7 @@ final class GlyphAtlas {
                 lastNumericKeys = numericKeys
                 lastNumericTables = tables
                 isUsed = true
-                // Do not keep the lines of a much larger document.
-                if keptLines > 4 * maxLines { (lines, olderLines) = ([:], [:]) }
+                lines.trim(to: maxLines)
                 return (quads, runEnds, tables, true)
             } catch Packing.needsColor {
                 // Repack once on the first color glyph. Plain-text pages stay single-channel.
@@ -385,15 +438,9 @@ final class GlyphAtlas {
     }
 
     private func shapedLines(for run: TextRun) -> [ShapedLine] {
-        let key = ShapedKey(text: run.text, font: run.font, width: run.frame.width,
-                            limit: run.lineLimit, mode: run.truncationMode, spans: run.spans)
-        if let hit = lines[key] {
+        let key = lines.key(for: run)
+        if let hit = lines.lines(for: key, limit: maxLines) {
             shapedHitCount &+= 1
-            return hit
-        }
-        if let hit = olderLines[key] {
-            shapedHitCount &+= 1
-            keep(hit, for: key, limit: 2 * maxLines)
             return hit
         }
         shapeMissCount &+= 1
@@ -427,20 +474,11 @@ final class GlyphAtlas {
             return ShapedLine(width: row.width, baseline: row.baseline - CGFloat(layout.size.height) / 2,
                               glyphs: shapedGlyphs)
         }
-        if layout.cacheable { keep(result, for: key, limit: maxLines) }
+        if layout.cacheable { lines.keep(result, for: key, limit: maxLines) }
         return result
     }
 
-    var keptLines: Int { lines.count + olderLines.count }
-
-    /// Lines that come back have the larger limit. So two sets of texts that take turns both stay.
-    private func keep(_ shaped: [ShapedLine], for key: ShapedKey, limit: Int) {
-        if lines.count >= limit {
-            olderLines = lines
-            lines = [:]
-        }
-        lines[key] = shaped
-    }
+    var keptLines: Int { lines.count }
 
     private func append(_ run: TextRun) throws {
         for shaped in shapedLines(for: run) {

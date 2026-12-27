@@ -1005,18 +1005,10 @@ actor RenderCore {
                 encoder.setFragmentBytes(table, length: table.count * MemoryLayout<SIMD4<Float>>.stride, index: 8)
                 return glass
             }
-            // Scissor of a viewport rect (view points) in device pixels, following the CRT envelope squash.
+            // Follows the CRT envelope squash.
             func scissor(_ rect: Rect2D) -> MTLScissorRect? {
-                let px = Float((intermediate ?? target).width) / max(scene.viewport.width, 1e-3)
-                let cx = scene.viewport.width * 0.5, cy = scene.viewport.height * 0.5
-                let sx = abs(uniforms.scale.x), sy = abs(uniforms.scale.y)
-                let lo = SIMD2(cx + (rect.minX - cx) * sx, cy + (rect.minY - cy) * sy) * px
-                let hi = SIMD2(cx + (rect.maxX - cx) * sx, cy + (rect.maxY - cy) * sy) * px
-                let w = Float((intermediate ?? target).width), h = Float((intermediate ?? target).height)
-                let x0 = max(0, min(w, lo.x.rounded(.down))), y0 = max(0, min(h, lo.y.rounded(.down)))
-                let x1 = max(0, min(w, hi.x.rounded(.up))), y1 = max(0, min(h, hi.y.rounded(.up)))
-                guard x1 > x0, y1 > y0 else { return nil }
-                return MTLScissorRect(x: Int(x0), y: Int(y0), width: Int(x1 - x0), height: Int(y1 - y0))
+                let size = intermediate ?? target
+                return MTLScissorRect(rect, of: scene.viewport, squash: SIMD2(uniforms.scale.x, uniforms.scale.y), in: SIMD2(size.width, size.height))
             }
             let fullScissor = MTLScissorRect(x: 0, y: 0, width: (intermediate ?? target).width,
                                              height: (intermediate ?? target).height)
@@ -1494,6 +1486,20 @@ struct FramePacer {
 
 /// Hands a layer to the render thread, which only takes drawables from it.
 struct RenderLayer: @unchecked Sendable { let layer: CAMetalLayer }
+
+extension MTLScissorRect {
+    /// The pixels of `rect` in a target of `size` pixels that shows the whole viewport. Nil without any.
+    /// The target can have other proportions than the view while a window changes its size.
+    init?(_ rect: Rect2D, of viewport: Size2D, squash: SIMD2<Float>, in size: SIMD2<Int>) {
+        let limit = SIMD2<Float>(size), view = SIMD2(viewport.width, viewport.height), center = view * 0.5
+        let scale = SIMD2(abs(squash.x), abs(squash.y)), pixels = limit / simd_max(view, SIMD2(repeating: 1e-3))
+        let low = (center + (SIMD2(rect.minX, rect.minY) - center) * scale) * pixels
+        let high = (center + (SIMD2(rect.maxX, rect.maxY) - center) * scale) * pixels
+        let from = simd_clamp(low.rounded(.down), .zero, limit), to = simd_clamp(high.rounded(.up), .zero, limit)
+        guard to.x > from.x, to.y > from.y else { return nil }
+        self.init(x: Int(from.x), y: Int(from.y), width: Int(to.x - from.x), height: Int(to.y - from.y))
+    }
+}
 
 private extension [SpaceTransform] {
     /// The space of an item. An item in a space that the scene does not declare is on the view.

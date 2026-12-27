@@ -425,6 +425,19 @@ private func restSpaces(_ scene: RenderScene, spatial: [String: Transform3D] = [
         #expect(abs(other.y - (2 * 29 - reach)) < 0.01 && abs(other.height - (2 * 12 + 2 * reach)) < 0.01)
     }
 
+    @Test func aMeshIsClippedInATargetWithOtherProportions() {
+        func scissor(_ rect: Rect2D, _ width: Int, _ height: Int, squash: SIMD2<Float> = SIMD2(1, 1)) -> [Int]? {
+            MTLScissorRect(rect, of: Size2D(width: 100, height: 100), squash: squash, in: SIMD2(width, height)).map { [$0.x, $0.y, $0.width, $0.height] }
+        }
+        let lower = Rect2D(x: 0, y: 50, width: 100, height: 50)
+        #expect(scissor(lower, 200, 200) == [0, 100, 200, 100])
+        #expect(scissor(lower, 400, 200) == [0, 100, 400, 100])
+        #expect(scissor(lower, 200, 400) == [0, 200, 200, 200])
+        #expect(scissor(lower, 400, 200, squash: SIMD2(0.5, -0.5)) == [100, 100, 200, 50])
+        #expect(scissor(Rect2D(x: -10, y: -10, width: 20.1, height: 20.1), 100, 100) == [0, 0, 11, 11])
+        #expect(scissor(Rect2D(x: 100, y: 0, width: 50, height: 50), 400, 200) == nil)
+    }
+
     /// A frame keeps only the copies that its own panels read.
     @Test func copiesOfAnotherKindAreReleased() async throws {
         let renderer = try privateRenderer()

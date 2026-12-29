@@ -1881,7 +1881,15 @@ extension SwiftalMetalTests {
                 return bytes
             }
         }
-        let older = try pixels(atlas.prepare(Array(texts.prefix(5)), scale: 2, device: device).quads)
+        let olderQuads = try atlas.prepare(Array(texts.prefix(5)), scale: 2, device: device).quads
+        let older = try pixels(olderQuads), published = try #require(atlas.page?.texture)
+        func bytes(of texture: MTLTexture) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: 256 * 256)
+            texture.getBytes(&bytes, bytesPerRow: 256, from: MTLRegionMake2D(0, 0, 256, 256), mipmapLevel: 0)
+            return bytes
+        }
+        try #require(published.width == 256)
+        let publishedBytes = bytes(of: published)
         let uploads = atlas.glyphUploadCount, draws = atlas.glyphDrawCallCount
         let quads = try atlas.prepare(texts, scale: 2, device: device).quads
         let all = try pixels(quads), shelves = Set(quads.dropFirst(5).map(\.uv.y))
@@ -1890,14 +1898,40 @@ extension SwiftalMetalTests {
         #expect(atlas.page?.texture.width == 256 && atlas.glyphDrawCallCount - draws == 1)
         #expect(shelves.count > 2 && shelves.contains(quads[4].uv.y))
         #expect(atlas.glyphUploadCount - uploads == UInt64(shelves.count))
+        // The GPU can still read the published page.
+        #expect(atlas.page?.texture !== published && bytes(of: published) == publishedBytes)
         // Each glyph has the pixels that it has alone on a page.
-        for index in [5, 6, 40, 68] {
+        for index in 5..<texts.count {
             let alone = GlyphAtlas(), quad = try alone.prepare([texts[index]], scale: 2, device: device).quads[0]
             let texture = try #require(alone.page?.texture), place = (quad.uv * Float(texture.width)).rounded(.toNearestOrEven)
             var bytes = [UInt8](repeating: 0, count: Int(place.z * place.w))
             texture.getBytes(&bytes, bytesPerRow: Int(place.z), from: MTLRegionMake2D(Int(place.x), Int(place.y), Int(place.z), Int(place.w)), mipmapLevel: 0)
             #expect(bytes == all[index])
         }
+    }
+
+    @Test(arguments: [(64, UInt64(1)), (65, 2)]) func aBatchDrawsAfter64NewGlyphs(count: Int, draws: UInt64) throws {
+        let atlas = GlyphAtlas()
+        let texts = (0..<count).map { TextRun(text: String(UnicodeScalar(0xAC00 + $0 * 13)!), frame: Rect2D(width: 40, height: 20), font: .init(size: 11)) }
+        _ = try atlas.prepare(texts, scale: 2, device: #require(MTLCreateSystemDefaultDevice()))
+        #expect(atlas.page?.texture.width == 256 && atlas.glyphRasterMissCount == UInt64(count))
+        #expect(atlas.glyphDrawCallCount == draws)
+    }
+
+    /// The page has space for 64 new glyphs, but not for the large one after them. It starts again before anything is drawn.
+    @Test func aFullPageIsNotDrawnBeforeItStartsAgain() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice()), atlas = GlyphAtlas()
+        func texts(_ range: Range<Int>) -> [TextRun] {
+            range.map { TextRun(text: String(UnicodeScalar(0xAC00 + $0 * 13)!), frame: Rect2D(width: 40, height: 20), font: .init(size: 11)) }
+        }
+        _ = try atlas.prepare(texts(0..<340), scale: 2, device: device)
+        try #require(atlas.page?.texture.width == 512)
+        let draws = atlas.glyphDrawCallCount, misses = atlas.glyphRasterMissCount
+        let large = TextRun(text: "한", frame: Rect2D(width: 200, height: 200), font: .init(size: 130))
+        #expect(try atlas.prepare(texts(340..<404) + [large], scale: 2, device: device).quads.count == 65)
+        // All 65 were placed twice: the page did start again.
+        #expect(atlas.page?.texture.width == 512 && atlas.glyphRasterMissCount - misses == 130)
+        #expect(atlas.glyphDrawCallCount - draws == 2)
     }
 
     /// A batch draws after every 64 new glyphs. Before it ends, the page can grow, start again because it is full, or need colors.

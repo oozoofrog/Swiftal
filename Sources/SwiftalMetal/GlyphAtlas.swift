@@ -497,7 +497,6 @@ final class GlyphAtlas {
 
     private func place(_ key: Key, device: MTLDevice) throws -> Entry {
         if let hit = entries[key] { return hit }
-        if waiting.count == Self.maxWaiting { try drawWaiting(device: device) }
         glyphRasterMissCount &+= 1
         var glyph = key.glyph
         let box = CTFontGetBoundingRectsForGlyphs(key.font, .horizontal, &glyph, nil, 1)
@@ -518,6 +517,8 @@ final class GlyphAtlas {
         // Too wide for the space beside the old part.
         if x + w > side, y < oldHeight { (x, y) = (0, oldHeight) }
         guard w <= side, y + h <= side else { throw Packing.full }
+        // Only now, because a full page is thrown away or copied to a larger one.
+        if waiting.count == Self.maxWaiting { try drawWaiting(device: device) }
         waiting.append(Cell(key: key, left: left, bottom: bottom, x: x, y: y, w: w, h: h))
         let entry = Entry(offset: SIMD4(Float(left), -Float(top), Float(w), Float(h)),
                           uv: SIMD4(Float(x), Float(y), Float(w), Float(h)) / Float(side))

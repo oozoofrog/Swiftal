@@ -2,18 +2,18 @@
 
 **Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
 
-[Swiftal 0.24.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+[Swiftal 0.26.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
 **[Road to Swiftal 1.0](ROADMAP.md)** · Our goal is to let teams ship a real-time screen
 in an existing SwiftUI, AppKit or UIKit app and keep that screen's source compatible
 throughout 1.x. The roadmap defines the planned API guarantees and the checks for release.
 
-## Install Swiftal 0.24.0
+## Install Swiftal 0.26.0
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.2+ and add this dependency to your package.
 
 ```swift
-.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.24.0")
+.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.26.0")
 ```
 
 Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the Metal resource bundle with the app.
@@ -27,14 +27,20 @@ Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the
 
 UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. Native text fields use AppKit or UIKit. The rich text editor, AppKit menus, process metrics and experimental external window composition require macOS. Ordinary Release builds exclude the private QuartzCore backend.
 
-Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.24.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.24.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
+Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.26.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.26.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
 
-### Next release
+### New in 0.26.0
 
-- Swiftal uses Swift Concurrency only. Layout runs on an actor. `SwiftalEngine`, signals, view handlers and callbacks belong to the main actor.
+- Swiftal uses Swift Concurrency only. Layout runs on an actor. `SwiftalEngine`, signals, view handlers and callbacks belong to the main actor. Each view draws on its own thread, so a busy main thread does not stop running animations or streams.
 - `await engine.buildScene(...)` replaces `buildSceneSync`. `await engine.update(...)` shows a new scene in the same step as your own window or layer changes. Read [Migration from 0.25](docs/migration.md#from-025) before you update.
+- Swiftal needs macOS, iOS, tvOS or visionOS 26. To support an older system, stay on 0.25.0.
+- A view that rests for one second gives its other drawables and its offscreen textures back.
 
-### New in 0.24.0
+### Added in 0.25.0
+
+- `NumericText` shows a number that changes often. Bind it to a `GPUNumericStream` and call `set` for each new value. The change needs no layout, no text shaping and no new glyphs.
+
+### Added in 0.24.0
 
 - [Swiftal Canvas](docs/preview.md#preview-a-view-in-xcode-canvas) adds **Editor → Swiftal → Preview in Canvas** to Xcode. Select a Swiftal view name or initializer to insert an editable `#Preview`.
 - Open [CanvasFixture.xcodeproj](Tools/SwiftalCanvas/CanvasFixture/CanvasFixture.xcodeproj) to try the interactive level meter with your local Swiftal checkout. The included preview works before you install the extension.

@@ -5,19 +5,19 @@ Build a Metal scene with declarative controls, live GPU data and glass effects.
 The [Swiftal 1.0 roadmap](https://github.com/oozoofrog/Swiftal/blob/main/ROADMAP.md)
 describes the planned SwiftUI integration and source compatibility guarantees.
 
-## Install Swiftal 0.26.0
+## Install Swiftal 0.26.1
 
 Use Swift 6.2+ and Metal on macOS 26+, iOS or iPadOS 26+, tvOS 26+ or visionOS 26+.
-Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.26.0`
+Add `https://github.com/oozoofrog/Swiftal.git` in Xcode, select version `0.26.1`
 and link the `Swiftal` library. For a SwiftPM manifest, use
-`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.26.0")`
+`.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.26.1")`
 and add `.product(name: "Swiftal", package: "Swiftal")` to your app target.
 
 Include the SwiftPM resource bundle. macOS uses the precompiled Metal library
 when present. UIKit builds compile the bundled shader source for the current GPU.
 Handle initialization failures such as `MetalRenderError.noDevice` with a native error view.
 
-To preview a view in Xcode, try the [Swiftal Canvas extension and sample app](https://github.com/oozoofrog/Swiftal/blob/v0.26.0/docs/preview.md#preview-a-view-in-xcode-canvas).
+To preview a view in Xcode, try the [Swiftal Canvas extension and sample app](https://github.com/oozoofrog/Swiftal/blob/v0.26.1/docs/preview.md#preview-a-view-in-xcode-canvas).
 The extension generates a `#Preview` in the current file using the target's existing `Swiftal` dependency.
 
 ## Embed a 2D UIKit host
@@ -48,7 +48,7 @@ func installPanel(in controller: UIViewController) throws {
 Use stable focus IDs and labeled actions. iPhone and iPad use touch.
 Apple TV uses remote focus and Select. Apple Vision Pro uses indirect input in a
 2D window. Immersive spaces are outside the scope of this host.
-The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.26.0/Samples/Orbit/README.md)
+The [Orbit sample](https://github.com/oozoofrog/Swiftal/blob/v0.26.1/Samples/Orbit/README.md)
 is a standalone SwiftPM client in the source release. From `Samples/Orbit`,
 run `./verify.sh ios "$UDID"` for a booted iPhone or iPad simulator.
 Replace `ios` with `tvos` or `visionos` and use the matching simulator ID.
@@ -139,7 +139,7 @@ let package = Package(
     name: "Lens",
     platforms: [.macOS(.v26)],
     dependencies: [
-        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.26.0")
+        .package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.26.1")
     ],
     targets: [
         .executableTarget(name: "Lens", dependencies: [
@@ -346,7 +346,7 @@ func makeEditorHost() throws -> SwiftalHostView {
 Use `document.onChange` to observe edits outside marked composition.
 `try document.rtfd()` exports styled text and attachments. Restore trusted
 local data with `try RichTextDocument(rtfd: data)`. See the
-[Notes sample](https://github.com/oozoofrog/Swiftal/blob/v0.26.0/Samples/Notes/README.md)
+[Notes sample](https://github.com/oozoofrog/Swiftal/blob/v0.26.1/Samples/Notes/README.md)
 for formatting commands, tables, attachments, search and local persistence.
 
 ## Choose the glass source
@@ -394,7 +394,7 @@ The initializer returns nil for detached views, a hidden or minimized source win
 a hidden source view or no overlap. Partial overlap clips the image.
 For a known placement, `WindowBackdrop(key:frame:)` takes the entire source
 rectangle in receiver points, including negative origins. It does not copy pixels.
-For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.26.0/Sources/SwiftalDemo/GlassDemoWindow.swift).
+For a complete working pair see the [demo window](https://github.com/oozoofrog/Swiftal/blob/v0.26.1/Sources/SwiftalDemo/GlassDemoWindow.swift).
 
 ### Experimental macOS WindowServer composition
 

@@ -208,6 +208,7 @@ final class GlyphAtlas {
     private(set) var shapeMissCount: UInt64 = 0
     private(set) var glyphRasterMissCount: UInt64 = 0
     private(set) var glyphDrawCallCount: UInt64 = 0
+    private(set) var glyphUploadCount: UInt64 = 0
 
     /// A page above 1 MB stays with its view, because one new glyph copies it. A page with colors would make every page of
     /// a view without emoji four times as large.
@@ -556,9 +557,16 @@ final class GlyphAtlas {
             let origins = cells.map { CGPoint(x: (origin($0).x - start.x) / scale, y: (origin($0).y - start.y) / scale) }
             CTFontDrawGlyphs(first.key.font, cells.map(\.key.glyph), origins, count, ctx)
             glyphDrawCallCount &+= 1
-            for cell in cells {
-                texture.replace(region: MTLRegionMake2D(cell.x, cell.y, cell.w, cell.h), mipmapLevel: 0,
-                                withBytes: bytes + (cell.y - top) * ctx.bytesPerRow + (cell.x - left) * size, bytesPerRow: ctx.bytesPerRow)
+            // One upload for the new glyphs of a shelf, because all views wait for the same queue of the driver. The part as a
+            // whole can cover older glyphs at the start of its first shelf.
+            var uploads = cells
+            while let start = uploads.first {
+                let row = uploads.prefix { $0.y == start.y }
+                uploads = uploads.dropFirst(row.count)
+                let end = row.reduce((x: 0, height: 0)) { (max($0.x, $1.x + $1.w), max($0.height, $1.h)) }
+                texture.replace(region: MTLRegionMake2D(start.x, start.y, end.x - start.x, end.height), mipmapLevel: 0,
+                                withBytes: bytes + (start.y - top) * ctx.bytesPerRow + (start.x - left) * size, bytesPerRow: ctx.bytesPerRow)
+                glyphUploadCount &+= 1
             }
         }
         drawnHeight = max(oldHeight, y + shelf)

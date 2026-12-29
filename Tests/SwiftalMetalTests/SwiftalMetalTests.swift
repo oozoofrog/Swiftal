@@ -1867,6 +1867,39 @@ extension SwiftalMetalTests {
         #expect(atlas.glyphRasterMissCount == 26 && atlas.glyphDrawCallCount == 1)
     }
 
+    /// The second batch starts on a shelf that already has glyphs, and fills several more.
+    @Test func newGlyphsAreUploadedByShelfAndKeepTheOlderOnes() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice()), atlas = GlyphAtlas()
+        // They fit on a page of 256, so all new ones are one part, which starts right of the older ones and is as wide as the page.
+        let texts = (0..<80).map { TextRun(text: String(UnicodeScalar(0xAC00 + $0 * 28)!), frame: Rect2D(width: 40, height: 20), font: .init(size: 11)) }
+        func pixels(_ quads: some Sequence<GlyphQuad>) throws -> [[UInt8]] {
+            let texture = try #require(atlas.page?.texture)
+            return quads.map { quad in
+                let place = (quad.uv * Float(texture.width)).rounded(.toNearestOrEven), width = Int(place.z), height = Int(place.w)
+                var bytes = [UInt8](repeating: 0, count: width * height)
+                texture.getBytes(&bytes, bytesPerRow: width, from: MTLRegionMake2D(Int(place.x), Int(place.y), width, height), mipmapLevel: 0)
+                return bytes
+            }
+        }
+        let older = try pixels(atlas.prepare(Array(texts.prefix(5)), scale: 2, device: device).quads)
+        let uploads = atlas.glyphUploadCount, draws = atlas.glyphDrawCallCount
+        let quads = try atlas.prepare(texts, scale: 2, device: device).quads
+        let all = try pixels(quads), shelves = Set(quads.dropFirst(5).map(\.uv.y))
+        #expect(all.count == texts.count && Array(all.prefix(5)) == older)
+        #expect(all.allSatisfy { $0.contains { $0 > 0 } })
+        #expect(atlas.page?.texture.width == 256 && atlas.glyphDrawCallCount - draws == 1)
+        #expect(shelves.count > 2 && shelves.contains(quads[4].uv.y))
+        #expect(atlas.glyphUploadCount - uploads == UInt64(shelves.count))
+        // Each glyph has the pixels that it has alone on a page.
+        for index in [5, 6, 40, 79] {
+            let alone = GlyphAtlas(), quad = try alone.prepare([texts[index]], scale: 2, device: device).quads[0]
+            let texture = try #require(alone.page?.texture), place = (quad.uv * Float(texture.width)).rounded(.toNearestOrEven)
+            var bytes = [UInt8](repeating: 0, count: Int(place.z * place.w))
+            texture.getBytes(&bytes, bytesPerRow: Int(place.z), from: MTLRegionMake2D(Int(place.x), Int(place.y), Int(place.z), Int(place.w)), mipmapLevel: 0)
+            #expect(bytes == all[index])
+        }
+    }
+
     /// Each glyph of a batch has the same pixels as a glyph that is drawn alone.
     @Test(arguments: [Float(1), 2, 3]) func glyphsDrawnTogetherLookAsIfDrawnAlone(scale: Float) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())

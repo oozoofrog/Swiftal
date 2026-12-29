@@ -240,8 +240,8 @@ actor RenderCore {
         let active = input.visible && fps > 0
         if active && currentFPS != fps {
             currentFPS = fps
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(15, Float(fps)),
-                                                            maximum: Float(fps), preferred: Float(fps))
+            // One rate, not a range from 15: with two such ranges in an app, iOS gives both views a rate between, such as 40.
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(fps), maximum: Float(fps), preferred: Float(fps))
         }
         guard link.isPaused == active else { return }
         link.isPaused = !active

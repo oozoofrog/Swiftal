@@ -134,7 +134,8 @@ public struct GPURotor: Equatable, Hashable, Sendable, Codable {
 public enum FrameRatePolicy: Equatable, Hashable, Sendable {
     /// Adapts automatically (up to 60 fps normally, 15 fps in Low Power Mode).
     case automatic
-    /// Targets a fixed maximum frame rate (clamped to 1...120 fps).
+    /// Targets a fixed maximum frame rate (clamped to 1...120 fps). On iPhone more than 60 fps needs
+    /// `CADisableMinimumFrameDurationOnPhone` in the Info.plist of the app.
     case capped(Int)
     /// Targets `maximum` normally and `lowPower` when macOS Low Power Mode is enabled.
     case adaptive(maximum: Int, lowPower: Int)

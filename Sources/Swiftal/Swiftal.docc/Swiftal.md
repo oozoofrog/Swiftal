@@ -59,6 +59,10 @@ nil on UIKit platforms. Simulator builds omit drawable presentation timing.
 Use `host.engine` for scene state and `host.metalView.renderer` for renderer
 metrics. The UIKit view pauses drawing when its scene deactivates.
 
+Animations run at up to 60 fps. For 120 fps set `host.frameRatePolicy = .capped(120)`.
+An iPhone app also needs `CADisableMinimumFrameDurationOnPhone` with the value `true`
+in its Info.plist. Without it, iOS keeps every view at 60 fps.
+
 ## Embed a Metal surface with multi-touch input
 
 On iOS and iPadOS a single UIKit host can display a Metal scene between

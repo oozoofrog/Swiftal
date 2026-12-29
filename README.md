@@ -406,6 +406,12 @@ Canvas(size: viewport) { _, out in
 hostView.frameRatePolicy = .adaptive(maximum: 60, lowPower: 15) // or .capped(30), .onDemand
 ```
 
+`.automatic` animates at up to 60 fps. For 120 fps set `.capped(120)`. An iPhone app also needs this key in its Info.plist. Without it, iOS keeps every view at 60 fps. An iPad app does not need it.
+
+```xml
+<key>CADisableMinimumFrameDurationOnPhone</key><true/>
+```
+
 ### Particle morphs
 
 In SwiftalDemo, choose **Particles → 글자 전환** or run `swift run SwiftalDemo --morph`.

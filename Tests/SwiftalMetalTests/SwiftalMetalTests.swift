@@ -2414,6 +2414,36 @@ extension SwiftalMetalTests {
 }
 
 extension SwiftalMetalTests {
+    /// On an iPhone two views that asked for 15 to 60 and 15 to 120 got 40 and 80 fps.
+    @Test @MainActor func aViewAsksForOneRateAndNotForARange() async throws {
+        await startApplication()
+        let renderer = try MetalBackgroundRenderer(), core = renderer.core
+        let rect = NSRect(x: 100, y: 100, width: 100, height: 60)
+        let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        let view = SwiftalMetalView(frame: rect, renderer: renderer)
+        view.frameRatePolicy = .capped(40)
+        window.contentView = view
+        window.orderFrontRegardless()
+        view.submit(scene: motionScene)
+        CATransaction.flush()
+        let answer = GPURingStream(capacity: 1)
+        // A new scene asks for 120 until its first frame, the animation then for 40.
+        let watch = Task.detached(executorPreference: core.taskExecutor) {
+            defer { answer.push(1) }
+            for _ in 0..<800 {
+                if let range = await core.input.surface?.link.preferredFrameRateRange, range.maximum == 40 { return range.minimum }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            return 0
+        }
+        _ = runMainLoop { answer.generation > 0 }
+        window.orderOut(nil)
+        window.contentView = nil
+        runMainLoop(for: 0.05)
+        watch.cancel()
+        #expect(try await watch.value == 40)
+    }
+
     @Test @MainActor func closedRenderersGiveTheirBellBack() async throws {
         var bells = Set<ObjectIdentifier>()
         for _ in 0..<40 {

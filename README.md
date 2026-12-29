@@ -320,7 +320,7 @@ struct Inspector: SwiftalView {
 }
 ```
 
-Every view handler, control callback and host callback runs on the main actor; layout runs on its own actor and Metal encoding on a background queue.
+Every view handler, control callback and host callback runs on the main actor; layout runs on its own actor, and each view encodes its Metal work on its own thread.
 
 ---
 

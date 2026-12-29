@@ -342,6 +342,20 @@ let textures = await host.textures
 try await textures.upload(image, for: key)
 ```
 
+If you draw a texture yourself, let the completion handler of its command buffer start a main-actor task. `MTLTexture` is not
+`Sendable`, so tell the compiler that the drawn texture is safe to pass on:
+
+```swift
+// Before
+buffer.addCompletedHandler { _ in textures.register(texture, for: key) }
+
+// After
+nonisolated(unsafe) let drawn = texture  // nothing writes to it after this command buffer
+buffer.addCompletedHandler { _ in
+    Task { @MainActor in textures.register(drawn, for: key) }
+}
+```
+
 ### Statistics are async
 
 `resourceSnapshot()` of a host, a renderer and a `SwiftalMetalContext`, and `frameTimingSnapshot()` of a context, now need `await`. They

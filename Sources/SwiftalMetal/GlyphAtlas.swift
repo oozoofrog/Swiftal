@@ -187,6 +187,9 @@ final class GlyphAtlas {
         let x, y, w, h: Int
     }
     private var waiting = [Cell]()
+    /// Core Text makes the outline of a glyph for its box and keeps a few hundred of them for all threads. Six views that
+    /// each asked for 160 boxes before they drew made most outlines twice.
+    private static let maxWaiting = 64
     private var x = 0, y = 0, shelf = 0
     /// The part that a smaller page filled before it grew. Shelves beside it start at `oldSide`.
     private var oldSide = 0, oldHeight = 0
@@ -337,11 +340,11 @@ final class GlyphAtlas {
             hasMissingFont = false
             do {
                 for run in runs {
-                    try append(run)
+                    try append(run, device: device)
                     runEnds.append(quads.count)
                 }
                 for key in numericKeys {
-                    tables.append(try prewarm(key, scale: scale))
+                    tables.append(try prewarm(key, scale: scale, device: device))
                 }
                 try drawWaiting(device: device)
                 if page == nil {
@@ -381,7 +384,7 @@ final class GlyphAtlas {
         }
     }
 
-    private func prewarm(_ key: NumericFontKey, scale: Float) throws -> PrewarmedFontTable {
+    private func prewarm(_ key: NumericFontKey, scale: Float, device: MTLDevice) throws -> PrewarmedFontTable {
         if let hit = prewarmed[key] { return hit }
         let baseFont = fonts.resolveFont(key.font).font
         let metrics = fonts.fixedCellMetrics(for: key.font)
@@ -406,7 +409,7 @@ final class GlyphAtlas {
             if intrinsic && !usesRGBA { throw Packing.needsColor }
             var advance = CGSize.zero
             CTFontGetAdvancesForGlyphs(actualFont, .horizontal, &glyph, &advance, 1)
-            let entry = try place(Key(font: actualFont, glyph: glyph))
+            let entry = try place(Key(font: actualFont, glyph: glyph), device: device)
             table[codeUnit] = PrewarmedGlyph(
                 offset: entry.offset,
                 uv: entry.uv,
@@ -453,7 +456,7 @@ final class GlyphAtlas {
 
     var keptLines: Int { lines.count }
 
-    private func append(_ run: TextRun) throws {
+    private func append(_ run: TextRun, device: MTLDevice) throws {
         let shaped = shaped(run)
         let color = run.color.opacity(run.opacity).simd
         let clip = run.clipRect.vector
@@ -474,7 +477,7 @@ final class GlyphAtlas {
                 for item in glyphs[next..<line.end] {
                     if item.face != faceIndex { (faceIndex, face) = (item.face, shaped.face(item.face)) }
                     if face.hasColor && !usesRGBA { throw Packing.needsColor }
-                    let entry = try place(Key(font: face.font, glyph: item.glyph))
+                    let entry = try place(Key(font: face.font, glyph: item.glyph), device: device)
                     guard entry.offset.z > 0 else { continue }
                     let px = ((left + item.x) * scale).rounded()
                     let py = ((baseline - item.y) * scale).rounded()
@@ -492,8 +495,9 @@ final class GlyphAtlas {
         }
     }
 
-    private func place(_ key: Key) throws -> Entry {
+    private func place(_ key: Key, device: MTLDevice) throws -> Entry {
         if let hit = entries[key] { return hit }
+        if waiting.count == Self.maxWaiting { try drawWaiting(device: device) }
         glyphRasterMissCount &+= 1
         var glyph = key.glyph
         let box = CTFontGetBoundingRectsForGlyphs(key.font, .horizontal, &glyph, nil, 1)
@@ -523,7 +527,7 @@ final class GlyphAtlas {
         return entry
     }
 
-    /// Draws the new glyphs of a batch together: one Core Text call for many glyphs takes half the time of a call for each.
+    /// Draws new glyphs of a batch together: one Core Text call for many glyphs takes half the time of a call for each.
     private func drawWaiting(device: MTLDevice) throws {
         guard !waiting.isEmpty else { return }
         let texture = try writableTexture(device: device), size = usesRGBA ? 4 : 1
@@ -570,7 +574,6 @@ final class GlyphAtlas {
             }
         }
         drawnHeight = max(oldHeight, y + shelf)
-        // The first batch of a large document has thousands of cells, and later ones only a few.
-        waiting = []
+        waiting.removeAll(keepingCapacity: true)
     }
 }

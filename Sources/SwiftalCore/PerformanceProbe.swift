@@ -1,6 +1,10 @@
+#if canImport(Darwin)
 import Darwin
+#endif
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 /// Process-level CPU, retired instruction, cycle, wakeup, and memory snapshot
 /// read directly from macOS `proc_pid_rusage(RUSAGE_INFO_V4)`.
@@ -19,6 +23,9 @@ public struct SwiftalProcessMetrics: Equatable, Sendable, Codable {
 
 /// Low-overhead single-syscall probe for real process CPU & instruction accounting.
 public enum SwiftalProcessProbe {
+    #if os(Windows)
+    public static func sample(pid: Int32 = ProcessInfo.processInfo.processIdentifier) -> SwiftalProcessMetrics? { nil }
+    #else
     private static let tickToSeconds: Double = {
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)
@@ -48,10 +55,16 @@ public enum SwiftalProcessProbe {
         return nil
         #endif
     }
+    #endif
 }
 
 /// Zero-overhead-when-disabled `OSSignposter` wrapper for Instruments profiling.
 public enum SwiftalSignpost {
+    #if os(Windows)
+    public static func begin(_ name: StaticString) -> Int? { nil }
+    public static func end(_ name: StaticString, _ state: Int?) {}
+    public static func event(_ name: StaticString) {}
+    #else
     public static let poster = OSSignposter(subsystem: "Swiftal", category: .pointsOfInterest)
 
     @inline(__always)
@@ -71,6 +84,7 @@ public enum SwiftalSignpost {
         guard poster.isEnabled else { return }
         poster.emitEvent(name)
     }
+    #endif
 }
 
 /// Renderer-local buffer capacities and shared context resources. Context queries

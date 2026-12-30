@@ -246,10 +246,12 @@ final class TextNode: LayoutNode {
     /// Single-line ideal size, wrapping only when a finite width smaller than the ideal is proposed.
     override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
         let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        #if canImport(CoreText)
         if !spans.isEmpty {
             return CoreTextMeasurer.layout(text, font: font, width: width, limit: lineLimit,
                                            mode: truncationMode, spans: spans).size
         }
+        #endif
         return measurer.measure(text, font: font, maxWidth: width, lineLimit: lineLimit, truncationMode: truncationMode)
     }
 
@@ -300,7 +302,7 @@ final class NumericTextNode: LayoutNode {
     }
 
     override func sizeThatFits(_ proposal: ProposedSize) -> Size2D {
-        let metrics = CoreTextMeasurer.fixedCellMetrics(for: font)
+        let metrics = PlatformTextMeasurer.fixedCellMetrics(for: font)
         let advance = slotAdvance > 0 ? slotAdvance : metrics.advance
         let idealWidth = (advance * Float(maxSlots)).rounded(.up)
         let width = proposal.width.flatMap { $0.isFinite ? min($0, idealWidth) : nil } ?? idealWidth

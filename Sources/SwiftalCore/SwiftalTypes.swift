@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(simd)
 import simd
+#endif
 
 public struct Point2D: Equatable, Hashable, Sendable, Codable {
     public var x: Float

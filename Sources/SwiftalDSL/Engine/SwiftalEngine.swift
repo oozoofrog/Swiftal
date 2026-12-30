@@ -1,6 +1,12 @@
+#if os(Windows)
+import func WinSDK.GetCurrentThreadId
+#else
 import Darwin
+#endif
 import Foundation
+#if canImport(os)
 import os
+#endif
 import SwiftalCore
 
 /// Background layout, diff and interaction engine.
@@ -130,9 +136,13 @@ public final class SwiftalEngine: @unchecked Sendable {
         }
 
         private static func currentThreadID() -> UInt64 {
+            #if os(Windows)
+            return UInt64(GetCurrentThreadId())
+            #else
             var tid: UInt64 = 0
             pthread_threadid_np(nil, &tid)
             return tid
+            #endif
         }
 
         var isCurrent: Bool {
@@ -182,9 +192,11 @@ public final class SwiftalEngine: @unchecked Sendable {
                 }
                 let work = queue.removeFirst()
                 lock.unlock()
-                autoreleasepool {
-                    work()
-                }
+                #if canImport(ObjectiveC)
+                autoreleasepool(invoking: work)
+                #else
+                work()
+                #endif
             }
         }
     }
@@ -203,7 +215,7 @@ public final class SwiftalEngine: @unchecked Sendable {
     public init<Root: SwiftalView>(
         root: Root,
         consumer: (any SwiftalSceneConsumer)? = nil,
-        measurer: any TextMeasurer = CoreTextMeasurer.shared,
+        measurer: any TextMeasurer = PlatformTextMeasurer.shared,
         viewport: Size2D = Size2D(width: 800, height: 600),
         scale: Float = 2,
         clearColor: ColorRGBA = .ground
@@ -219,7 +231,7 @@ public final class SwiftalEngine: @unchecked Sendable {
     /// Root built by a `@Sendable` closure that is re-run (off the main thread) on every pass.
     public convenience init<Root: SwiftalView>(
         consumer: (any SwiftalSceneConsumer)? = nil,
-        measurer: any TextMeasurer = CoreTextMeasurer.shared,
+        measurer: any TextMeasurer = PlatformTextMeasurer.shared,
         viewport: Size2D = Size2D(width: 800, height: 600),
         scale: Float = 2,
         clearColor: ColorRGBA = .ground,
@@ -596,6 +608,18 @@ public final class SwiftalEngine: @unchecked Sendable {
             return state.offset(of: region, primary: scene.primaryScrollRegion?.groupId, at: GPUMotionClock.now())
         }
     }
+
+    #if os(Windows)
+    // Keep camera, mesh, scroll and projection state on the same revision and clock tick.
+    package func windowsFrame() -> (RenderScene, [SpaceTransform], [ResolvedMesh3D])? {
+        shared.withLock { state in
+            guard let scene = state.scene else { return nil }
+            let time = GPUMotionClock.now()
+            let spaces = state.spaces(at: time)
+            return (scene, spaces, state.spatial.meshes(for: scene, spaces: spaces, at: time))
+        }
+    }
+    #endif
 
     /// Current content → view mapping of every coordinate space (index = group id).
     public func currentSpaces() -> [SpaceTransform] { shared.withLock { $0.spaces() } }

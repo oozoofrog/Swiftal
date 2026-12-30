@@ -1,7 +1,13 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
+#if canImport(CoreText)
 import CoreText
+#endif
 import Foundation
+#if canImport(os)
 import os
+#endif
 #if canImport(AppKit)
 import AppKit
 #endif
@@ -24,6 +30,9 @@ extension TextMeasurer {
         return size
     }
 }
+
+#if canImport(CoreText)
+public typealias PlatformTextMeasurer = CoreTextMeasurer
 
 /// Thread-safe CoreText measurer usable off the main thread during background layout.
 public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
@@ -311,3 +320,4 @@ public final class CoreTextMeasurer: TextMeasurer, @unchecked Sendable {
         #endif
     }
 }
+#endif

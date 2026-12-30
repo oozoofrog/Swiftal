@@ -27,6 +27,10 @@ package struct Markdown {
     package private(set) var spans: [Span] = []
 
     package init(_ source: String) {
+        #if os(Windows)
+        // Windows Foundation lacks AttributedString's Markdown parser.
+        text = source
+        #else
         guard let parsed = try? AttributedString(markdown: source) else {
             text = source
             return
@@ -68,5 +72,6 @@ package struct Markdown {
                                   heading: heading, bold: bold, italic: italic, code: code))
             }
         }
+        #endif
     }
 }

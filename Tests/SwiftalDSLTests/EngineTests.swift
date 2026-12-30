@@ -10,8 +10,8 @@ private struct ProbeView: SwiftalView {
     var stallMicroseconds: UInt32 = 0
 
     var body: some SwiftalView {
-        bodyThreads.append(pthread_main_np() != 0)
-        if stallMicroseconds > 0 { usleep(stallMicroseconds) }
+        bodyThreads.append(isMainExecutionContext())
+        if stallMicroseconds > 0 { Thread.sleep(forTimeInterval: Double(stallMicroseconds) / 1_000_000) }
         return VStack {
             Text("count \(counter.value)")
             HeatBar(fraction: Float(counter.value) / 100)
@@ -60,7 +60,7 @@ private struct Grid: SwiftalView {
 @Suite("SwiftalEngine background pipeline")
 struct EngineTests {
     @Test @MainActor func bodyAndLayoutRunOffTheMainThread() async {
-        #expect(pthread_main_np() != 0, "test must start on the main thread to make the proof meaningful")
+        #expect(isMainExecutionContext(), "test must start on the main thread to make the proof meaningful")
         let threads = Log<Bool>()
         let consumer = MockConsumer()
         let counter = Signal(0)

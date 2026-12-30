@@ -1,5 +1,8 @@
 import Foundation
+import SwiftalCore
+#if canImport(os)
 import os
+#endif
 
 /// Thread-safe reactive value.
 ///

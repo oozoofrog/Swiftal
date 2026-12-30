@@ -1,7 +1,26 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 import SwiftalCore
 import SwiftalDSL
+
+// On Windows the main dispatch queue can run on a worker thread in swift-testing.
+#if os(Windows)
+private final class MainQueueProbe: @unchecked Sendable {
+    static let shared = MainQueueProbe()
+    let key = DispatchSpecificKey<Bool>()
+    private init() { DispatchQueue.main.setSpecific(key: key, value: true) }
+}
+#endif
+
+func isMainExecutionContext() -> Bool {
+    #if os(Windows)
+    DispatchQueue.getSpecific(key: MainQueueProbe.shared.key) == true
+    #else
+    pthread_main_np() != 0
+    #endif
+}
 
 /// Deterministic measurer: 8 pt per character, 16 pt line height, wraps on `maxWidth`.
 struct FixedMeasurer: TextMeasurer {
@@ -25,7 +44,7 @@ final class MockConsumer: SwiftalSceneConsumer {
     let state = OSAllocatedUnfairLock(initialState: State())
 
     func submit(scene: RenderScene) {
-        let onMain = pthread_main_np() != 0
+        let onMain = isMainExecutionContext()
         state.withLock {
             $0.scenes.append(scene)
             $0.submittedOnMain.append(onMain)

@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 /// Thread-safe, zero-layout-invalidation ring buffer feeding live scalar series directly
 /// into SwiftalMetal's GPU storage buffers (sparklines, waveforms, real-time telemetry).

@@ -1,6 +1,10 @@
 import Foundation
+#if canImport(QuartzCore)
 import QuartzCore
+#endif
+#if canImport(os)
 import os
+#endif
 
 /// Per-primitive GPU animation parameters evaluated directly in the vertex shader
 /// with zero layout passes or scene buffer rebuilds.

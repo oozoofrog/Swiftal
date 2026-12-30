@@ -1,4 +1,6 @@
+#if canImport(simd)
 import simd
+#endif
 
 extension ParticleAttraction.OrbitLight {
     /// Bake a diffuse point light into a vertex color. Supply the vertex,

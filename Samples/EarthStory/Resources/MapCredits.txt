@@ -1,0 +1,40 @@
+지구 연대기 / EarthStory
+지형 자료와 이용 조건
+
+아래 네 자료의 원저작자들은 CC BY 4.0으로 자료를 공개했습니다.
+https://creativecommons.org/licenses/by/4.0/
+
+Xianzhi Cao 외 (2024)
+Earth's tectonic and plate boundary evolution over 1.8 billion years
+https://doi.org/10.5281/zenodo.13628813
+판 회전 모형으로 대륙 지각의 경계를 재배치하고 18억~5억 8천만 년 전 지도 사이의 판 이동량을 계산했습니다. 해안선, 고도, 수심과 얼음은 예시로 그렸습니다.
+
+Christopher R. Scotese & Nicky M. Wright (2018)
+PALEOMAP Paleodigital Elevation Models (PaleoDEMS) for the Phanerozoic, v2
+https://doi.org/10.5281/zenodo.5460860
+6분 간격 수치 표고 모형을 평활화하고 0.5도 간격으로 다시 표본화했습니다.
+
+A. T. Kocsis & C. R. Scotese
+PaleoMAP PaleoCoastlines data, v7.3
+https://doi.org/10.5281/zenodo.7994000
+v19o_r1c 판 경계와 회전 모형으로 현재의 일곱 지점을 복원도 시기의 추정 좌표로 환산했습니다. 5억 4천만~500만 년 전 지도 사이의 판 이동량도 계산했습니다.
+
+Gowan, Evan J (2019)
+Global ice sheet reconstruction for the past 80000 years [dataset]. PANGAEA
+https://doi.org/10.1594/PANGAEA.905800
+PaleoMIST의 0.25도 간격 지형과 빙상 두께를 0.5도 간격으로 바꾸고 빙상 영역을 추출한 뒤 빙상 경계까지의 거리로 확장과 후퇴를 보간했습니다.
+30만 년 전의 예시에는 위 자료의 현대 지형과 아래의 해수면 추정값을 활용했습니다.
+
+그 밖의 자료
+
+R. M. Spratt & L. E. Lisiecki (2016)
+Global Sea Level Reconstruction using Stacked Records from 0–800 ka, NOAA/WDS Paleoclimatology
+https://doi.org/10.25921/rd66-5820
+
+현대 지형은 NOAA ETOPO5 고도·수심 및 Natural Earth 1:50,000,000 육지·호수 경계를 이용했습니다.
+https://www.ngdc.noaa.gov/mgg/global/relief/ETOPO5/TOPO/ETOPO5/ETOPO5.txt
+https://www.naturalearthdata.com/about/terms-of-use/
+
+시대별 지형을 공통 8비트 격자로 변환했습니다. 중간 시점의 지형은 두 지도와 판 운동 또는 빙상 거리 자료를 이용한 시각적 추정입니다. 색과 조명은 지형을 구별하기 위한 표현입니다.
+45억 4천만 년 전부터 23억 3천만 년 전까지 다섯 장면은 자체 제작한 상상도입니다.
+상세 설명과 변환 코드는 Samples/EarthStory/README.md와 Tools 폴더에서 확인할 수 있습니다.

@@ -1,5 +1,7 @@
+#if !os(Windows)
 import CoreGraphics
 import CoreText
+#endif
 import Foundation
 
 /// Ordered samples in a centered coordinate system, positive y pointing down.
@@ -17,6 +19,10 @@ public struct ParticleCloud: Equatable, Sendable {
     public init(text: String, font: FontSpec = .init(size: 144, weight: .heavy), spacing: Float = 2) {
         guard !text.isEmpty, spacing.isFinite, spacing > 0, font.size.isFinite, font.size > 0,
               font.tracking.isFinite else { points = []; return }
+        #if os(Windows)
+        let (w, h, pixels) = WindowsTextMeasurer.shared.particleMask(text, font: font, spacing: spacing)
+        var mask = pixels
+        #else
         let line = CTLineCreateWithAttributedString(CoreTextMeasurer.attributedString(text, font: font))
         let box = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
         guard !box.isEmpty, box.width.isFinite, box.height.isFinite else { points = []; return }
@@ -33,6 +39,7 @@ public struct ParticleCloud: Equatable, Sendable {
             ctx.textPosition = CGPoint(x: step - box.minX, y: step - box.minY)
             CTLineDraw(line, ctx)
         }
+        #endif
         var ordered = [SIMD2<Float>]()
         let offsets = [1, w, -1, -w, w+1, w-1, 1-w, -1-w]
         var queue = [Int]()

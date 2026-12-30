@@ -1,6 +1,6 @@
 # Swiftal
 
-**Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
+**Declarative Swift UI with background layout, Metal on Apple platforms and Direct3D 11 on Windows.**
 
 [Swiftal 0.24.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
@@ -8,7 +8,48 @@
 in an existing SwiftUI, AppKit or UIKit app and keep that screen's source compatible
 throughout 1.x. The roadmap defines the planned API guarantees and the checks for release.
 
-## Install Swiftal 0.24.0
+## Explore EarthStory
+
+[EarthStory](Samples/EarthStory/README.md) is a Korean-language globe and timeline from Earth's formation to 29 December 2026. Rotate the globe, switch between planetary changes and individual objects, or follow 48 stories on a guided tour. The terrain follows each story's era. Watch the continents move, seas open and ice sheets retreat between 159 offline maps. Lock the view to compare a location through time or enable the guided camera.
+
+Run `swift run -c release EarthStory` on Windows or macOS. Add `--terrain --play --follow` after `EarthStory` to watch the breakup of Pangea with camera tracking. Terrain playback supports a 30 or 60 fps cap and 0.5×, 1× and 2× speeds. Use `swift run -c release EarthStory --smoke-test` to exercise the globe and all 48 quizzes offscreen. On a Mac, open [EarthStory.xcodeproj](Samples/EarthStory/EarthStory.xcodeproj) and select **EarthStoryApp** for the Apple platforms.
+
+## Run Aster on Windows and Apple platforms
+
+[Aster](Samples/Aster/README.md) uses one Swiftal view tree for four screens. Explore five fictional planets, change the orbit speed, compare measurements and save planets to a session-only journal.
+
+Run `swift run -c release Aster` from this checkout on Windows or macOS. To exercise all four screens offscreen, run `swift run -c release Aster --smoke-test`. For iPhone, iPad, Apple TV or Vision Pro, open [Aster.xcodeproj](Samples/Aster/Aster.xcodeproj) on a Mac and run the **AsterApp** scheme.
+
+## Windows preview
+
+Use this checkout for Windows support. The 0.14.0 release predates it. On Windows x64 install Swift for Windows, Visual Studio C++ Build Tools and the Windows SDK. This branch was tested with Swift 6.4.4.
+
+```powershell
+swift test
+swift run SwiftalDemo --smoke-test
+swift run -c release SwiftalDemo
+```
+
+The smoke test reads the hidden Direct3D back buffer and checks the cube colour. In the interactive demo, select **Rotate cube** to change its orientation.
+
+```swift
+import Swiftal
+
+let engine = SwiftalEngine(viewport: Size2D(width: 800, height: 600), scale: 1) {
+    Viewport3D(id: "stage") {
+        Scene3D(id: "box") { frame in
+            Mesh3D.box(center: SIMD3(frame.midX, frame.midY, 0), size: SIMD3(repeating: 140), color: .cyan)
+        }
+    }
+}
+try SwiftalWindowsHost(engine: engine).run(title: "Swiftal")
+```
+
+The Win32 host uses Direct3D 11 with a WARP fallback. It renders depth-tested meshes, lines, projected surfaces, basic shapes and text. GDI supplies glyph masks and metrics. Mouse clicks, drags, hover, wheel scrolling and keyboard focus use SwiftalEngine. The window uses one layout point per client pixel. Call `renderOffscreen()` on the main actor to read tightly packed BGRA8 pixels.
+
+Windows can draw package-provided BGRA images and apply Direct3D pixel shaders to registered texture planes. Both interfaces are internal to the package. Windows omits Metal-specific effects, sparkline slots, native inline text editing, menus and accessibility adapters. `Text(markdown:)` displays the original source, including formatting markers. Gradients, glass, shadows, line widths, typography and heat bars have simplified rendering. The Metal, benchmark and Apple host targets remain Apple-only.
+
+## Install Swiftal 0.24.0 on Apple platforms
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.0+ and add this dependency to your package.
 

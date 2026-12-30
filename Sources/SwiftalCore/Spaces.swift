@@ -1,6 +1,10 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
+#if canImport(simd)
 import simd
+#endif
 
 /// Scrollable axes of a `ScrollView`.
 public struct ScrollAxis: OptionSet, Sendable, Hashable {

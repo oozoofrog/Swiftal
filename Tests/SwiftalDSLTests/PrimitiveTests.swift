@@ -1,10 +1,13 @@
+#if canImport(CoreText)
 import CoreText
+#endif
 import SwiftalCore
 import SwiftalDSL
 import Testing
 
 @Suite("GPU-native primitives & modifiers")
 struct PrimitiveTests {
+    #if canImport(CoreText)
     @Test func miniatureLabelsRespectPointSize() {
         let font = FontSpec(family: "Menlo-Bold", size: 3)
         #expect(CTFontGetSize(CoreTextMeasurer.makeCTFont(font)) == 3)
@@ -28,6 +31,8 @@ struct PrimitiveTests {
             #expect(spaced.width > plain.width)
         }
     }
+
+    #endif
 
     @Test func sparklineEmitsSlotAndRegistersStreamOnce() async throws {
         let stream = GPURingStream(capacity: 64, minValue: 0, maxValue: 100)

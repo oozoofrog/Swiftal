@@ -2,6 +2,14 @@
 .swiftpm/
 .DS_Store
 *.xcodeproj
+!Samples/Aster/Aster.xcodeproj/
+Samples/Aster/Aster.xcodeproj/*
+!Samples/Aster/Aster.xcodeproj/project.pbxproj
+!Samples/Aster/Aster.xcodeproj/xcshareddata/
+!Samples/EarthStory/EarthStory.xcodeproj/
+Samples/EarthStory/EarthStory.xcodeproj/*
+!Samples/EarthStory/EarthStory.xcodeproj/project.pbxproj
+!Samples/EarthStory/EarthStory.xcodeproj/xcshareddata/
 !Tools/SwiftalCanvas/SwiftalCanvas.xcodeproj/
 Tools/SwiftalCanvas/SwiftalCanvas.xcodeproj/*
 !Tools/SwiftalCanvas/SwiftalCanvas.xcodeproj/project.xcproj

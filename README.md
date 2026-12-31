@@ -2,18 +2,18 @@
 
 **Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
 
-[Swiftal 0.26.2 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+[Swiftal 0.27.0 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
 **[Road to Swiftal 1.0](ROADMAP.md)** · Our goal is to let teams ship a real-time screen
 in an existing SwiftUI, AppKit or UIKit app and keep that screen's source compatible
 throughout 1.x. The roadmap defines the planned API guarantees and the checks for release.
 
-## Install Swiftal 0.26.2
+## Install Swiftal 0.27.0
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.2+ and add this dependency to your package.
 
 ```swift
-.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.26.2")
+.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.27.0")
 ```
 
 Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the Metal resource bundle with the app.
@@ -27,9 +27,17 @@ Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the
 
 UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. Native text fields use AppKit or UIKit. The rich text editor, AppKit menus, process metrics and experimental external window composition require macOS. Ordinary Release builds exclude the private QuartzCore backend.
 
-Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.26.2 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.26.2). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
+Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.27.0 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.27.0). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
 
-### New in 0.26.2
+### New in 0.27.0
+
+- `PrimitiveEmitter.translated(by:clip:_:)` lets a drawing start at zero and stand anywhere. `emit(_:at:clip:)` places a recorded drawing in several canvases. Read [Reuse a drawing](Sources/Swiftal/Swiftal.docc/Swiftal.md#reuse-a-drawing).
+- `.minimumScaleFactor(_:)` makes a text with a line limit smaller before it ends in `…`. `PrimitiveEmitter.text` takes `lineLimit` and `minimumScaleFactor` too.
+- `FontSpec.width(of:)` and `FontSpec.scaled(toFit:width:minimumScaleFactor:)` measure one line for a drawing that depends on the size of its text.
+- `PrimitiveEmitter.polyline(_:color:width:glow:)` joins points with lines. `Rect2D.offset(by:)` moves a rectangle.
+- Nothing was removed. If your app has extensions with these names and parameters, remove yours or rename them.
+
+### Added in 0.26.2
 
 - On macOS, VoiceOver and other accessibility clients find the elements of a Swiftal view. Before, an element was gone by the time a client asked about it.
 - An accessibility search by position gives the element in front, in the same order as a click.

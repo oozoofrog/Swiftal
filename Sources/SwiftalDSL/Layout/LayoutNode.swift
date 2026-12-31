@@ -315,6 +315,14 @@ final class TextSizer {
                                                    truncationMode: truncationMode))
     }
 
+    /// `font`, made smaller until the text needs no more than `lineLimit` lines.
+    func scaled(_ font: FontSpec, _ text: String, spans: [Markdown.Span], width: Float, lineLimit: Int,
+                minimumScaleFactor: Float) -> FontSpec {
+        font.scaled(width: width, lineLimit: lineLimit, minimumScaleFactor: minimumScaleFactor) {
+            measured(text, spans: spans, font: $0, maxWidth: $1, lineLimit: $2, truncationMode: .tail).size
+        }
+    }
+
     func fixedCellMetrics(for font: FontSpec) -> CoreTextMeasurer.FixedCellMetrics { caches.fixedCellMetrics(for: font) }
 }
 
@@ -326,13 +334,14 @@ final class TextNode: LeafNode {
     let alignment: TextAlignment
     let lineLimit: Int?
     let truncationMode: TextTruncationMode
+    let minimumScaleFactor: Float
     let sizer: TextSizer
     /// The text without a line break. It holds for every width that the text fits into.
     private var natural: MeasuredText?
-    private var last: (width: Float?, measured: MeasuredText)?
+    private var last: (width: Float?, font: FontSpec, measured: MeasuredText)?
 
     init(id: UInt64, text: String, spans: [Markdown.Span] = [], font: FontSpec, color: ColorRGBA, alignment: TextAlignment,
-         lineLimit: Int?, truncationMode: TextTruncationMode, sizer: TextSizer) {
+         lineLimit: Int?, truncationMode: TextTruncationMode, minimumScaleFactor: Float = 1, sizer: TextSizer) {
         self.text = text
         self.spans = spans
         self.font = font
@@ -340,6 +349,7 @@ final class TextNode: LeafNode {
         self.alignment = alignment
         self.lineLimit = lineLimit
         self.truncationMode = truncationMode
+        self.minimumScaleFactor = minimumScaleFactor
         self.sizer = sizer
         super.init(id: id)
     }
@@ -352,21 +362,30 @@ final class TextNode: LeafNode {
         return measure(at: width).size
     }
 
+    /// The font that the text has at `width`.
+    private func font(at width: Float?) -> FontSpec {
+        guard minimumScaleFactor < 1, let lineLimit, let width else { return font }
+        if let last, last.width == width { return last.font }
+        return sizer.scaled(font, text, spans: spans, width: width, lineLimit: lineLimit,
+                            minimumScaleFactor: minimumScaleFactor)
+    }
+
     private func measure(at width: Float?) -> MeasuredText {
+        let font = font(at: width)
         let measured = sizer.measured(text, spans: spans, font: font, maxWidth: width, lineLimit: lineLimit,
                                       truncationMode: truncationMode)
         // Wrapped text is as wide as its proposal. A line limit can cut the text at a line break of its own.
         if sizer.isCoreText, lineLimit == nil, width.map({ measured.size.width < $0 }) ?? true {
             natural = measured
         } else {
-            last = (width, measured)
+            last = (width, font, measured)
         }
         return measured
     }
 
     /// The glyphs of the text in its frame. Nil for a text that the renderer has to shape.
-    private var shaped: ShapedText? {
-        for measured in [natural, last?.measured] {
+    private func shaped(_ font: FontSpec) -> ShapedText? {
+        for measured in [natural, last?.font == font ? last?.measured : nil] {
             switch measured?.glyphs {
             case .shaped(let shaped) where shaped.fits(frame.width): return shaped
             case .missingFont: return nil
@@ -380,6 +399,7 @@ final class TextNode: LeafNode {
     }
 
     override func paint(_ emitter: Emitter) {
+        let font = font(at: frame.width)
         var run = TextRun(
             text: text,
             frame: frame,
@@ -392,7 +412,7 @@ final class TextNode: LeafNode {
             nodeID: id, scrollGroup: emitter.space, lineLimit: lineLimit, truncationMode: truncationMode
         )
         run.spans = spans
-        run.glyphs.shaped = shaped
+        run.glyphs.shaped = shaped(font)
         emitter.textRuns.append(run)
     }
 }
@@ -585,7 +605,7 @@ final class CanvasNode: LeafNode {
         for local in canvas.transformSpaces {
             let parent = spaces[Int(local.parent)]
             let groupId = emitter.allocateSpace()
-            let clip = local.parent == 0 ? emitter.clip : .infinite
+            let clip = local.parent == 0 ? local.outerClip.intersected(with: emitter.clip) : local.outerClip
             emitter.transformRegions.append(TransformRegionInfo(
                 id: local.id, groupId: groupId, frame: local.frame, declared: local.declared,
                 parentGroup: UInt16(truncatingIfNeeded: parent), clipRect: clip, clips: local.clips,

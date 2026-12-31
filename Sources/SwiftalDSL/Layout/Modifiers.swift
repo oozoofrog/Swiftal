@@ -41,6 +41,7 @@ enum ViewModifierKind: Sendable {
     case font(FontSpec)
     case lineLimit(Int?)
     case truncation(TextTruncationMode)
+    case minimumScale(Float)
     indirect case accessibility(AccessibilityNode)
     case focus(String, (@MainActor @Sendable () -> Void)?, (@MainActor @Sendable (Int) -> Void)?)
     case cursor(PointerCursor)
@@ -204,6 +205,10 @@ extension SwiftalView {
     @inlinable
     public func truncationMode(_ mode: TextTruncationMode) -> ModifiedContent<Self> { modifier(.truncation(mode)) }
 
+    /// Texts with a line limit get smaller before they are truncated, down to `factor` times their font size.
+    @inlinable
+    public func minimumScaleFactor(_ factor: Float) -> ModifiedContent<Self> { modifier(.minimumScale(factor)) }
+
     // MARK: Interaction
 
     @inlinable
@@ -355,6 +360,7 @@ extension ViewModifierKind {
         switch self {
         case .lineLimit(let limit): inner = context; inner.lineLimit = .some(limit)
         case .truncation(let mode): inner = context; inner.truncationMode = mode
+        case .minimumScale(let factor): inner = context; inner.minimumScaleFactor = factor
         case .foreground(let color): inner = context; inner.foreground = color
         case .font(let font): inner = context; inner.font = font
         case .tracking(let value): inner = context; inner.tracking = value
@@ -369,7 +375,7 @@ extension ViewModifierKind {
         func id(_ tag: NodeTag) -> UInt64 { Identity.mix(child.id, tag.rawValue) }
 
         switch self {
-        case .lineLimit, .truncation, .foreground, .font, .tracking, .textAlignment, .identity,
+        case .lineLimit, .truncation, .minimumScale, .foreground, .font, .tracking, .textAlignment, .identity,
              .backgroundView, .overlayView:
             return child
         case .padding(let insets):

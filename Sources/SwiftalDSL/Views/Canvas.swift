@@ -3,7 +3,8 @@ import SwiftalCore
 /// Escape hatch emitting arbitrary GPU primitives inside any layout.
 ///
 /// `draw` runs in the background layout pass, during emit, and receives the canvas's
-/// placed frame in viewport coordinates. The engine then intersects each primitive's `clipRect`
+/// placed frame in viewport coordinates. Wrap a drawing in `PrimitiveEmitter.translated(by:clip:_:)` to start at zero
+/// instead. The engine then intersects each primitive's `clipRect`
 /// with the inherited clip, multiplies opacity, offsets `zIndex`, and fills a zero `nodeID`.
 /// With `size == nil` the canvas fills its proposal like a shape.
 public struct Canvas: SwiftalView {
@@ -20,15 +21,18 @@ public struct Canvas: SwiftalView {
 /// Local `PrimitiveEmitter.transformed` scope (mapped to a global GPU transform group at emit time).
 struct CanvasSpace: Sendable {
     let id: String
-    let frame: Rect2D
+    var frame: Rect2D
     let declared: GroupTransform
-    let parent: UInt32
+    var parent: UInt32
     let clips: Bool
+    /// The clip around the scope, in the coordinates of its parent.
+    var outerClip: Rect2D = .infinite
 }
 
 /// Collects primitives / text runs / streams drawn by a `Canvas`.
 public struct PrimitiveEmitter: Sendable {
-    public let bounds: Rect2D
+    /// The canvas. Inside `translated(by:clip:_:)`, it is given in the coordinates of the scope.
+    public private(set) var bounds: Rect2D
     public private(set) var primitives: [RenderPrimitive] = []
     public private(set) var textRuns: [TextRun] = []
     public private(set) var numericTextSlots: [NumericTextSlot] = []
@@ -95,6 +99,103 @@ public struct PrimitiveEmitter: Sendable {
         localSpace = UInt32(transformSpaces.count)
         body(&self)
         localSpace = saved
+    }
+
+    /// Emits `body` moved by `offset`, so a drawing can start at zero and stand anywhere:
+    /// `out.translated(by: frame.origin) { drawGauge(&$0) }`. `clip` is in the coordinates of `body`.
+    ///
+    /// The numbers are moved while the scene is built. For content that moves between layouts, use `transformed`.
+    public mutating func translated(by offset: Point2D, clip: Rect2D? = nil, _ body: (inout PrimitiveEmitter) -> Void) {
+        let start = mark(), outer = bounds, attraction = particleAttraction
+        particleAttraction = nil
+        bounds = outer.offset(by: Point2D(x: -offset.x, y: -offset.y))
+        body(&self)
+        bounds = outer
+        move(from: start, by: offset, clip: clip)
+        particleAttraction = particleAttraction ?? attraction
+    }
+
+    /// Adds everything that `recording` holds, moved by `offset`. `clip` is in the coordinates of the recording.
+    ///
+    /// Record a drawing once and place it in many canvases or layouts. Text keeps its measured size.
+    public mutating func emit(_ recording: PrimitiveEmitter, at offset: Point2D = .zero, clip: Rect2D? = nil) {
+        let start = mark(), morphs = UInt32(particleMorphs.count), attraction = particleAttraction
+        let known = UInt32(recording.transformSpaces.count), base = UInt32(transformSpaces.count), space = localSpace
+        func global(_ local: UInt32) -> UInt32 { local > 0 && local <= known ? base + local : space }
+        for var scope in recording.transformSpaces {
+            scope.parent = global(scope.parent)
+            transformSpaces.append(scope)
+        }
+        primitives.reserveCapacity(primitives.count + recording.primitives.count)
+        for var primitive in recording.primitives {
+            primitive.scrollGroup = global(primitive.scrollGroup)
+            if primitive.isMorph { primitive.streamID += morphs }
+            primitives.append(primitive)
+        }
+        for var run in recording.textRuns {
+            run.scrollGroup = global(run.scrollGroup)
+            textRuns.append(run)
+        }
+        for var slot in recording.numericTextSlots {
+            slot.scrollGroup = global(slot.scrollGroup)
+            numericTextSlots.append(slot)
+        }
+        particleMorphs += recording.particleMorphs
+        streams += recording.streams
+        numericStreams += recording.numericStreams
+        particleAttraction = recording.particleAttraction
+        particleAttraction?.scrollGroup = global(recording.particleAttraction?.scrollGroup ?? 0)
+        move(from: start, by: offset, clip: clip)
+        particleAttraction = particleAttraction ?? attraction
+    }
+
+    private typealias Mark = (primitives: Int, textRuns: Int, slots: Int, spaces: Int)
+
+    private func mark() -> Mark { (primitives.count, textRuns.count, numericTextSlots.count, transformSpaces.count) }
+
+    /// Moves everything after `start`. A group moves with its origin, so its content needs the same offset. Only what
+    /// stands directly in this scope takes `clip`: a group clips its content in coordinates that pan and zoom.
+    private mutating func move(from start: Mark, by offset: Point2D, clip: Rect2D?) {
+        let space = localSpace
+        func moved(_ rect: Rect2D, in group: UInt32) -> Rect2D {
+            var rect = rect
+            if group == space, let clip { rect = rect == .infinite ? clip : rect.intersected(with: clip) }
+            return rect == .infinite ? rect : rect.offset(by: offset)
+        }
+        for i in start.primitives..<primitives.count {
+            primitives[i].frame = primitives[i].frame.offset(by: offset)
+            primitives[i].clipRect = moved(primitives[i].clipRect, in: primitives[i].scrollGroup)
+            if primitives[i].kind == .lineSegment {
+                primitives[i].param0 += offset.x
+                primitives[i].param1 += offset.y
+                primitives[i].param2 += offset.x
+                primitives[i].param3 += offset.y
+            }
+            if primitives[i].motion != .none {
+                primitives[i].motion.pivot.x += offset.x
+                primitives[i].motion.pivot.y += offset.y
+            }
+        }
+        for i in start.textRuns..<textRuns.count {
+            textRuns[i].frame = textRuns[i].frame.offset(by: offset)
+            textRuns[i].clipRect = moved(textRuns[i].clipRect, in: textRuns[i].scrollGroup)
+        }
+        for i in start.slots..<numericTextSlots.count {
+            numericTextSlots[i].frame = numericTextSlots[i].frame.offset(by: offset)
+            numericTextSlots[i].clipRect = moved(numericTextSlots[i].clipRect, in: numericTextSlots[i].scrollGroup)
+        }
+        for i in start.spaces..<transformSpaces.count {
+            transformSpaces[i].frame = transformSpaces[i].frame.offset(by: offset)
+            transformSpaces[i].outerClip = moved(transformSpaces[i].outerClip, in: transformSpaces[i].parent)
+        }
+        if var effect = particleAttraction {
+            effect.center.x += offset.x
+            effect.center.y += offset.y
+            effect.region = effect.region?.offset(by: offset)
+            if effect.protectedRegion != .zero { effect.protectedRegion = effect.protectedRegion.offset(by: offset) }
+            effect.clipRect = moved(effect.clipRect, in: effect.scrollGroup)
+            particleAttraction = effect
+        }
     }
 
     /// RGBA texture quad bound to a `SwiftalTextureRegistry` entry (`uvRect` is normalized).
@@ -184,6 +285,13 @@ public struct PrimitiveEmitter: Sendable {
                              glowRadius: glow, param0: from.x, param1: from.y, param2: to.x, param3: to.y))
     }
 
+    /// Joins `points` with straight lines. A translucent color shows where two lines meet.
+    public mutating func polyline(_ points: [Point2D], color: ColorRGBA, width: Float = 1.5, glow: Float = 4) {
+        for (from, to) in zip(points, points.dropFirst()) {
+            line(from: from, to: to, color: color, width: width, glow: glow)
+        }
+    }
+
     /// A looping point centered on an anchor. The travel vector is the full
     /// displacement per cycle. The particle fades at the ends so the reset
     /// is invisible. Adjacent points can share a rate and offset their phases.
@@ -241,9 +349,18 @@ public struct PrimitiveEmitter: Sendable {
                              param0: strokeWidth, param1: fillAlpha, streamID: stream.id))
     }
 
+    /// With a `lineLimit`, the text gets smaller until it fits into the width of `frame`, down to `minimumScaleFactor`
+    /// times its font size. What is still too long ends in `…`.
     public mutating func text(_ string: String, frame: Rect2D, font: FontSpec = .body, color: ColorRGBA = .text,
-                              alignment: TextAlignment = .leading) {
-        emit(TextRun(text: string, frame: frame, font: font, color: color, alignment: alignment))
+                              alignment: TextAlignment = .leading, lineLimit: Int? = nil,
+                              minimumScaleFactor: Float = 1) {
+        var font = font
+        if minimumScaleFactor < 1, let lineLimit {
+            font = font.scaled(width: frame.width, lineLimit: lineLimit, minimumScaleFactor: minimumScaleFactor) {
+                CoreTextMeasurer.shared.measure(string, font: $0, maxWidth: $1, lineLimit: $2)
+            }
+        }
+        emit(TextRun(text: string, frame: frame, font: font, color: color, alignment: alignment, lineLimit: lineLimit))
     }
 
     public mutating func numericText(

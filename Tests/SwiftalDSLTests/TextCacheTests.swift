@@ -5,6 +5,51 @@ import Testing
 
 /// The size cache of an engine follows what the engine shows.
 struct TextCacheTests {
+    @Test @MainActor func textShrinksToItsLines() async throws {
+        let font = FontSpec(size: 20), name = "A name that needs a lot of room", least: Float = 10
+        func size(_ font: FontSpec, _ width: Float? = nil, _ limit: Int? = nil) -> Size2D {
+            CoreTextMeasurer.shared.measure(name, font: font, maxWidth: width, lineLimit: limit)
+        }
+        let natural = size(font).width
+        #expect(font.width(of: name) == natural)
+        #expect(font.scaled(toFit: name, width: natural, minimumScaleFactor: 0.5) == font)
+        #expect(font.scaled(toFit: name, width: natural * 0.8, minimumScaleFactor: 1) == font)
+        #expect(font.scaled(toFit: name, width: 5, minimumScaleFactor: 0.5).size == least)
+        for part: Float in [0.95, 0.8, 0.66] {
+            let fitted = font.scaled(toFit: name, width: natural * part, minimumScaleFactor: 0.5)
+            #expect(size(fitted).width <= natural * part && fitted.size >= least)
+            var larger = fitted
+            larger.size += 0.25
+            #expect(size(larger).width > natural * part, "\(part)")
+        }
+
+        let width = (natural * 0.7).rounded()
+        let engine = SwiftalEngine {
+            VStack(alignment: .leading) {
+                Text(name, lineLimit: 1)
+                Text(name, lineLimit: 2).minimumScaleFactor(1)
+                Text(name)
+                Canvas(size: Size2D(width: width, height: 30)) { frame, out in
+                    out.text(name, frame: frame, font: font, lineLimit: 1, minimumScaleFactor: 0.5)
+                    out.text(name, frame: frame, font: font, lineLimit: 1)
+                }
+                Text(name, lineLimit: 2).frame(width: (width / 2).rounded())
+            }
+            .font(font).minimumScaleFactor(0.5).frame(width: width)
+        }
+        let runs = await engine.buildScene(viewport: Size2D(width: 600, height: 600)).textRuns
+        try #require(runs.count == 6)
+        let fitted = font.scaled(toFit: name, width: width, minimumScaleFactor: 0.5)
+        #expect(fitted.size < 20 && fitted.size > least)
+        #expect(runs.map(\.font)[0..<5] == [fitted, font, font, fitted, font])
+        #expect(runs[0].frame.width <= width && runs[0].frame.height == size(fitted).height)
+        #expect(runs.map(\.lineLimit)[3...4] == [1, 1])
+        // Two lines hold more than one, so this text needs less than half the size.
+        #expect(runs[5].font.size > least && runs[5].font.size < 20)
+        #expect(size(runs[5].font, runs[5].frame.width).height == runs[5].frame.height)
+        #expect(runs[0].glyphs.shaped != nil && runs[5].glyphs.shaped != nil)
+    }
+
     private let caches = TextCaches()
 
     /// One pass that shows `texts`. Returns the number of sizes in the cache after it.

@@ -2,18 +2,18 @@
 
 **Metal-backed, background-thread declarative UI kit for macOS, iOS, iPadOS, tvOS and visionOS with a SwiftUI-style DSL.**
 
-[Swiftal 0.26.1 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
+[Swiftal 0.26.2 API manual](Sources/Swiftal/Swiftal.docc/Swiftal.md) · [Swift Package Index](https://swiftpackageindex.com/oozoofrog/Swiftal)
 
 **[Road to Swiftal 1.0](ROADMAP.md)** · Our goal is to let teams ship a real-time screen
 in an existing SwiftUI, AppKit or UIKit app and keep that screen's source compatible
 throughout 1.x. The roadmap defines the planned API guarantees and the checks for release.
 
-## Install Swiftal 0.26.1
+## Install Swiftal 0.26.2
 
 Add `https://github.com/oozoofrog/Swiftal.git` in Xcode and link the **Swiftal** library. With SwiftPM, use Swift 6.2+ and add this dependency to your package.
 
 ```swift
-.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.26.1")
+.package(url: "https://github.com/oozoofrog/Swiftal.git", exact: "0.26.2")
 ```
 
 Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the Metal resource bundle with the app.
@@ -27,9 +27,14 @@ Add `.product(name: "Swiftal", package: "Swiftal")` to your app target. Keep the
 
 UIKit hosts share the 2D layout and Metal renderer. They compile the bundled shader source at runtime. Native text fields use AppKit or UIKit. The rich text editor, AppKit menus, process metrics and experimental external window composition require macOS. Ordinary Release builds exclude the private QuartzCore backend.
 
-Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.26.1 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.26.1). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
+Try the [Orbit SwiftPM sample](Samples/Orbit/README.md) from the [v0.26.2 source release](https://github.com/oozoofrog/Swiftal/releases/tag/v0.26.2). From `Samples/Orbit`, run `xcrun simctl list devices booted` and then `./verify.sh ios "$UDID"` with a booted iPhone or iPad simulator ID. Use `tvos` or `visionos` for those simulators.
 
-### New in 0.26.1
+### New in 0.26.2
+
+- On macOS, VoiceOver and other accessibility clients find the elements of a Swiftal view. Before, an element was gone by the time a client asked about it.
+- An accessibility search by position gives the element in front, in the same order as a click.
+
+### Added in 0.26.1
 
 - Views with different frame rates run together at their own rates. On an iPhone an `.automatic` view next to a `.capped(120)` view got 40 and 80 fps, and now gets 60 and 120.
 - The [frame rate section](#zero-layout-gpu-motion--frame-pacing) says what an iPhone app needs for 120 fps.

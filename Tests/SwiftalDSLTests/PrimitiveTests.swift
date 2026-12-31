@@ -166,6 +166,122 @@ struct PrimitiveTests {
         #expect(scene.textRuns[0].nodeID == primitive.nodeID)
     }
 
+    /// Draws one of everything that has a position, around `origin`.
+    private static func drawAll(_ out: inout PrimitiveEmitter, _ origin: Point2D) {
+        func at(_ x: Float, _ y: Float) -> Point2D { Point2D(x: origin.x + x, y: origin.y + y) }
+        func box(_ x: Float, _ y: Float, _ width: Float, _ height: Float) -> Rect2D {
+            Rect2D(origin: at(x, y), size: Size2D(width: width, height: height))
+        }
+        out.roundedRect(box(0, 0, 40, 20), fill: .yellow)
+        out.emit(RenderPrimitive(frame: box(1, 1, 30, 10), kind: .circle, clipRect: box(2, 2, 5, 5)))
+        out.line(from: at(1, 2), to: at(30, 12), color: .cyan)
+        out.flowPoint(at: at(8, 8), travel: [4, 0], rate: 1, phase: 0.25, color: .cyan, diameter: 2)
+        out.spinningPoint([3, 4, 5], about: at(20, 10), axis: [0, 1, 0], rate: 1, focalDistance: 100, color: .cyan,
+                          diameter: 2)
+        out.rotating(about: at(10, 10), rate: 0.5) { $0.line(from: at(10, 10), to: at(10, 2), color: .green) }
+        out.particleMorph(morph, in: box(4, 4, 8, 8))
+        out.sparkline(samples, frame: box(0, 12, 40, 8))
+        out.numericText(number, frame: box(0, 0, 40, 10))
+        out.text("hi", frame: box(2, 3, 20, 10))
+        out.transformed(id: "outer", scale: 2, clip: box(0, 0, 30, 15)) { out in
+            out.text("in", frame: box(5, 5, 20, 10))
+            out.transformed(id: "inner", offset: Point2D(x: 1, y: 2), clip: box(3, 3, 10, 10)) {
+                $0.circle(box(4, 4, 6, 6), fill: .magenta)
+            }
+        }
+        var pull = ParticleAttraction(center: at(20, 10), protectedRadius: 4, strength: 1)
+        pull.region = box(0, 0, 40, 20)
+        pull.protectedRegion = box(30, 0, 10, 5)
+        out.attractParticles(pull)
+    }
+
+    private static let morph = ParticleMorph(from: ParticleCloud(points: [[0, 0]]), to: ParticleCloud(points: [[1, 1]]),
+                                              startTime: 0)
+    private static let samples = GPURingStream(capacity: 8)
+    private static let number = GPUNumericStream()
+
+    /// The scene without its revision and time.
+    private func content(_ draw: @escaping @Sendable (Rect2D, inout PrimitiveEmitter) -> Void) async -> RenderScene {
+        var scene = await render(VStack {
+            Canvas(size: Size2D(width: 40, height: 20), draw: draw)
+        }.padding(16).clipped())
+        scene.revision = 0
+        scene.layoutDurationUs = 0
+        return scene
+    }
+
+    @Test func polylineJoinsItsPoints() {
+        let points = [Point2D(x: 0, y: 0), Point2D(x: 10, y: 0), Point2D(x: 10, y: 5)]
+        var joined = PrimitiveEmitter(bounds: rect(0, 0, 20, 20)), single = joined
+        joined.polyline(points, color: .cyan, width: 2, glow: 0)
+        single.line(from: points[0], to: points[1], color: .cyan, width: 2, glow: 0)
+        single.line(from: points[1], to: points[2], color: .cyan, width: 2, glow: 0)
+        #expect(joined.primitives == single.primitives && joined.primitives.count == 2)
+        joined.polyline([points[0]], color: .cyan)
+        joined.polyline([], color: .cyan)
+        #expect(joined.primitives.count == 2)
+    }
+
+    @Test func movedDrawingEqualsOneDrawnInPlace() async {
+        let direct = await content { frame, out in
+            out.roundedRect(frame, fill: .surface)
+            Self.drawAll(&out, frame.origin)
+        }
+        #expect(direct.primitives.count == 10)
+        #expect(direct.transformRegions.map(\.id) == ["outer", "inner"])
+        #expect(direct.particleAttraction?.center == Point2D(x: 36, y: 26))
+
+        let translated = await content { frame, out in
+            out.roundedRect(frame, fill: .surface)
+            out.translated(by: frame.origin) { out in
+                #expect(out.bounds == rect(0, 0, 40, 20))
+                Self.drawAll(&out, .zero)
+            }
+            #expect(out.bounds == frame)
+        }
+        #expect(translated == direct)
+
+        var recording = PrimitiveEmitter(bounds: rect(0, 0, 40, 20))
+        Self.drawAll(&recording, .zero)
+        let placed = await content { [recording] frame, out in
+            out.roundedRect(frame, fill: .surface)
+            out.emit(recording, at: frame.origin)
+        }
+        #expect(placed == direct)
+    }
+
+    @Test func recordingsKeepTheirOwnGroupsAndMorphs() async {
+        var recording = PrimitiveEmitter(bounds: rect(0, 0, 20, 20))
+        recording.particleMorph(Self.morph, in: rect(0, 0, 5, 5))
+        recording.transformed(id: "own") { $0.circle(rect(0, 0, 4, 4), fill: .cyan) }
+        recording.circle(rect(1, 1, 4, 4), fill: .cyan)
+        let scene = await render(Canvas(size: Size2D(width: 40, height: 40)) { [recording] frame, out in
+            out.transformed(id: "first") { $0.emit(recording) }
+            out.emit(recording, at: Point2D(x: 10, y: 0))
+        })
+        #expect(scene.transformRegions.map(\.id) == ["first", "own", "own"])
+        let groups = scene.transformRegions.map { UInt32($0.groupId) }
+        #expect(scene.transformRegions.map { UInt32($0.parentGroup) } == [0, groups[0], 0])
+        #expect(scene.primitives.map(\.scrollGroup) == [groups[0], groups[1], groups[0], 0, groups[2], 0])
+        #expect([scene.primitives[0].streamID, scene.primitives[3].streamID] == [0, 1])
+    }
+
+    @Test func movedDrawingClipsInItsOwnCoordinates() async {
+        let scene = await render(Canvas(size: Size2D(width: 100, height: 50)) { _, out in
+            out.translated(by: Point2D(x: 50, y: 0), clip: rect(0, 0, 10, 10)) { out in
+                out.circle(rect(0, 0, 40, 40), fill: .cyan)
+                out.emit(RenderPrimitive(frame: rect(0, 0, 40, 40), kind: .circle, clipRect: rect(5, 5, 40, 40)))
+                out.text("hi", frame: rect(0, 0, 40, 40))
+                out.transformed(id: "zoom", scale: 2) { $0.circle(rect(0, 0, 40, 40), fill: .cyan) }
+            }
+        })
+        #expect(scene.primitives.map(\.clipRect) == [rect(50, 0, 10, 10), rect(55, 5, 5, 5), .infinite])
+        #expect(scene.textRuns[0].clipRect == rect(50, 0, 10, 10))
+        // The group zooms around the origin of the canvas. Only its window gets smaller.
+        #expect(scene.transformRegions[0].clipRect == rect(50, 0, 10, 10))
+        #expect(scene.transformRegions[0].frame == rect(0, 0, 100, 50))
+    }
+
     @Test func textEnvironmentPropagates() async {
         let scene = await render(VStack {
             Text("a")

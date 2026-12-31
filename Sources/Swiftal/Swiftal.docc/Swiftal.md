@@ -233,6 +233,9 @@ accepts a Metal device. Use `host.engine` to inspect `latestScene` and
 - Compose `Text`, `Button`, `Slider` and `Toggle` in `HStack`, `VStack` or `ZStack`.
   Apply `.frame`, `.padding` and `.background` in layout order. A `Canvas` fills its
   proposal by default. Its rectangle is already in viewport points, with y increasing downwards.
+- To make a long text smaller before it ends in `…`, give it `.lineLimit(1)` and `.minimumScaleFactor(0.7)`.
+  `PrimitiveEmitter.text` has the same two parameters. When a drawing depends on the final font, such as a plate
+  around a name, ask `FontSpec.scaled(toFit:width:minimumScaleFactor:)` and `FontSpec.width(of:)`.
 - Read `signal.value` in `body` to track dependencies. Use `peek()` for an untracked read
   and `update` for a mutation in place. Group changes with `host.engine.withBatchedUpdates`.
 - For fast samples, keep a `GPURingStream(capacity:minValue:maxValue:)` in the model,
@@ -242,6 +245,29 @@ accepts a Metal device. Use `host.engine` to inspect `latestScene` and
   group with `host.setTransform(id:offset:scale:)`. For a `Viewport3D` containing
   `Surface3D` layers, use `setCamera3D(_:forViewport:)` and `setSpatialTransform(_:forLayer:)`.
   Keep IDs stable across rebuilds.
+
+### Reuse a drawing
+
+Write a drawing with zero as its top left corner and place it with `translated(by:clip:_:)`. The clip is in the
+coordinates of the drawing.
+
+```swift
+func drawGauge(_ out: inout PrimitiveEmitter, level: Float) {
+    out.roundedRect(Rect2D(x: 0, y: 14, width: 80, height: 6), fill: ColorRGBA.white.opacity(0.2), cornerRadius: 3)
+    out.roundedRect(Rect2D(x: 0, y: 14, width: 80 * level, height: 6), fill: .green, cornerRadius: 3)
+    out.text("Processor", frame: Rect2D(x: 0, y: 0, width: 80, height: 12), font: FontSpec(size: 10),
+             color: .white, lineLimit: 1, minimumScaleFactor: 0.7)
+}
+
+Canvas { frame, out in
+    out.translated(by: frame.origin) { drawGauge(&$0, level: 0.4) }
+}
+```
+
+To use one drawing in several places, record it in a `PrimitiveEmitter(bounds:)` of its own and add it with
+`emit(_:at:clip:)`. Transform groups, particle morphs and number slots come along. Both functions move the numbers
+while the scene is built. For content that moves between layouts, use a transform group and
+`host.setTransform(id:offset:scale:)`.
 
 ## Concurrency
 

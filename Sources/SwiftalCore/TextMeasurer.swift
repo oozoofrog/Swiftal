@@ -77,6 +77,51 @@ public final class CoreTextMeasurer: TextMeasurer {
     }
 }
 
+extension FontSpec {
+    /// The width of `text` on one line in this font.
+    public func width(of text: String) -> Float { CoreTextMeasurer.shared.measure(text, font: self).width }
+
+    /// This font, made smaller until `text` fits on one line of `width` points. It gets no smaller than
+    /// `size * minimumScaleFactor`, so a text can still be too long. Use it when a drawing depends on the size of the
+    /// text, such as a plate around a name. `PrimitiveEmitter.text` and `minimumScaleFactor(_:)` scale for you.
+    public func scaled(toFit text: String, width: Float, minimumScaleFactor: Float) -> FontSpec {
+        scaled(width: width, lineLimit: 1, minimumScaleFactor: minimumScaleFactor) {
+            CoreTextMeasurer.shared.measure(text, font: $0, maxWidth: $1, lineLimit: $2)
+        }
+    }
+
+    /// Sizes differ by quarter points, so texts of about the same length share their glyphs.
+    package func scaled(width: Float, lineLimit: Int, minimumScaleFactor: Float,
+                        measure: (FontSpec, _ maxWidth: Float?, _ lineLimit: Int?) -> Size2D) -> FontSpec {
+        let least = max(1, size * minimumScaleFactor)
+        guard minimumScaleFactor < 1, least < size, width > 0, width.isFinite else { return self }
+        func font(_ step: Int) -> FontSpec {
+            var font = self
+            font.size = max(least, size - Float(step) * 0.25)
+            return font
+        }
+        var low = 1, high = Int(((size - least) * 4).rounded(.up))
+        if lineLimit <= 1 {
+            func excess(_ font: FontSpec) -> Float { measure(font, nil, 1).width - width }
+            let natural = excess(self) + width
+            guard natural > width else { return self }
+            // Glyph widths are almost in proportion to the size, so the first step is seldom far off.
+            low = min(high, max(1, Int(size * (1 - width / natural) * 4)))
+            while low < high, excess(font(low)) > 0 { low += 1 }
+        } else {
+            func fits(_ font: FontSpec) -> Bool {
+                measure(font, width, nil).height <= measure(font, width, lineLimit).height
+            }
+            if fits(self) { return self }
+            while low < high {
+                let middle = (low + high) / 2
+                if fits(font(middle)) { high = middle } else { low = middle + 1 }
+            }
+        }
+        return font(low)
+    }
+}
+
 /// The size of a text, and its glyphs if the text is short.
 package struct MeasuredText: Sendable {
     package enum Glyphs: Sendable {

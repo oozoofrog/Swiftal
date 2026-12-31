@@ -61,6 +61,10 @@ public struct Rect2D: Equatable, Hashable, Sendable {
         p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY
     }
 
+    public func offset(by offset: Point2D) -> Rect2D {
+        Rect2D(x: x + offset.x, y: y + offset.y, width: width, height: height)
+    }
+
     public func intersected(with other: Rect2D) -> Rect2D {
         let nx = max(minX, other.minX)
         let ny = max(minY, other.minY)

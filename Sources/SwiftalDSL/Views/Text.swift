@@ -38,6 +38,7 @@ extension Text {
             alignment: context.textAlignment,
             lineLimit: context.lineLimit ?? lineLimit,
             truncationMode: context.truncationMode ?? truncationMode,
+            minimumScaleFactor: context.minimumScaleFactor,
             sizer: context.sizer
         )
     }

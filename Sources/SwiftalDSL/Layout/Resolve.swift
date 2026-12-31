@@ -10,6 +10,7 @@ public struct _ResolveContext {
     var tracking: Float?
     var lineLimit: Int??
     var truncationMode: TextTruncationMode?
+    var minimumScaleFactor: Float = 1
     var textAlignment: TextAlignment = .leading
     let sizer: TextSizer
 

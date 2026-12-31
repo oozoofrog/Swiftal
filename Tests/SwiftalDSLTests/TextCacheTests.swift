@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import SwiftalCore
 import SwiftalDSL
 import Testing
@@ -72,6 +73,18 @@ struct TextCacheTests {
         #expect(!fits(20, 12) && fits(19.75, 12))
         #expect(font.scaled(toFit: "M", width: 12, minimumScaleFactor: 0.5).size == 19.75)
         #expect(FontSpec(size: .greatestFiniteMagnitude).scaled(toFit: "", width: 10, minimumScaleFactor: 0.5).size == .greatestFiniteMagnitude)
+    }
+
+    /// A line ends in a space where it breaks. That space may stand outside, but it must not move the line out of its frame.
+    @Test(arguments: ["M   ", "MM MM", "MM   \nMM", "سلام سلام", "שלום  \nשלום"]) func spacesOutsideDoNotMoveALine(_ text: String) {
+        let font = FontSpec(family: "Menlo", size: 20), words = text.split(whereSeparator: \.isWhitespace)
+        let width = CGFloat(font.width(of: String(words[0])))
+        let rows = caches.layout(text, font: font, width: Float(width), limit: nil, mode: .tail).rows
+        #expect(rows.count == words.count)
+        for row in rows {
+            let glyphs = CTLineGetBoundsWithOptions(row.line, .useGlyphPathBounds)
+            #expect(row.width <= width && glyphs.minX >= 0 && glyphs.maxX <= row.width, "\(glyphs) in \(row.width) of \(width)")
+        }
     }
 
     private let caches = TextCaches()

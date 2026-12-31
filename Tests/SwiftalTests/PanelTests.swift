@@ -330,6 +330,54 @@ private struct BodyRows: SwiftalView {
         #expect(try await sparks(1, 256) != settled)
     }
 
+    @Test @MainActor func accessibilityElementsOutliveTheQuestion() async throws {
+        let host = try SwiftalHostView(root: BodyRows(press: { _ in }, adjust: { _ in })), view = host.metalView
+        let window = NSWindow(contentRect: NSRect(x: 40, y: 60, width: 120, height: 140), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        _ = await host.engine.buildScene(viewport: size, scale: 1)
+
+        // VoiceOver holds no element. It asks again with the reference that it got before.
+        weak var found: NSAccessibilityElement?
+        autoreleasepool { found = view.accessibilityChildren()?[1] as? NSAccessibilityElement }
+        #expect(found?.accessibilityIdentifier() == "id-0")
+
+        // The next scene keeps the element of a view that is still there.
+        _ = await host.engine.buildScene(viewport: size, scale: 1)
+        let again = view.accessibilityChildren()?[1] as? NSAccessibilityElement
+        #expect(again != nil && again === found)
+
+        let frame = try #require(again?.accessibilityFrame())
+        #expect(!frame.isEmpty && window.frame.contains(frame))
+        let hit = window.accessibilityHitTest(NSPoint(x: frame.midX, y: frame.midY)) as? NSAccessibilityElement
+        #expect(hit != nil && hit === found)
+
+        // The frame follows the window.
+        window.setFrameOrigin(NSPoint(x: 140, y: 90))
+        #expect(again?.accessibilityFrame() == frame.offsetBy(dx: 100, dy: 30))
+    }
+
+    @Test @MainActor func accessibilityFindsTheElementInFront() async throws {
+        struct Stack: SwiftalView {
+            var body: some SwiftalView {
+                ZStack {
+                    Text("Back").frame(width: 120, height: 140).background(.cyan).accessibility(identifier: "back", label: "Back")
+                    Text("Front").frame(width: 60, height: 60).background(.green).accessibility(identifier: "front", label: "Front")
+                }
+            }
+        }
+        let host = try SwiftalHostView(root: Stack())
+        let window = NSWindow(contentRect: NSRect(x: 40, y: 60, width: 120, height: 140), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        _ = await host.engine.buildScene(viewport: size, scale: 1)
+        func name(_ x: CGFloat, _ y: CGFloat) -> String? {
+            (window.accessibilityHitTest(NSPoint(x: 40 + x, y: 60 + y)) as? NSAccessibilityElement)?.accessibilityIdentifier()
+        }
+        #expect(name(60, 70) == "front")
+        #expect(name(10, 10) == "back")
+    }
+
     @Test @MainActor func keyboardAndAccessibility() async throws {
         var actions = [Int]()
         let host = try SwiftalHostView(root: BodyRows(press: { actions.append($0) }, adjust: { actions.append(10 * $0) }))

@@ -50,6 +50,30 @@ struct TextCacheTests {
         #expect(runs[0].glyphs.shaped != nil && runs[5].glyphs.shaped != nil)
     }
 
+    /// A frame narrower than a character. The size of the text stays inside the frame, so it does not show the problem.
+    @Test func textShrinksToItsWidestCharacter() {
+        let font = FontSpec(family: "Menlo", size: 20)
+        func fits(_ size: Float, _ width: Float) -> Bool { FontSpec(family: "Menlo", size: size).width(of: "M") <= width }
+        func scaled(_ text: String, _ width: Float, _ factor: Float = 0.5) -> Float {
+            var out = PrimitiveEmitter(bounds: Rect2D(width: width, height: 60))
+            out.text(text, frame: out.bounds, font: font, lineLimit: 2, minimumScaleFactor: factor)
+            return out.textRuns[0].font.size
+        }
+        #expect(!fits(20, 9))
+        for text in ["M", "M\nM"] {
+            let size = scaled(text, 9)
+            #expect(size < 20 && fits(size, 9) && !fits(size + 0.5, 9), "\(text) at \(size)")
+        }
+        #expect(scaled("M", 3) == 10)
+        // Spaces at the end of a line may stand outside the frame.
+        #expect(scaled("M   \nM", 13) == 20)
+
+        // Widths are whole points. The largest quarter point that fits is the first step here.
+        #expect(!fits(20, 12) && fits(19.75, 12))
+        #expect(font.scaled(toFit: "M", width: 12, minimumScaleFactor: 0.5).size == 19.75)
+        #expect(FontSpec(size: .greatestFiniteMagnitude).scaled(toFit: "", width: 10, minimumScaleFactor: 0.5).size == .greatestFiniteMagnitude)
+    }
+
     private let caches = TextCaches()
 
     /// One pass that shows `texts`. Returns the number of sizes in the cache after it.

@@ -37,11 +37,17 @@ public final class CoreTextMeasurer: TextMeasurer {
 
     public func measure(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
                         truncationMode: TextTruncationMode = .tail) -> Size2D {
+        measured(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode).size
+    }
+
+    package func measured(_ text: String, font: FontSpec, maxWidth: Float?, lineLimit: Int?,
+                          truncationMode: TextTruncationMode = .tail) -> MeasuredText {
         guard let domain = LayoutDomain.current else {
-            return TextCaches().layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode).size
+            let layout = TextCaches().layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
+            return MeasuredText(size: layout.size, overflows: layout.overflows)
         }
         return domain.assumeIsolated {
-            $0.text.measure(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode)
+            $0.text.measured(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode)
         }
     }
 
@@ -86,15 +92,16 @@ extension FontSpec {
     /// text, such as a plate around a name. `PrimitiveEmitter.text` and `minimumScaleFactor(_:)` scale for you.
     public func scaled(toFit text: String, width: Float, minimumScaleFactor: Float) -> FontSpec {
         scaled(width: width, lineLimit: 1, minimumScaleFactor: minimumScaleFactor) {
-            CoreTextMeasurer.shared.measure(text, font: $0, maxWidth: $1, lineLimit: $2)
+            CoreTextMeasurer.shared.measured(text, font: $0, maxWidth: $1, lineLimit: $2)
         }
     }
 
     /// Sizes differ by quarter points, so texts of about the same length share their glyphs.
     package func scaled(width: Float, lineLimit: Int, minimumScaleFactor: Float,
-                        measure: (FontSpec, _ maxWidth: Float?, _ lineLimit: Int?) -> Size2D) -> FontSpec {
+                        measure: (FontSpec, _ maxWidth: Float?, _ lineLimit: Int?) -> MeasuredText) -> FontSpec {
         let least = max(1, size * minimumScaleFactor)
-        guard minimumScaleFactor < 1, least < size, width > 0, width.isFinite else { return self }
+        // No screen shows a font of a million points, and its steps would not fit into an `Int`.
+        guard minimumScaleFactor < 1, least < size, size < 1_000_000, width > 0, width.isFinite else { return self }
         func font(_ step: Int) -> FontSpec {
             var font = self
             font.size = max(least, size - Float(step) * 0.25)
@@ -102,15 +109,22 @@ extension FontSpec {
         }
         var low = 1, high = Int(((size - least) * 4).rounded(.up))
         if lineLimit <= 1 {
-            func excess(_ font: FontSpec) -> Float { measure(font, nil, 1).width - width }
+            func excess(_ font: FontSpec) -> Float { measure(font, nil, 1).size.width - width }
             let natural = excess(self) + width
             guard natural > width else { return self }
             // Glyph widths are almost in proportion to the size, so the first step is seldom far off.
             low = min(high, max(1, Int(size * (1 - width / natural) * 4)))
-            while low < high, excess(font(low)) > 0 { low += 1 }
+            if excess(font(low)) <= 0 {
+                // Widths are whole points, so the step of a short text can be too far.
+                while low > 1, excess(font(low - 1)) <= 0 { low -= 1 }
+            } else {
+                low = min(high, low + 1)
+                while low < high, excess(font(low)) > 0 { low += 1 }
+            }
         } else {
             func fits(_ font: FontSpec) -> Bool {
-                measure(font, width, nil).height <= measure(font, width, lineLimit).height
+                let whole = measure(font, width, nil)
+                return !whole.overflows && whole.size.height <= measure(font, width, lineLimit).size.height
             }
             if fits(self) { return self }
             while low < high {
@@ -134,10 +148,13 @@ package struct MeasuredText: Sendable {
 
     package let size: Size2D
     package let glyphs: Glyphs
+    /// A line is wider than the text may be, because a single character is. `size` does not show it.
+    package let overflows: Bool
 
-    package init(size: Size2D, glyphs: Glyphs = .unknown) {
+    package init(size: Size2D, glyphs: Glyphs = .unknown, overflows: Bool = false) {
         self.size = size
         self.glyphs = glyphs
+        self.overflows = overflows
     }
 
     package var shaped: ShapedText? {
@@ -272,7 +289,8 @@ package final class TextCaches {
         } else {
             let layout = layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode)
             let shaped = layout.cacheable && text.utf8.count <= Self.maxShapedLength ? layout.shaped(at: maxWidth) : nil
-            measured = MeasuredText(size: layout.size, glyphs: shaped.map { .shaped($0) } ?? (layout.cacheable ? .unknown : .missingFont))
+            measured = MeasuredText(size: layout.size, glyphs: shaped.map { .shaped($0) } ?? (layout.cacheable ? .unknown : .missingFont),
+                                    overflows: layout.overflows)
             shapeCount += 1
             // A font with a NaN does not equal itself, so no lookup would find the size.
             if layout.cacheable, style == style { sizes.insert(measured, of: text, width: maxWidth, style: style) }
@@ -289,6 +307,8 @@ package final class TextCaches {
         package let cacheable: Bool
         /// No line ends because of the width, so every width from `size.width` to `noWidth` gives the same rows.
         let isNatural: Bool
+        /// A character is wider than the text may be.
+        package let overflows: Bool
         /// The width of a text without one.
         static let noWidth = 1e9
 
@@ -323,7 +343,7 @@ package final class TextCaches {
         var rows = [Row]()
         var offset = 0
         var height: CGFloat = 0, widest: CGFloat = 0
-        var constrained = false, truncated = false
+        var constrained = false, truncated = false, overflows = false
         let spacing = CGFloat(font.lineSpacing.isFinite ? max(0, font.lineSpacing) : 0)
         repeat {
             let remaining = source.length - offset
@@ -357,6 +377,8 @@ package final class TextCaches {
             }
             var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
             let advance = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+            // Spaces at the end of a line may stand outside.
+            if advance > maxWidth + 0.01, advance - CTLineGetTrailingWhitespaceWidth(line) > maxWidth + 0.01 { overflows = true }
             let rowHeight = ceil(max(ascent + descent + leading, CGFloat(font.size * 1.2)))
             if !rows.isEmpty { height += spacing }
             rows.append(Row(line: line, width: advance, baseline: height + (rowHeight + ascent - descent) / 2))
@@ -370,7 +392,7 @@ package final class TextCaches {
         let size = Size2D(width: Float(measured), height: Float(height))
         // A very large width can get smaller as a `Float`.
         return Layout(rows: rows, size: size, cacheable: cacheable,
-                      isNatural: !constrained && !truncated && widest <= CGFloat(size.width))
+                      isNatural: !constrained && !truncated && widest <= CGFloat(size.width), overflows: overflows)
     }
 
     package func attributedString(_ text: String, font: FontSpec) -> CFAttributedString {

@@ -179,6 +179,7 @@ struct PrimitiveTests {
         out.spinningPoint([3, 4, 5], about: at(20, 10), axis: [0, 1, 0], rate: 1, focalDistance: 100, color: .cyan,
                           diameter: 2)
         out.spinningPoint([3, 4, 5], about: at(0, 0), axis: [0, 1, 0], rate: 0, focalDistance: 100, color: .cyan, diameter: 2)
+        out.image(rect: box(0, 0, 8, 8), textureKey: TextureKey("fit"), contentMode: .fit)
         out.rotating(about: at(10, 10), rate: 0.5) { $0.line(from: at(10, 10), to: at(10, 2), color: .green) }
         out.particleMorph(morph, in: box(4, 4, 8, 8))
         out.sparkline(samples, frame: box(0, 12, 40, 8))
@@ -228,7 +229,7 @@ struct PrimitiveTests {
             out.roundedRect(frame, fill: .surface)
             Self.drawAll(&out, frame.origin)
         }
-        #expect(direct.primitives.count == 11)
+        #expect(direct.primitives.count == 12)
         #expect(direct.transformRegions.map(\.id) == ["outer", "inner"])
         #expect(direct.particleAttraction?.center == Point2D(x: 36, y: 26))
 

@@ -172,7 +172,7 @@ public struct PrimitiveEmitter: Sendable {
                 primitives[i].param3 += offset.y
             }
             // A point that stands still has a perspective around its pivot too, and that can be zero.
-            if primitives[i].motion != .none || primitives[i].styleFlags & RenderPrimitive.spinningPointBit != 0 {
+            if primitives[i].motion != .none || primitives[i].isSpinningPoint {
                 primitives[i].motion.pivot.x += offset.x
                 primitives[i].motion.pivot.y += offset.y
             }

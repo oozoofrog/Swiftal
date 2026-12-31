@@ -377,11 +377,12 @@ package final class TextCaches {
             }
             var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
             let advance = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
-            // Spaces at the end of a line may stand outside.
-            if advance > maxWidth + 0.01, advance - CTLineGetTrailingWhitespaceWidth(line) > maxWidth + 0.01 { overflows = true }
+            // Spaces at the end of a line may stand outside. They do not move the line, or its first glyphs would stand outside.
+            let ink = advance > maxWidth ? advance - CTLineGetTrailingWhitespaceWidth(line) : advance
+            if ink > maxWidth + 0.01 { overflows = true }
             let rowHeight = ceil(max(ascent + descent + leading, CGFloat(font.size * 1.2)))
             if !rows.isEmpty { height += spacing }
-            rows.append(Row(line: line, width: advance, baseline: height + (rowHeight + ascent - descent) / 2))
+            rows.append(Row(line: line, width: min(advance, max(ink, maxWidth)), baseline: height + (rowHeight + ascent - descent) / 2))
             height += rowHeight
             widest = max(widest, advance)
             offset += count

@@ -171,7 +171,8 @@ public struct PrimitiveEmitter: Sendable {
                 primitives[i].param2 += offset.x
                 primitives[i].param3 += offset.y
             }
-            if primitives[i].motion != .none {
+            // A point that stands still has a perspective around its pivot too, and that can be zero.
+            if primitives[i].motion != .none || primitives[i].styleFlags & RenderPrimitive.spinningPointBit != 0 {
                 primitives[i].motion.pivot.x += offset.x
                 primitives[i].motion.pivot.y += offset.y
             }
@@ -357,7 +358,7 @@ public struct PrimitiveEmitter: Sendable {
         var font = font
         if minimumScaleFactor < 1, let lineLimit {
             font = font.scaled(width: frame.width, lineLimit: lineLimit, minimumScaleFactor: minimumScaleFactor) {
-                CoreTextMeasurer.shared.measure(string, font: $0, maxWidth: $1, lineLimit: $2)
+                CoreTextMeasurer.shared.measured(string, font: $0, maxWidth: $1, lineLimit: $2)
             }
         }
         emit(TextRun(text: string, frame: frame, font: font, color: color, alignment: alignment, lineLimit: lineLimit))

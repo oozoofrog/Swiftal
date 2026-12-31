@@ -305,8 +305,8 @@ final class TextSizer {
     func measured(_ text: String, spans: [Markdown.Span], font: FontSpec, maxWidth: Float?, lineLimit: Int?,
                   truncationMode: TextTruncationMode) -> MeasuredText {
         if !spans.isEmpty {
-            return MeasuredText(size: caches.layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode,
-                                                    spans: spans).size)
+            let layout = caches.layout(text, font: font, width: maxWidth, limit: lineLimit, mode: truncationMode, spans: spans)
+            return MeasuredText(size: layout.size, overflows: layout.overflows)
         }
         if isCoreText {
             return caches.measured(text, font: font, maxWidth: maxWidth, lineLimit: lineLimit, truncationMode: truncationMode)
@@ -319,7 +319,7 @@ final class TextSizer {
     func scaled(_ font: FontSpec, _ text: String, spans: [Markdown.Span], width: Float, lineLimit: Int,
                 minimumScaleFactor: Float) -> FontSpec {
         font.scaled(width: width, lineLimit: lineLimit, minimumScaleFactor: minimumScaleFactor) {
-            measured(text, spans: spans, font: $0, maxWidth: $1, lineLimit: $2, truncationMode: .tail).size
+            measured(text, spans: spans, font: $0, maxWidth: $1, lineLimit: $2, truncationMode: .tail)
         }
     }
 

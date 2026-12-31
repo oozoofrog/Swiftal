@@ -228,8 +228,10 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer, EarlySceneCon
         tracking = area
     }
 
-    private func point(_ event: NSEvent) -> Point2D {
-        let location = convert(event.locationInWindow, from: nil)
+    private func point(_ event: NSEvent) -> Point2D { scenePoint(event.locationInWindow) }
+
+    private func scenePoint(_ inWindow: NSPoint) -> Point2D {
+        let location = convert(inWindow, from: nil)
         let display = Point2D(x: Float(location.x - bounds.minX), y: Float(bounds.maxY - location.y))
         return renderer.scenePoint(fromDisplay: display)
     }
@@ -375,14 +377,23 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer, EarlySceneCon
     public override func isAccessibilityElement() -> Bool { true }
     public override func accessibilityRole() -> NSAccessibility.Role? { .group }
 
+    /// VoiceOver holds only references that end with their element, so the view keeps the elements. An element stays the
+    /// same while its node is in the scene, which also keeps the place of the VoiceOver cursor.
+    private var accessibleElements: [PanelElement] = []
+
+    fileprivate var screenFrame: NSRect {
+        let frame = convert(bounds, to: nil)
+        return window?.convertToScreen(frame) ?? frame
+    }
+
     public override func accessibilityChildren() -> [Any]? {
         guard let scene = renderer.submittedScene else { return [] }
-        let viewFrame = convert(bounds, to: nil)
-        let screenFrame = window?.convertToScreen(viewFrame) ?? viewFrame
         // Recessed `Surface3D` layers with an accessibility summary collapse to that single element.
         let nodes = scene.has3D ? scene.accessibleNodes(spaces: renderer.currentSpaces()) : scene.accessibilityNodes
-        return nodes.map { node in
-            let element = PanelElement(node: node, renderer: renderer, screenFrame: screenFrame)
+        var known = Dictionary(accessibleElements.map { ($0.node.id, $0) }, uniquingKeysWith: { first, _ in first })
+        accessibleElements = nodes.map { node in
+            let element = known.removeValue(forKey: node.id) ?? PanelElement(node: node, view: self)
+            element.node = node
             element.setAccessibilityElement(true)
             element.setAccessibilityParent(self)
             element.setAccessibilityRole(node.role.appKitRole)
@@ -391,13 +402,23 @@ public final class SwiftalMetalView: NSView, SwiftalSceneConsumer, EarlySceneCon
             element.setAccessibilityHelp(node.help)
             element.setAccessibilityEnabled(node.isEnabled)
             element.setAccessibilitySelected(node.isSelected)
-            if let value = node.value {
-                element.setAccessibilityValue(value)
-            } else if node.role == .checkBox || node.role == .radioButton {
-                element.setAccessibilityValue(NSNumber(value: node.isSelected))
-            }
+            let isChoice = node.role == .checkBox || node.role == .radioButton
+            element.setAccessibilityValue(node.value ?? (isChoice ? NSNumber(value: node.isSelected) : nil))
             return element
         }
+        return accessibleElements
+    }
+
+    /// AppKit would take the first element at the point, which is the one at the back.
+    public override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        let view: any NSAccessibilityProtocol = self
+        let elements = view.accessibilityChildren() as? [PanelElement] ?? []
+        // AppKit asks on the main thread.
+        let front = MainActor.assumeIsolated {
+            window.flatMap { renderer.hitRegion(at: scenePoint($0.convertPoint(fromScreen: point)))?.nodeID }
+        }
+        return elements.first { $0.node.id == front } ?? elements.last { $0.accessibilityFrame().contains(point) }
+            ?? super.accessibilityHitTest(point)
     }
 }
 
@@ -446,14 +467,12 @@ extension PointerCursor {
 }
 
 private final class PanelElement: NSAccessibilityElement {
-    weak var renderer: MetalBackgroundRenderer?
-    let screenFrame: NSRect
-    let node: AccessibilityNode
+    weak var view: SwiftalMetalView?
+    var node: AccessibilityNode
 
-    init(node: AccessibilityNode, renderer: MetalBackgroundRenderer, screenFrame: NSRect) {
+    init(node: AccessibilityNode, view: SwiftalMetalView) {
         self.node = node
-        self.renderer = renderer
-        self.screenFrame = screenFrame
+        self.view = view
         super.init()
     }
 
@@ -467,15 +486,16 @@ private final class PanelElement: NSAccessibilityElement {
     }
 
     override func accessibilityFrame() -> NSRect {
-        guard let renderer else { return .zero }
+        guard let view else { return .zero }
         let (frame, clipRect, group) = (node.frame, node.clipRect, node.scrollGroup)
         // AppKit reads accessibility frames on the main thread.
-        let rect = MainActor.assumeIsolated {
-            renderer.submittedScene?.visibleRect(frame, clipRect: clipRect, group: group, spaces: renderer.currentSpaces())
+        return MainActor.assumeIsolated {
+            let renderer = view.renderer, place = view.screenFrame
+            guard let rect = renderer.submittedScene?.visibleRect(frame, clipRect: clipRect, group: group, spaces: renderer.currentSpaces()),
+                  rect.width > 0, rect.height > 0 else { return .zero }
+            return NSRect(x: place.minX + CGFloat(rect.x), y: place.maxY - CGFloat(rect.maxY),
+                          width: CGFloat(rect.width), height: CGFloat(rect.height))
         }
-        guard let rect, rect.width > 0, rect.height > 0 else { return .zero }
-        return NSRect(x: screenFrame.minX + CGFloat(rect.x), y: screenFrame.maxY - CGFloat(rect.maxY),
-                      width: CGFloat(rect.width), height: CGFloat(rect.height))
     }
 
     override func accessibilityPerformPress() -> Bool {
